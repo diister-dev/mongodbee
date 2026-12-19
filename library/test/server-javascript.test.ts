@@ -9,6 +9,8 @@ import { multiCollection } from "../src/multi-collection.ts";
 import { scopedMultiCollection } from "../src/scoped-multi-collection.ts";
 import { timeSeriesCollection } from "../src/time-series-collection.ts";
 import { defineTimeSeries } from "../src/time-series.ts";
+import { ServerJavaScriptError } from "../src/server-javascript.ts";
+import { migrationBuilder } from "../src/migration/builder.ts";
 import { AggregationCursor, FindCursor } from "mongodb";
 
 const needs8 = await timeSeriesUnsupported();
@@ -870,6 +872,109 @@ test("initializeOrderedBulkOp and initializeUnorderedBulkOp refuse server-side J
     const result = await bulk.execute();
     assertEquals([result.insertedCount, result.modifiedCount], [1, 2]);
   });
+});
+
+test("a migration deleteWhere, dedupe or flow filter holding server-side JavaScript is refused when the migration is built", () => {
+  const build = () => migrationBuilder({ schemas: {} });
+  const cases: ReadonlyArray<readonly [string, string, () => unknown]> = [
+    [
+      "collection deleteWhere",
+      "deleteWhere",
+      () => build().collection("users").deleteWhere(WHERE),
+    ],
+    [
+      "collection dedupe",
+      "dedupe",
+      () =>
+        build()
+          .collection("users")
+          .dedupe({ by: ["name"], where: WHERE }),
+    ],
+    [
+      "multiCollection deleteWhere",
+      "deleteWhere",
+      () =>
+        build().multiCollection("catalog").type("person").deleteWhere(WHERE),
+    ],
+    [
+      "multiCollection dedupe",
+      "dedupe",
+      () =>
+        build()
+          .multiCollection("catalog")
+          .type("person")
+          .dedupe({ by: ["name"], where: WHERE }),
+    ],
+    [
+      "multiModelInstance deleteWhere",
+      "deleteWhere",
+      () =>
+        build()
+          .multiModelInstance("shop:main", "shop")
+          .type("item")
+          .deleteWhere(WHERE),
+    ],
+    [
+      "multiModelInstances deleteWhere",
+      "deleteWhere",
+      () => build().multiModelInstances("shop").type("item").deleteWhere(WHERE),
+    ],
+    [
+      "scopedMultiCollection deleteWhere",
+      "deleteWhere",
+      () =>
+        build()
+          .scopedMultiCollection("+expo")
+          .type("ticket")
+          .deleteWhere(FUNCTION_IN_EXPR),
+    ],
+    [
+      "scopedMultiCollection dedupe",
+      "dedupe",
+      () =>
+        build()
+          .scopedMultiCollection("+expo")
+          .type("ticket")
+          .dedupe({ by: ["holder"], where: WHERE }),
+    ],
+    [
+      "flow",
+      "flow",
+      () =>
+        build().flow({
+          from: { collection: "users", where: WHERE },
+          into: { collection: "archived" },
+          map: (doc) => doc,
+        }),
+    ],
+    [
+      "flowToScope",
+      "flowToScope",
+      () =>
+        build().flowToScope({
+          from: {
+            kind: "collection",
+            name: "users",
+            where: WHERE_IN_ELEM_MATCH,
+          },
+          into: { collection: "+expo" },
+          toType: () => "ticket",
+          scope: () => EXPO,
+          map: (doc) => doc,
+        }),
+    ],
+  ];
+  for (const [label, method, call] of cases) {
+    let refusal: unknown;
+    try {
+      call();
+    } catch (error) {
+      refusal = error;
+    }
+    assert(refusal instanceof ServerJavaScriptError, `${label}: ${refusal}`);
+    assertEquals(refusal.method, method, label);
+    assert(refusal.path.includes("where"), `${label}: ${refusal.path}`);
+  }
 });
 
 test("allowServerJavaScript on the definition lets chained cursor methods and bulk builders through", async (t) => {

@@ -73,7 +73,11 @@ function findServerJavaScript(value: unknown, path = ""): Found | undefined {
   return undefined;
 }
 
-function refuse(method: string, value: unknown, path = ""): void {
+export function refuseServerJavaScriptIn(
+  method: string,
+  value: unknown,
+  path = "",
+): void {
   const found = findServerJavaScript(value, path);
   if (found) throw new ServerJavaScriptError(method, found);
 }
@@ -125,7 +129,7 @@ const BULK_STORED_DOCUMENT: Readonly<Record<string, string>> = {
 
 function refuseBulkOperations(operations: unknown, method = "bulkWrite"): void {
   if (!Array.isArray(operations)) {
-    refuse(method, operations, "operations");
+    refuseServerJavaScriptIn(method, operations, "operations");
     return;
   }
   for (const [index, operation] of operations.entries()) {
@@ -135,7 +139,7 @@ function refuseBulkOperations(operations: unknown, method = "bulkWrite"): void {
       const kindPath = `operations[${index}].${kind}`;
       for (const [field, value] of Object.entries(spec)) {
         if (field !== BULK_STORED_DOCUMENT[kind]) {
-          refuse(method, value, at(kindPath, field));
+          refuseServerJavaScriptIn(method, value, at(kindPath, field));
         }
       }
     }
@@ -156,9 +160,10 @@ function refuseArguments(
   for (const [position, role] of roles.entries()) {
     const argument = args[position];
     if (role === "operations") refuseBulkOperations(argument);
-    else if (role === "options") refuse(method, withoutSession(argument), role);
+    else if (role === "options")
+      refuseServerJavaScriptIn(method, withoutSession(argument), role);
     else if (role !== "replacement" && role !== "key") {
-      refuse(method, argument, role);
+      refuseServerJavaScriptIn(method, argument, role);
     }
   }
 }
@@ -178,7 +183,7 @@ type ChainCheck = (method: string, args: readonly unknown[]) => void;
 function refuseEveryArgument(owner: string): ChainCheck {
   return (method, args) => {
     for (const [position, argument] of args.entries()) {
-      refuse(
+      refuseServerJavaScriptIn(
         `${owner}.${method}`,
         withoutClientSession(argument),
         `args[${position}]`,

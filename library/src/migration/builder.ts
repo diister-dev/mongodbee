@@ -69,6 +69,7 @@ import {
 } from "../time-series.ts";
 import { fieldsOf, type TypeInput } from "../type-definition.ts";
 import { computedTopology } from "../computed-topology.ts";
+import { refuseServerJavaScriptIn } from "../server-javascript.ts";
 
 /**
  * A transform's document type is the migration's to name; the engine runs the
@@ -252,6 +253,7 @@ function createCollectionBuilder(
     },
 
     deleteWhere(where) {
+      refuseServerJavaScriptIn("deleteWhere", where, "where");
       state.operations.push({
         type: "delete_collection_documents",
         collectionName,
@@ -262,6 +264,7 @@ function createCollectionBuilder(
     },
 
     dedupe(options) {
+      refuseServerJavaScriptIn("dedupe", options.where, "where");
       state.operations.push({
         type: "dedupe_collection_documents",
         collectionName,
@@ -357,6 +360,7 @@ function createMultiCollectionTypeBuilder(
     },
 
     deleteWhere(where) {
+      refuseServerJavaScriptIn("deleteWhere", where, "where");
       assertWhereKeys(
         where,
         ["_type"],
@@ -373,6 +377,7 @@ function createMultiCollectionTypeBuilder(
     },
 
     dedupe(options) {
+      refuseServerJavaScriptIn("dedupe", options.where, "where");
       const context = `multiCollection "${collectionName}" type "${documentType}"`;
       if (options.where) assertWhereKeys(options.where, ["_type"], context);
       state.operations.push({
@@ -603,6 +608,7 @@ function createMultiModelInstanceTypeBuilder(
     },
 
     deleteWhere(where) {
+      refuseServerJavaScriptIn("deleteWhere", where, "where");
       assertWhereKeys(
         where,
         ["_type"],
@@ -697,6 +703,7 @@ function createMultiModelInstancesTypeBuilder(
       return builder;
     },
     deleteWhere(where) {
+      refuseServerJavaScriptIn("deleteWhere", where, "where");
       assertWhereKeys(
         where,
         ["_type"],
@@ -791,6 +798,7 @@ function createScopedMultiCollectionTypeBuilder(
     },
 
     deleteWhere(where, options) {
+      refuseServerJavaScriptIn("deleteWhere", where, "where");
       assertWhereKeys(
         where,
         ["_type", "_scope"],
@@ -808,6 +816,7 @@ function createScopedMultiCollectionTypeBuilder(
     },
 
     dedupe(options) {
+      refuseServerJavaScriptIn("dedupe", options.where, "where");
       const context = `scopedMultiCollection "${collectionName}" type "${documentType}"`;
       if (options.where) {
         assertWhereKeys(options.where, ["_type", "_scope"], context);
@@ -1183,6 +1192,7 @@ function createMigrationBuilder(
     },
 
     flow(config) {
+      refuseServerJavaScriptIn("flow", config.from.where, "from.where");
       for (const name of [config.from.collection, config.into.collection]) {
         refuseTimeSeriesTarget(
           options,
@@ -1231,6 +1241,11 @@ function createMigrationBuilder(
 
     flowToScope(config) {
       if (config.from.kind === "collection") {
+        refuseServerJavaScriptIn(
+          "flowToScope",
+          config.from.where,
+          "from.where",
+        );
         refuseTimeSeriesTarget(
           options,
           config.from.name,
