@@ -168,6 +168,11 @@ export function splitUpdate(
   into: SplitUpdate = { set: {}, unset: {}, operators: {} },
 ): SplitUpdate {
   for (const [key, value] of Object.entries(doc)) {
+    if (key === "") {
+      throw new Error(
+        `an update cannot write an empty field name${prefix ? ` under "${prefix}"` : ""}`,
+      );
+    }
     const path = prefix ? `${prefix}.${key}` : key;
     if (value === REMOVE_FIELD) {
       into.unset[path] = 1;
