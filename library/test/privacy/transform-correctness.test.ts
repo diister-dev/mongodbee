@@ -564,6 +564,31 @@ test("walk: rest keys and tuple rest items are walked under the * path the plan 
   assert(!JSON.stringify(doc).includes("Ornans"));
 });
 
+test("shift: the default shift moves whole days, so a date and a timestamp of one day stay on one day", () => {
+  const schemas = {
+    collections: {
+      "+users": {
+        _id: personId("user"),
+        day: v.pipe(v.string(), v.isoDate()),
+        at: v.pipe(v.string(), v.isoTimestamp()),
+      },
+    },
+  } as never;
+  const plan = buildPrivacyPlan({ schemas, posture: "strict" });
+  for (const secret of ["s3cret", "another", "a third"]) {
+    const { doc } = createPrivacyTransformer({
+      plan,
+      schemas,
+      secret,
+    }).transform(TARGET, {
+      _id: USER_ID,
+      day: "2026-03-10",
+      at: "2026-03-10T23:59:59.999Z",
+    });
+    assertEquals(String(doc.at).slice(0, 10), doc.day, secret);
+  }
+});
+
 test("shift: the transformer exposes its effective shift and remaps ids with it", () => {
   const schemas = {
     collections: { "+users": { _id: personId("user") } },
