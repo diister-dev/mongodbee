@@ -113,6 +113,8 @@ const ARGUMENT_ROLES: ReadonlyMap<string, readonly ArgumentRole[]> = new Map(
     findOneAndReplace: FILTER_REPLACE,
     findOneAndUpdate: FILTER_UPDATE,
     bulkWrite: ["operations", "options"],
+    initializeOrderedBulkOp: ["options"],
+    initializeUnorderedBulkOp: ["options"],
   }),
 );
 
@@ -121,9 +123,9 @@ const BULK_STORED_DOCUMENT: Readonly<Record<string, string>> = {
   replaceOne: "replacement",
 };
 
-function refuseBulkOperations(operations: unknown): void {
+function refuseBulkOperations(operations: unknown, method = "bulkWrite"): void {
   if (!Array.isArray(operations)) {
-    refuse("bulkWrite", operations, "operations");
+    refuse(method, operations, "operations");
     return;
   }
   for (const [index, operation] of operations.entries()) {
@@ -133,7 +135,7 @@ function refuseBulkOperations(operations: unknown): void {
       const kindPath = `operations[${index}].${kind}`;
       for (const [field, value] of Object.entries(spec)) {
         if (field !== BULK_STORED_DOCUMENT[kind]) {
-          refuse("bulkWrite", value, at(kindPath, field));
+          refuse(method, value, at(kindPath, field));
         }
       }
     }
@@ -187,19 +189,48 @@ function refuseEveryArgument(owner: string): ChainCheck {
 
 const refuseCursorArguments = refuseEveryArgument("cursor");
 
+const BULK_STORES_DOCUMENT: ReadonlySet<string> = new Set([
+  "insert",
+  "replaceOne",
+]);
+
+const refuseBulkArguments: ChainCheck = (method, args) => {
+  if (BULK_STORES_DOCUMENT.has(method)) return;
+  if (method === "raw") refuseBulkOperations([args[0]], "bulk.raw");
+  else refuseEveryArgument("bulk")(method, args);
+};
+
 const guardedChains = new WeakMap<object, object>();
+
+function isThenable(value: object): boolean {
+  return typeof (value as { then?: unknown }).then === "function";
+}
+
+function isBulkOperation(value: object): boolean {
+  return (
+    value instanceof m.OrderedBulkOperation ||
+    value instanceof m.UnorderedBulkOperation
+  );
+}
 
 function guardResult(result: unknown): unknown {
   if (typeof result !== "object" || result === null) return result;
   const known = guardedChains.get(result);
   if (known !== undefined) return known;
   if (result instanceof m.AbstractCursor) {
-    return guardChain(result, refuseCursorArguments);
+    return guardChain(result, refuseCursorArguments, false);
+  }
+  if (isBulkOperation(result)) {
+    return guardChain(result, refuseBulkArguments, true);
   }
   return result;
 }
 
-function guardChain<T extends object>(target: T, check: ChainCheck): T {
+function guardChain<T extends object>(
+  target: T,
+  check: ChainCheck,
+  guardsEveryObject: boolean,
+): T {
   const proxy: T = new Proxy(target, {
     get(object, property) {
       const value = Reflect.get(object, property, object);
@@ -209,7 +240,17 @@ function guardChain<T extends object>(target: T, check: ChainCheck): T {
         check(method, args);
         const result: unknown = value.apply(object, args);
         if (result === object) return proxy;
-        return guardResult(result);
+        const guarded = guardResult(result);
+        if (
+          guarded === result &&
+          guardsEveryObject &&
+          typeof result === "object" &&
+          result !== null &&
+          !isThenable(result)
+        ) {
+          return guardChain(result, check, true);
+        }
+        return guarded;
       };
     },
   });

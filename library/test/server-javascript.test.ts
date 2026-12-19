@@ -780,7 +780,99 @@ test("a $where, $function or $accumulator added through an AggregationCursor sta
   });
 });
 
-test("allowServerJavaScript on the definition lets chained cursor methods through", async (t) => {
+test("initializeOrderedBulkOp and initializeUnorderedBulkOp refuse server-side JavaScript when each operation is added, before execute", async (t) => {
+  await withMonitoredDatabase(t.name, async (db, sent) => {
+    const people = await collection(db, "people", {
+      _id: dbId("person"),
+      ...personFields,
+    });
+    await people.insertOne(ADA);
+    const raw = people.collection;
+    const SET_BY_FUNCTION = [{ $set: { flag: { $function: JS_FUNCTION } } }];
+
+    for (const initialize of [
+      () => raw.initializeOrderedBulkOp(),
+      () => raw.initializeUnorderedBulkOp(),
+    ]) {
+      await assertRefusedBeforeIO(sent, [
+        [
+          "find",
+          "$where",
+          "args[0].$where",
+          () =>
+            initialize()
+              .find(WHERE)
+              .update({ $set: { name: "x" } }),
+        ],
+        [
+          "updateOne pipeline",
+          "$function",
+          "$set.flag.$function",
+          () => initialize().find({ name: "Ada" }).updateOne(SET_BY_FUNCTION),
+        ],
+        [
+          "upsert().updateOne",
+          "$function",
+          "$set.flag.$function",
+          () =>
+            initialize()
+              .find({ name: "Ada" })
+              .upsert()
+              .updateOne(SET_BY_FUNCTION),
+        ],
+        [
+          "arrayFilters",
+          "$where",
+          "$where",
+          () =>
+            initialize()
+              .find({ name: "Ada" })
+              .arrayFilters([WHERE])
+              .update({ $set: { "tags.$[t]": "b" } }),
+        ],
+        [
+          "raw updateOne",
+          "$where",
+          "operations[0].updateOne.filter.$where",
+          () =>
+            initialize().raw({
+              updateOne: { filter: WHERE, update: { $set: { name: "x" } } },
+            }),
+        ],
+        [
+          "after an insert, find",
+          "$where",
+          "$where",
+          () =>
+            initialize()
+              .insert({ ...ADA })
+              .find(WHERE)
+              .delete(),
+        ],
+        [
+          "after a find, the bulk stays guarded",
+          "$where",
+          "$where",
+          () =>
+            initialize()
+              .find({ name: "Ada" })
+              .deleteOne()
+              .find(WHERE)
+              .deleteOne(),
+        ],
+      ]);
+    }
+
+    const bulk = raw.initializeOrderedBulkOp();
+    bulk.insert({ name: "Grace", tags: [] });
+    bulk.find({ name: "Ada" }).updateOne({ $set: { tags: ["b"] } });
+    bulk.find({ name: "Grace" }).replaceOne({ name: "Grace", tags: ["c"] });
+    const result = await bulk.execute();
+    assertEquals([result.insertedCount, result.modifiedCount], [1, 2]);
+  });
+});
+
+test("allowServerJavaScript on the definition lets chained cursor methods and bulk builders through", async (t) => {
   await withDatabase(t.name, async (db) => {
     const people = await collection(
       db,
@@ -800,5 +892,8 @@ test("allowServerJavaScript on the definition lets chained cursor methods throug
         ?.total,
       1,
     );
+    const bulk = raw.initializeUnorderedBulkOp();
+    bulk.find(WHERE).updateOne({ $set: { tags: ["b"] } });
+    assertEquals((await bulk.execute()).modifiedCount, 1);
   });
 });
