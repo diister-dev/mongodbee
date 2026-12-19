@@ -1189,7 +1189,7 @@ export async function scopedMultiCollection<S extends AnySchema>(
           const session = sessionContext.getSession();
           const raw = await findOneThrough(
             collection,
-            { _id: id, _type: typeName, _scope: scopeId },
+            { _id: toStringId(id), _type: typeName, _scope: scopeId },
             undefined,
             { session },
           );
@@ -1469,7 +1469,7 @@ export async function scopedMultiCollection<S extends AnySchema>(
           const session = sessionContext.getSession();
           const result = await collection.deleteOne(
             {
-              _id: id,
+              _id: toStringId(id),
               _type: typeName,
               _scope: scopeId,
             },
@@ -1570,7 +1570,7 @@ export async function scopedMultiCollection<S extends AnySchema>(
               const session = sessionContext.getSession();
               const result = await collection.updateOne(
                 {
-                  _id: id,
+                  _id: toStringId(id),
                   _type: typeName,
                   _scope: scopeId,
                 },
@@ -1867,7 +1867,11 @@ export async function scopedMultiCollection<S extends AnySchema>(
               .aggregate(
                 [
                   {
-                    $match: { _id: anchorId, _scope: scopeId, _type: typeName },
+                    $match: {
+                      _id: toStringId(anchorId),
+                      _scope: scopeId,
+                      _type: typeName,
+                    },
                   },
                   ...sortStages,
                   { $limit: 1 },
@@ -1880,7 +1884,7 @@ export async function scopedMultiCollection<S extends AnySchema>(
             // sortPipeline excluded it) is a different caller bug than a
             // stale/cross-scope id.
             const exists = await collection.findOne(
-              { _id: anchorId, _scope: scopeId, _type: typeName },
+              { _id: toStringId(anchorId), _scope: scopeId, _type: typeName },
               { session },
             );
             if (exists) {
@@ -1909,7 +1913,7 @@ export async function scopedMultiCollection<S extends AnySchema>(
             direction: "after" | "before",
           ): Promise<Record<string, unknown>[] | null> => {
             const anchor = await collection.findOne(
-              { _id: anchorId, _scope: scopeId, _type: typeName },
+              { _id: toStringId(anchorId), _scope: scopeId, _type: typeName },
               { session },
             );
             if (!anchor) return null;
