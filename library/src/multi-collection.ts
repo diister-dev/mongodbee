@@ -120,6 +120,8 @@ type CollectionOptions = {
   schemaManagement?: "auto" | "managed" | "inherit";
   /** Opt-in OpenTelemetry tracing for this collection's operations. */
   telemetry?: TelemetryOptions;
+  /** Forward `$where`, `$function` and `$accumulator`, refused by default with a `ServerJavaScriptError`. */
+  allowServerJavaScript?: boolean;
 };
 
 // Mirrors the runtime `{ _id: dbId(key), ...fields }`: an element's own `_id`
@@ -994,6 +996,7 @@ export async function multiCollection<const T extends MultiCollectionSchema>(
       collectionName,
       Object.values(collectionSchema).some((fields) => COMPUTED_ROOT in fields),
     ),
+    opts.allowServerJavaScript,
   );
   await init();
 

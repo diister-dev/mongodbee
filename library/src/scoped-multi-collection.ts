@@ -160,6 +160,8 @@ export type ScopedMultiCollectionConfig<
   readPreference?: ReadPreferenceInput;
   /** Read concern of this collection's reads outside a transaction. */
   readConcern?: m.ReadConcernLike;
+  /** Forward `$where`, `$function` and `$accumulator`, refused by default with a `ServerJavaScriptError`. */
+  allowServerJavaScript?: boolean;
 };
 
 // -------- Per-type schema augmentation -----------------------------------
@@ -866,6 +868,7 @@ export async function scopedMultiCollection<S extends AnySchema>(
       collectionName,
       Object.values(types).some((fields) => COMPUTED_ROOT in fields),
     ),
+    config.allowServerJavaScript,
   );
   const sessionContext = getSessionContext(db.client);
 

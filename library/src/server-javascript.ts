@@ -17,7 +17,7 @@ export class ServerJavaScriptError extends Error {
     found: { operator: ServerJavaScriptOperator; path: string },
   ) {
     super(
-      `${method}: server-side JavaScript is refused: ${found.operator} at ${found.path}`,
+      `${method}: server-side JavaScript is refused: ${found.operator} at ${found.path}; declare allowServerJavaScript: true on the collection to allow it`,
     );
     this.operator = found.operator;
     this.path = found.path;
@@ -163,7 +163,9 @@ function refuseArguments(
 
 export function refuseServerJavaScript<T extends m.Document>(
   target: m.Collection<T>,
+  allowServerJavaScript: boolean | undefined,
 ): m.Collection<T> {
+  if (allowServerJavaScript === true) return target;
   return new Proxy(target, {
     get(object, property, receiver) {
       const value = Reflect.get(object, property, receiver);

@@ -151,6 +151,8 @@ type CollectionOptions = {
   schemaManagement?: "auto" | "managed" | "inherit";
   /** Opt-in OpenTelemetry tracing for this collection's operations. */
   telemetry?: TelemetryOptions;
+  /** Forward `$where`, `$function` and `$accumulator`, refused by default with a `ServerJavaScriptError`. */
+  allowServerJavaScript?: boolean;
 };
 
 type WithId<T> = T extends { _id: unknown }
@@ -742,6 +744,7 @@ export async function collection<
       collectionName,
       COMPUTED_ROOT in collectionSchema,
     ),
+    opts.allowServerJavaScript,
   );
   const documents = refuseServerJavaScript(
     maintainedCollection(
@@ -750,6 +753,7 @@ export async function collection<
       collectionName,
       COMPUTED_ROOT in collectionSchema,
     ),
+    opts.allowServerJavaScript,
   );
   await init();
 

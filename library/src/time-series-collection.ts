@@ -72,6 +72,8 @@ export type TimeSeriesRuntimeOptions = {
   schemaManagement?: "auto" | "managed" | "inherit";
   /** Opt-in OpenTelemetry tracing for this collection's operations. */
   telemetry?: TelemetryOptions;
+  /** Forward `$where`, `$function` and `$accumulator`, refused by default with a `ServerJavaScriptError`. */
+  allowServerJavaScript?: boolean;
 };
 
 type Simplify<T> = { [K in keyof T]: T[K] } & {};
@@ -320,6 +322,7 @@ export async function timeSeriesCollection<
   const sessionContext = getSessionContext(db.client);
   const collection = refuseServerJavaScript(
     readingCollection<m.Document, typeof opts>(db, collectionName, opts),
+    opts.allowServerJavaScript,
   );
 
   const shouldAutoApply =

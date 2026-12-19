@@ -541,3 +541,84 @@ test("a string value equal to an operator is data, not a key: it is matched, nev
     );
   });
 });
+
+test("allowServerJavaScript on the definition lets each operator through, on every factory", async (t) => {
+  await withDatabase(t.name, async (db) => {
+    const people = await collection(
+      db,
+      "people",
+      { _id: dbId("person"), ...personFields },
+      { allowServerJavaScript: true },
+    );
+    await people.insertOne(ADA);
+    assertEquals((await people.find(WHERE).toArray()).length, 1);
+    assertEquals(await people.countDocuments(FUNCTION_IN_EXPR), 1);
+    assertEquals(
+      (await people.aggregate([ACCUMULATOR_STAGE]).toArray())[0]?.total,
+      1,
+    );
+    assertEquals((await people.collection.find(WHERE).toArray()).length, 1);
+
+    const catalog = await multiCollection(
+      db,
+      "catalog",
+      { person: personFields },
+      { allowServerJavaScript: true },
+    );
+    await catalog.insertOne("person", ADA);
+    assertEquals((await catalog.find("person", WHERE)).length, 1);
+
+    const scoped = await scopedMultiCollection(db, "scoped", {
+      scope: refId("exposition"),
+      types: { person: personFields },
+      allowServerJavaScript: true,
+    });
+    await scoped.scope(EXPO).insertOne("person", ADA);
+    assertEquals(
+      await scoped.scope(EXPO).countDocuments("person", FUNCTION_IN_EXPR),
+      1,
+    );
+    assertEquals((await scoped.scope(EXPO).find("person", WHERE)).length, 1);
+  });
+});
+
+test("without allowServerJavaScript on the definition, a collection on the same name stays guarded", async (t) => {
+  await withDatabase(t.name, async (db) => {
+    const open = await collection(
+      db,
+      "people",
+      { _id: dbId("person"), ...personFields },
+      { allowServerJavaScript: true },
+    );
+    const guarded = await collection(db, "people", {
+      _id: dbId("person"),
+      ...personFields,
+    });
+    await open.insertOne(ADA);
+    assertEquals((await open.find(WHERE).toArray()).length, 1);
+    await assertRejects(
+      async () => {
+        await guarded.find(WHERE).toArray();
+      },
+      Error,
+      "$where",
+    );
+  });
+});
+
+test("a per-call allowServerJavaScript widens nothing: only the definition opts in", async (t) => {
+  await withDatabase(t.name, async (db) => {
+    const people = await collection(db, "people", {
+      _id: dbId("person"),
+      ...personFields,
+    });
+    const perCall = { allowServerJavaScript: true, limit: 1 };
+    await assertRejects(
+      async () => {
+        await people.find(WHERE, perCall).toArray();
+      },
+      Error,
+      "$where",
+    );
+  });
+});
