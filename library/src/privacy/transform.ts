@@ -446,6 +446,14 @@ export function createPrivacyTransformer(
     return mode;
   };
 
+  const mirrorUnique = (source: MirrorSource): UniqueMode => {
+    const mode =
+      source.cls.space === undefined
+        ? source.unique
+        : strongest(source.unique, spaceUniqueMode(source.cls.space));
+    return mode && { ...mode, global: mode.global || !source.scoped };
+  };
+
   const spaceSchemas = new Map<string, unknown>();
 
   const canonicalSchemaOf = (space: string, local: unknown): unknown => {
@@ -975,7 +983,7 @@ export function createPrivacyTransformer(
               source.path,
               leaf,
               source.schema,
-              false,
+              cls.normalize === undefined ? mirrorUnique(source) : false,
               source.path.split(".").pop(),
               source.scoped ? scope : "",
             );

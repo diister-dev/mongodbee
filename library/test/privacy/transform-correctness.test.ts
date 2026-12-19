@@ -281,6 +281,41 @@ test("mirror: a copy next to a scoped source follows the scope of its own docume
   assertNotEquals(fakeEmails[0], fakeEmails[1]);
 });
 
+test("mirror: under a case-sensitive unique index a copy of a case variant follows its own source, not the first variant's", () => {
+  const schemas = {
+    collections: {
+      "+users": {
+        _id: personId("user"),
+        email: withIndex(
+          personal(v.pipe(v.string(), v.email()), { role: "direct" }),
+          { unique: true },
+        ),
+      },
+      mails: { _id: v.string(), to: mirrorOf(v.string(), "user.email") },
+    },
+  } as never;
+  const emails = ["Bob@acme.fr", "bob@acme.fr"];
+  for (const mailFirst of [false, true]) {
+    const transformer = createPrivacyTransformer({
+      plan: buildPrivacyPlan({ schemas }),
+      schemas,
+      secret: "s3cret",
+    });
+    const copy = (to: string) =>
+      transformer.transform("collections/mails/", { _id: to, to }).doc.to;
+    const early = mailFirst ? emails.map(copy) : [];
+    const fakes = emails.map(
+      (email, i) =>
+        transformer.transform(TARGET, {
+          _id: `user:01j5zk3v8n2q4x6y8z0b1c3d6${i}`,
+          email,
+        }).doc.email,
+    );
+    assertNotEquals(fakes[0], fakes[1]);
+    assertEquals(mailFirst ? early : emails.map(copy), fakes);
+  }
+});
+
 test("dates: date-only strings follow the time shift and collapse to the first of the month when quasi-identifying", () => {
   const { doc, notes } = transformOne(
     {
