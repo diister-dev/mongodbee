@@ -1996,7 +1996,10 @@ export async function collection<
     },
 
     // Index operations
-    createIndex(indexSpec: m.IndexSpecification, options?: m.CreateIndexesOptions) {
+    createIndex(
+      indexSpec: m.IndexSpecification,
+      options?: m.CreateIndexesOptions,
+    ) {
       const session = sessionContext.getSession();
       return collection.createIndex(indexSpec, { session, ...options });
     },
