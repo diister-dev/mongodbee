@@ -380,6 +380,41 @@ test("collisions: an exhausted output space is reported instead of looping", () 
   assert(kinds.includes("collision"));
 });
 
+test("collisions: under an accent-insensitive unique index, two people never get fakes the index sees as one", () => {
+  const schemas = {
+    collections: {
+      "+users": {
+        _id: personId("user"),
+        firstName: withIndex(
+          personal(v.picklist(["Élise", "elise", "Marc"]), { role: "direct" }),
+          { unique: true, collation: { locale: "fr", strength: 1 } },
+        ),
+      },
+    },
+  } as never;
+  const plan = buildPrivacyPlan({ schemas });
+  const asTheIndexSees = (value: unknown) =>
+    String(value).toLowerCase().normalize("NFD").replace(/\p{M}/gu, "");
+  for (let run = 0; run < 24; run++) {
+    const transformer = createPrivacyTransformer({
+      plan,
+      schemas,
+      secret: `s3cret-${run}`,
+    });
+    const [first, second] = ["Anne", "Bruno"].map((firstName, i) =>
+      transformer.transform(TARGET, {
+        _id: `user:01j5zk3v8n2q4x6y8z0b1c3d${String(i).padStart(2, "0")}`,
+        firstName,
+      }),
+    );
+    assertNotEquals(
+      asTheIndexSees(first.doc.firstName),
+      asTheIndexSees(second.doc.firstName),
+      `run ${run}: ${String(first.doc.firstName)} and ${String(second.doc.firstName)} are one key for the index`,
+    );
+  }
+});
+
 test("dates: zone-less and offset timestamps keep their shape under the shift", () => {
   const { doc } = transformOne(
     {

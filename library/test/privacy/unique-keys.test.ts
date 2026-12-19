@@ -40,6 +40,7 @@ test("unique keys: field-level and composite keys are read from one place", () =
     unique: true,
     composite: true,
     caseInsensitive: false,
+    accentInsensitive: false,
   });
   assertEquals(uniqueMembership(keys, "items.*.code").unique, true);
   assertEquals(uniqueMembership(keys, "email").caseInsensitive, true);

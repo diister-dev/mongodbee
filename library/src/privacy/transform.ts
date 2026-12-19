@@ -34,6 +34,7 @@ import { unwrapSchema } from "./schema-shape.ts";
 import {
   indexPath,
   sourceOfTarget,
+  foldInsensitive,
   uniqueKeysOfTarget,
   uniqueMembership,
 } from "./unique-keys.ts";
@@ -257,6 +258,7 @@ export function schemaAtPath(fields: SchemaContent, path: string): unknown {
 interface UniqueKind {
   readonly exact: boolean;
   readonly global: boolean;
+  readonly accents: boolean;
 }
 
 type UniqueMode = false | UniqueKind;
@@ -399,6 +401,7 @@ export function createPrivacyTransformer(
     const at = indexPath(path);
     return {
       exact: !membership.caseInsensitive,
+      accents: membership.accentInsensitive,
       global: keys.some((key) => key.global && key.paths.includes(at)),
     };
   };
@@ -419,7 +422,11 @@ export function createPrivacyTransformer(
       ? b
       : b === false
         ? a
-        : { exact: a.exact || b.exact, global: a.global || b.global };
+        : {
+            exact: a.exact || b.exact,
+            global: a.global || b.global,
+            accents: a.accents || b.accents,
+          };
 
   const spaceModes = new Map<string, UniqueMode>();
 
@@ -431,8 +438,7 @@ export function createPrivacyTransformer(
       for (const path of target.paths) {
         if (path.space === space && path.mirrorOf === undefined) {
           const local = uniqueModeOf(target, path.path);
-          if (local)
-            mode = strongest(mode, { exact: local.exact, global: true });
+          if (local) mode = strongest(mode, { ...local, global: true });
         }
       }
     }
@@ -474,9 +480,9 @@ export function createPrivacyTransformer(
   const assigned = new Map<string, unknown>();
   const owners = new Map<string, Map<string, string>>();
 
-  const foldFake = (value: unknown): string =>
+  const foldFake = (value: unknown, accents: boolean): string =>
     typeof value === "string"
-      ? value.toLowerCase()
+      ? foldInsensitive(value, accents)
       : (JSON.stringify(value) ?? String(value));
 
   const pathIndexes = new Map<string, Map<string, PrivacyPath>>();
@@ -600,9 +606,10 @@ export function createPrivacyTransformer(
         );
         produced = generate(schema, seed, path, key);
         if (produced === DROP) return DROP;
-        const holder = taken.get(foldFake(produced));
+        const folded = foldFake(produced, unique.accents);
+        const holder = taken.get(folded);
         if (holder === undefined || holder === identity) {
-          taken.set(foldFake(produced), identity);
+          taken.set(folded, identity);
           assigned.set(identity, produced);
           return produced;
         }
@@ -1068,7 +1075,7 @@ export function createPrivacyTransformer(
       const mapped = produce(
         `key|${targetKey}|${path}`,
         `key|${targetKey}|${path}|${key}`,
-        { exact: true, global: true },
+        { exact: true, global: true, accents: false },
         schema ?? v.string(),
         path,
         "key",
