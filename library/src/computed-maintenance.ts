@@ -407,7 +407,7 @@ async function recomputeAffected(
   const late = new Set<string>();
   const marked = new Set<ComputedField>();
   for (const [field, scopes] of affected.wholeEntries()) {
-    marked.add(field);
+    if (!field.scoped || scopes.has(undefined)) marked.add(field);
     for (const scope of scopes.has(undefined) ? [undefined] : scopes) {
       await markWhole(
         db,
