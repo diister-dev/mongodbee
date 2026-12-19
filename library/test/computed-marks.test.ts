@@ -271,6 +271,55 @@ test("computed marks: a mark renewed while it is being drained is requeued, neve
   });
 });
 
+test("computed marks: a drainer past its lease never deletes the fresh mark a later write left under the same generation", async (t) => {
+  await withDatabase(t.name, async (db) => {
+    const { topology, expositions } = await open(db, 2);
+    const a = expositions.scope(EXPO_A);
+    const participant = await a.insertOne("participant", { name: "Ada" });
+    const addThree = () =>
+      a.insertMany(
+        "org_membership",
+        [0, 1, 2].map(() => ({
+          participantId: participant,
+          organizationId: ORGANIZATION,
+          status: "active" as const,
+        })),
+      );
+    await addThree();
+    await a.deleteMany("org_membership", {});
+
+    let overtaken = false;
+    await drainComputedPending(db, {
+      topology,
+      limit: 1,
+      leaseMs: 1,
+      afterRecompute: async () => {
+        if (overtaken) return;
+        overtaken = true;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        await drainComputedPending(db, { topology });
+        assertEquals(await marks(db), [], "another drainer took it over");
+        await addThree();
+        await a.deleteMany("org_membership", {});
+        assertEquals(
+          (await marks(db)).map((mark) => mark.generation),
+          [1],
+          "a fresh mark starts again at generation 1",
+        );
+      },
+    });
+
+    assertEquals(
+      (await marks(db)).length,
+      1,
+      "the mark of the write the late drainer never read survives it",
+    );
+    await drainComputedPending(db, { topology });
+    assertEquals((await stored(db, participant))?.activeCount, 0);
+    assertEquals((await checkComputed(db, topology)).drifts, []);
+  });
+});
+
 test("computed marks: concurrent drainers and concurrent past-limit writers converge to the truth with no mark left", async (t) => {
   await withDatabase(t.name, async (db) => {
     const { topology, expositions } = await open(db, 2);
