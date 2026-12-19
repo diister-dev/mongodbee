@@ -105,12 +105,12 @@ export function filterEqualities(
 export function expandDottedPaths(
   flat: Record<string, unknown>,
 ): Record<string, unknown> {
-  const root: Record<string, unknown> = {};
+  const root: Record<string, unknown> = Object.create(null);
   for (const [path, value] of Object.entries(flat)) {
     const segments = path.split(".");
     let node = root;
     for (const segment of segments.slice(0, -1)) {
-      if (!isPlainRecord(node[segment])) node[segment] = {};
+      if (!isPlainRecord(node[segment])) node[segment] = Object.create(null);
       node = node[segment] as Record<string, unknown>;
     }
     node[segments[segments.length - 1]] = value;
