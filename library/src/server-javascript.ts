@@ -1,4 +1,4 @@
-import type * as m from "mongodb";
+import * as m from "mongodb";
 
 export type ServerJavaScriptOperator = "$where" | "$function" | "$accumulator";
 
@@ -161,6 +161,62 @@ function refuseArguments(
   }
 }
 
+function withoutClientSession(value: unknown): unknown {
+  if (value instanceof m.ClientSession) return undefined;
+  if (typeof value !== "object" || value === null) return value;
+  if (!((value as { session?: unknown }).session instanceof m.ClientSession)) {
+    return value;
+  }
+  const { session: _session, ...rest } = value as { session?: unknown };
+  return rest;
+}
+
+type ChainCheck = (method: string, args: readonly unknown[]) => void;
+
+function refuseEveryArgument(owner: string): ChainCheck {
+  return (method, args) => {
+    for (const [position, argument] of args.entries()) {
+      refuse(
+        `${owner}.${method}`,
+        withoutClientSession(argument),
+        `args[${position}]`,
+      );
+    }
+  };
+}
+
+const refuseCursorArguments = refuseEveryArgument("cursor");
+
+const guardedChains = new WeakMap<object, object>();
+
+function guardResult(result: unknown): unknown {
+  if (typeof result !== "object" || result === null) return result;
+  const known = guardedChains.get(result);
+  if (known !== undefined) return known;
+  if (result instanceof m.AbstractCursor) {
+    return guardChain(result, refuseCursorArguments);
+  }
+  return result;
+}
+
+function guardChain<T extends object>(target: T, check: ChainCheck): T {
+  const proxy: T = new Proxy(target, {
+    get(object, property) {
+      const value = Reflect.get(object, property, object);
+      if (typeof value !== "function") return value;
+      const method = String(property);
+      return (...args: unknown[]) => {
+        check(method, args);
+        const result: unknown = value.apply(object, args);
+        if (result === object) return proxy;
+        return guardResult(result);
+      };
+    },
+  });
+  guardedChains.set(target, proxy);
+  return proxy;
+}
+
 export function refuseServerJavaScript<T extends m.Document>(
   target: m.Collection<T>,
   allowServerJavaScript: boolean | undefined,
@@ -173,10 +229,14 @@ export function refuseServerJavaScript<T extends m.Document>(
         return value;
       }
       const roles = ARGUMENT_ROLES.get(property);
-      if (roles === undefined) return value;
+      if (roles === undefined) {
+        return function (this: unknown, ...args: unknown[]) {
+          return guardResult(Reflect.apply(value, this, args));
+        };
+      }
       return (...args: unknown[]) => {
         refuseArguments(property, roles, args);
-        return value.apply(object, args);
+        return guardResult(value.apply(object, args));
       };
     },
   });

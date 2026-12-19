@@ -9,6 +9,7 @@ import { multiCollection } from "../src/multi-collection.ts";
 import { scopedMultiCollection } from "../src/scoped-multi-collection.ts";
 import { timeSeriesCollection } from "../src/time-series-collection.ts";
 import { defineTimeSeries } from "../src/time-series.ts";
+import { AggregationCursor, FindCursor } from "mongodb";
 
 const needs8 = await timeSeriesUnsupported();
 
@@ -619,6 +620,185 @@ test("a per-call allowServerJavaScript widens nothing: only the definition opts 
       },
       Error,
       "$where",
+    );
+  });
+});
+
+const JS_PROJECTION = { flag: { $function: JS_FUNCTION } };
+
+test("a $where added through FindCursor.filter is refused before the cursor runs, on every chained query method", async (t) => {
+  await withMonitoredDatabase(t.name, async (db, sent) => {
+    const people = await collection(db, "people", {
+      _id: dbId("person"),
+      ...personFields,
+    });
+    await people.insertOne(ADA);
+    const raw = people.collection;
+
+    await assertRefusedBeforeIO(sent, [
+      [
+        "filter",
+        "$where",
+        "args[0].$where",
+        () => raw.find({}).filter(WHERE).toArray(),
+      ],
+      [
+        "project $function",
+        "$function",
+        "flag.$function",
+        () => raw.find({}).project(JS_PROJECTION).toArray(),
+      ],
+      ["min", "$where", "$where", () => raw.find({}).min(WHERE).toArray()],
+      ["max", "$where", "$where", () => raw.find({}).max(WHERE).toArray()],
+      ["hint", "$where", "$where", () => raw.find({}).hint(WHERE).toArray()],
+      [
+        "addQueryModifier $query",
+        "$where",
+        "args[1].$where",
+        () => raw.find({}).addQueryModifier("$query", WHERE).toArray(),
+      ],
+      [
+        "clone then filter",
+        "$where",
+        "$where",
+        () => raw.find({}).clone().filter(WHERE).toArray(),
+      ],
+      [
+        "map then filter",
+        "$where",
+        "$where",
+        () =>
+          raw
+            .find({})
+            .map((doc) => doc)
+            .filter(WHERE)
+            .toArray(),
+      ],
+      [
+        "limit then filter",
+        "$where",
+        "$where",
+        () => raw.find({}).limit(1).filter(WHERE).toArray(),
+      ],
+      [
+        "library find then filter",
+        "$where",
+        "$where",
+        () =>
+          people.collection
+            .find({ name: "Ada" })
+            .sort({ name: 1 })
+            .filter(WHERE)
+            .toArray(),
+      ],
+    ]);
+
+    const legitimate = raw
+      .find({})
+      .filter({ name: "Ada" })
+      .project({ name: 1 });
+    assert(
+      legitimate instanceof FindCursor,
+      "a guarded cursor is still a FindCursor",
+    );
+    assertEquals(
+      (await legitimate.toArray()).map((doc) => doc.name),
+      ["Ada"],
+    );
+  });
+});
+
+test("a $where, $function or $accumulator added through an AggregationCursor stage method is refused before the cursor runs", async (t) => {
+  await withMonitoredDatabase(t.name, async (db, sent) => {
+    const people = await collection(db, "people", {
+      _id: dbId("person"),
+      ...personFields,
+    });
+    await people.insertOne(ADA);
+    const raw = people.collection;
+
+    await assertRefusedBeforeIO(sent, [
+      [
+        "match",
+        "$where",
+        "args[0].$where",
+        () => raw.aggregate([]).match(WHERE).toArray(),
+      ],
+      [
+        "addStage $lookup",
+        "$where",
+        "$lookup.pipeline[0].$match.$where",
+        () => raw.aggregate([]).addStage(LOOKUP_STAGE).toArray(),
+      ],
+      [
+        "group $accumulator",
+        "$accumulator",
+        "total.$accumulator",
+        () => raw.aggregate([]).group(ACCUMULATOR_STAGE.$group).toArray(),
+      ],
+      [
+        "project $function",
+        "$function",
+        "flag.$function",
+        () => raw.aggregate([]).project(JS_PROJECTION).toArray(),
+      ],
+      [
+        "lookup",
+        "$where",
+        "pipeline[0].$match.$where",
+        () => raw.aggregate([]).lookup(LOOKUP_STAGE.$lookup).toArray(),
+      ],
+      [
+        "redact $function",
+        "$function",
+        "$cond[0].$function",
+        () =>
+          raw
+            .aggregate([])
+            .redact({
+              $cond: [{ $function: JS_FUNCTION }, "$$KEEP", "$$PRUNE"],
+            })
+            .toArray(),
+      ],
+      [
+        "clone then match",
+        "$where",
+        "$where",
+        () => raw.aggregate([]).clone().match(WHERE).toArray(),
+      ],
+      [
+        "library aggregate then addStage",
+        "$where",
+        "$facet.page[0].$match.$where",
+        () => people.aggregate([]).addStage(FACET_STAGE).toArray(),
+      ],
+    ]);
+
+    const legitimate = raw.aggregate([]).match({ name: "Ada" });
+    assert(legitimate instanceof AggregationCursor);
+    assertEquals((await legitimate.toArray()).length, 1);
+  });
+});
+
+test("allowServerJavaScript on the definition lets chained cursor methods through", async (t) => {
+  await withDatabase(t.name, async (db) => {
+    const people = await collection(
+      db,
+      "people",
+      { _id: dbId("person"), ...personFields },
+      { allowServerJavaScript: true },
+    );
+    await people.insertOne(ADA);
+    const raw = people.collection;
+    assertEquals((await raw.find({}).filter(WHERE).toArray()).length, 1);
+    assertEquals(
+      (await raw.aggregate([]).match(FUNCTION_IN_EXPR).toArray()).length,
+      1,
+    );
+    assertEquals(
+      (await raw.aggregate([]).group(ACCUMULATOR_STAGE.$group).toArray())[0]
+        ?.total,
+      1,
     );
   });
 });
