@@ -477,6 +477,23 @@ export function createPrivacyTransformer(
     [...plan.targets.values()].map((t) => t.space).filter((s) => s !== ""),
   );
 
+  const knownSpaces: ReadonlySet<string> = new Set([
+    ...mintedSpaces,
+    ...[...plan.targets.values()].flatMap((t) =>
+      t.paths.flatMap((p) => p.spaces),
+    ),
+    ...Object.values(schemas.scopedMultiCollections ?? {}).map((c) =>
+      extractIdPrefix(c.scope),
+    ),
+  ]);
+
+  const remapKnown = (id: string): string => {
+    const prefix = ID_SHAPE.exec(id)?.[1];
+    return prefix !== undefined && knownSpaces.has(prefix)
+      ? remapId(secret, id, shift)
+      : remapUid(secret, id, shift);
+  };
+
   const assigned = new Map<string, unknown>();
   const owners = new Map<string, Map<string, string>>();
 
@@ -747,7 +764,7 @@ export function createPrivacyTransformer(
       schema: unknown,
     ): unknown => {
       if (looksLikeId(leaf.value, cls.spaces)) {
-        return remapId(secret, leaf.value, shift);
+        return remapKnown(leaf.value);
       }
       if (isObjectId(leaf.value)) {
         return remapObjectId(secret, leaf.value, shift);
@@ -1051,7 +1068,7 @@ export function createPrivacyTransformer(
       const keyPrefix = ID_SHAPE.exec(key)?.[1];
       const mintedKey = keyPrefix !== undefined && mintedSpaces.has(keyPrefix);
       if ((idKey || mintedKey) && looksLikeId(key)) {
-        return remapId(secret, key, shift);
+        return remapKnown(key);
       }
       const day = mapTemporal(key, (wall) => wall + shift);
       if (day !== undefined) return day;
@@ -1099,7 +1116,7 @@ export function createPrivacyTransformer(
               ? fields[path]
               : undefined;
         const pinned = pinSchema !== undefined && keyIsVocabulary(pinSchema);
-        return pinned ? value : remapId(secret, value, shift);
+        return pinned ? value : remapKnown(value);
       }
       if (isObjectId(value)) return remapObjectId(secret, value, shift);
       if (typeof value === "number" && plan.posture === "strict") {

@@ -1339,6 +1339,37 @@ test({
   },
 });
 
+test({
+  name: "leak R9: a string _id whose prefix is no space keeps that prefix in clear",
+  fn: () => {
+    const naturalKey = `${REAL.lastname}:2026`;
+    const schemas: SchemasDefinition = {
+      collections: {
+        handles: { _id: v.string() },
+        posts: {
+          _id: v.string(),
+          handle: personal(v.string(), {
+            role: "technical",
+            treatment: { extract: "remap" },
+          }),
+        },
+      },
+    };
+    const result = extract(
+      schemas,
+      stateWith({
+        handles: [{ _id: naturalKey }],
+        posts: [{ _id: "post-1", handle: naturalKey }],
+      }),
+    );
+    assertNoLeak(result.state, [REAL.lastname]);
+    assertEquals(
+      result.state.collections.posts.content[0].handle,
+      result.state.collections.handles.content[0]._id,
+    );
+  },
+});
+
 test("guard: an ObjectId _id is remapped, keeps its shape and no longer carries the source time", () => {
   const source = new ObjectId("5f1d7c2a9b1e8a3c4d5e6f70");
   const schemas: SchemasDefinition = {
