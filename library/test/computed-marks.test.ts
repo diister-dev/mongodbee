@@ -422,6 +422,39 @@ test("computed marks: a bulkWrite past the limit in one scope still recomputes i
   });
 });
 
+test("computed marks: an update past the limit that moves documents to another scope marks every scope", async (t) => {
+  await withDatabase(t.name, async (db) => {
+    const { topology, expositions } = await open(db, 2);
+    const a = expositions.scope(EXPO_A);
+    const inA = await a.insertOne("participant", { name: "Ada" });
+    const inB = await expositions
+      .scope(EXPO_B)
+      .insertOne("participant", { name: "Bob" });
+    await a.insertMany(
+      "org_membership",
+      [0, 1, 2].map(() => ({
+        participantId: inA,
+        organizationId: ORGANIZATION,
+        status: "active" as const,
+      })),
+    );
+
+    await expositions.collection.updateMany(
+      { _scope: EXPO_A, _type: "org_membership" },
+      { $set: { _scope: EXPO_B, participantId: inB } },
+    );
+
+    assertEquals(
+      (await marks(db)).map((mark) => mark._id),
+      ["participant.activeCount|whole|*"],
+    );
+    await drainComputedPending(db, { topology });
+    assertEquals((await stored(db, inA))?.activeCount, 0);
+    assertEquals((await stored(db, inB))?.activeCount, 3);
+    assertEquals((await checkComputed(db, topology)).drifts, []);
+  });
+});
+
 test("computed marks: a mark for a field that no longer exists is discarded", async (t) => {
   await withDatabase(t.name, async (db) => {
     const { topology } = await open(db, 10);
