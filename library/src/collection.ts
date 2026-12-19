@@ -21,6 +21,7 @@ import {
 import { EventEmitter } from "./events.ts";
 import { watchEvent } from "./change-stream.ts";
 import { ambientSessionCollection, getSessionContext } from "./session.ts";
+import { refuseServerJavaScript } from "./server-javascript.ts";
 import {
   type DriverCollectionOptions,
   type ReadOptions,
@@ -734,17 +735,21 @@ export async function collection<
     }
   }
 
-  const collection = maintainedCollection(
-    db,
-    readingCollection<TInput, typeof opts>(db, collectionName, opts),
-    collectionName,
-    COMPUTED_ROOT in collectionSchema,
+  const collection = refuseServerJavaScript(
+    maintainedCollection(
+      db,
+      readingCollection<TInput, typeof opts>(db, collectionName, opts),
+      collectionName,
+      COMPUTED_ROOT in collectionSchema,
+    ),
   );
-  const documents = maintainedCollection(
-    db,
-    readingCollection<StoredDocument, typeof opts>(db, collectionName, opts),
-    collectionName,
-    COMPUTED_ROOT in collectionSchema,
+  const documents = refuseServerJavaScript(
+    maintainedCollection(
+      db,
+      readingCollection<StoredDocument, typeof opts>(db, collectionName, opts),
+      collectionName,
+      COMPUTED_ROOT in collectionSchema,
+    ),
   );
   await init();
 

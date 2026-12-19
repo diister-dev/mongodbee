@@ -33,6 +33,7 @@ import {
   refuseProjection,
 } from "./typed-reads.ts";
 import { ambientSessionCollection, getSessionContext } from "./session.ts";
+import { refuseServerJavaScript } from "./server-javascript.ts";
 import { COMPUTED_ROOT } from "./computed-guard.ts";
 import { maintainedCollection } from "./computed-maintenance.ts";
 import {
@@ -851,18 +852,20 @@ export async function scopedMultiCollection<S extends AnySchema>(
       .map(([name]) => name),
   );
 
-  const collection = maintainedCollection(
-    db,
-    readingCollection<StoredDocument, DriverCollectionOptions>(
+  const collection = refuseServerJavaScript(
+    maintainedCollection(
       db,
+      readingCollection<StoredDocument, DriverCollectionOptions>(
+        db,
+        collectionName,
+        {
+          readPreference: config.readPreference,
+          readConcern: config.readConcern,
+        },
+      ),
       collectionName,
-      {
-        readPreference: config.readPreference,
-        readConcern: config.readConcern,
-      },
+      Object.values(types).some((fields) => COMPUTED_ROOT in fields),
     ),
-    collectionName,
-    Object.values(types).some((fields) => COMPUTED_ROOT in fields),
   );
   const sessionContext = getSessionContext(db.client);
 

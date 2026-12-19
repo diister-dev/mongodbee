@@ -25,6 +25,7 @@ import {
 import { isSchemaManaged } from "./runtime-config.ts";
 import { sanitizeForMongoDB } from "./sanitizer.ts";
 import { ambientSessionCollection, getSessionContext } from "./session.ts";
+import { refuseServerJavaScript } from "./server-javascript.ts";
 import {
   createOperationTracer,
   filterKeys,
@@ -317,10 +318,8 @@ export async function timeSeriesCollection<
     : undefined;
 
   const sessionContext = getSessionContext(db.client);
-  const collection = readingCollection<m.Document, typeof opts>(
-    db,
-    collectionName,
-    opts,
+  const collection = refuseServerJavaScript(
+    readingCollection<m.Document, typeof opts>(db, collectionName, opts),
   );
 
   const shouldAutoApply =

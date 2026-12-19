@@ -1,0 +1,181 @@
+import type * as m from "mongodb";
+
+export type ServerJavaScriptOperator = "$where" | "$function" | "$accumulator";
+
+const SERVER_JAVASCRIPT_OPERATORS: ReadonlySet<string> =
+  new Set<ServerJavaScriptOperator>(["$where", "$function", "$accumulator"]);
+
+/** A filter, update, pipeline or option held `$where`, `$function` or `$accumulator` as a key; nothing was sent. */
+export class ServerJavaScriptError extends Error {
+  override readonly name = "ServerJavaScriptError";
+  readonly operator: ServerJavaScriptOperator;
+  readonly path: string;
+  readonly method: string;
+
+  constructor(
+    method: string,
+    found: { operator: ServerJavaScriptOperator; path: string },
+  ) {
+    super(
+      `${method}: server-side JavaScript is refused: ${found.operator} at ${found.path}`,
+    );
+    this.operator = found.operator;
+    this.path = found.path;
+    this.method = method;
+  }
+}
+
+type Found = { operator: ServerJavaScriptOperator; path: string };
+
+function isOperator(key: string): key is ServerJavaScriptOperator {
+  return SERVER_JAVASCRIPT_OPERATORS.has(key);
+}
+
+function isOpaqueValue(value: object): boolean {
+  return (
+    "_bsontype" in value ||
+    value instanceof Date ||
+    value instanceof RegExp ||
+    value instanceof ArrayBuffer ||
+    ArrayBuffer.isView(value)
+  );
+}
+
+function entriesOf(value: object): Iterable<readonly [unknown, unknown]> {
+  return value instanceof Map ? value.entries() : Object.entries(value);
+}
+
+function at(path: string, key: string): string {
+  return path === "" ? key : `${path}.${key}`;
+}
+
+function findServerJavaScript(value: unknown, path = ""): Found | undefined {
+  if (typeof value !== "object" || value === null) return undefined;
+  if (Array.isArray(value)) {
+    for (let index = 0; index < value.length; index++) {
+      const found = findServerJavaScript(value[index], `${path}[${index}]`);
+      if (found) return found;
+    }
+    return undefined;
+  }
+  if (isOpaqueValue(value)) return undefined;
+  const serialized = (value as { toBSON?: unknown }).toBSON;
+  if (typeof serialized === "function") {
+    return findServerJavaScript(serialized.call(value), path);
+  }
+  for (const [key, child] of entriesOf(value)) {
+    if (typeof key !== "string") continue;
+    const keyPath = at(path, key);
+    if (isOperator(key)) return { operator: key, path: keyPath };
+    const found = findServerJavaScript(child, keyPath);
+    if (found) return found;
+  }
+  return undefined;
+}
+
+function refuse(method: string, value: unknown, path = ""): void {
+  const found = findServerJavaScript(value, path);
+  if (found) throw new ServerJavaScriptError(method, found);
+}
+
+type ArgumentRole =
+  | "filter"
+  | "update"
+  | "pipeline"
+  | "options"
+  | "operations"
+  | "replacement"
+  | "key";
+
+const FILTER_READ: readonly ArgumentRole[] = ["filter", "options"];
+const FILTER_UPDATE: readonly ArgumentRole[] = ["filter", "update", "options"];
+const FILTER_REPLACE: readonly ArgumentRole[] = [
+  "filter",
+  "replacement",
+  "options",
+];
+const PIPELINE: readonly ArgumentRole[] = ["pipeline", "options"];
+
+const ARGUMENT_ROLES: ReadonlyMap<string, readonly ArgumentRole[]> = new Map(
+  Object.entries({
+    find: FILTER_READ,
+    findOne: FILTER_READ,
+    countDocuments: FILTER_READ,
+    distinct: ["key", "filter", "options"],
+    aggregate: PIPELINE,
+    watch: PIPELINE,
+    updateOne: FILTER_UPDATE,
+    updateMany: FILTER_UPDATE,
+    replaceOne: FILTER_REPLACE,
+    deleteOne: FILTER_READ,
+    deleteMany: FILTER_READ,
+    findOneAndDelete: FILTER_READ,
+    findOneAndReplace: FILTER_REPLACE,
+    findOneAndUpdate: FILTER_UPDATE,
+    bulkWrite: ["operations", "options"],
+  }),
+);
+
+const BULK_STORED_DOCUMENT: Readonly<Record<string, string>> = {
+  insertOne: "document",
+  replaceOne: "replacement",
+};
+
+function refuseBulkOperations(operations: unknown): void {
+  if (!Array.isArray(operations)) {
+    refuse("bulkWrite", operations, "operations");
+    return;
+  }
+  for (const [index, operation] of operations.entries()) {
+    if (typeof operation !== "object" || operation === null) continue;
+    for (const [kind, spec] of Object.entries(operation)) {
+      if (typeof spec !== "object" || spec === null) continue;
+      const kindPath = `operations[${index}].${kind}`;
+      for (const [field, value] of Object.entries(spec)) {
+        if (field !== BULK_STORED_DOCUMENT[kind]) {
+          refuse("bulkWrite", value, at(kindPath, field));
+        }
+      }
+    }
+  }
+}
+
+function withoutSession(options: unknown): unknown {
+  if (typeof options !== "object" || options === null) return options;
+  const { session: _session, ...rest } = options as { session?: unknown };
+  return rest;
+}
+
+function refuseArguments(
+  method: string,
+  roles: readonly ArgumentRole[],
+  args: readonly unknown[],
+): void {
+  for (const [position, role] of roles.entries()) {
+    const argument = args[position];
+    if (role === "operations") refuseBulkOperations(argument);
+    else if (role === "options") refuse(method, withoutSession(argument), role);
+    else if (role !== "replacement" && role !== "key") {
+      refuse(method, argument, role);
+    }
+  }
+}
+
+export function refuseServerJavaScript<T extends m.Document>(
+  target: m.Collection<T>,
+): m.Collection<T> {
+  return new Proxy(target, {
+    get(object, property, receiver) {
+      const value = Reflect.get(object, property, receiver);
+      if (typeof property !== "string" || typeof value !== "function") {
+        return value;
+      }
+      const roles = ARGUMENT_ROLES.get(property);
+      if (roles === undefined) return value;
+      return (...args: unknown[]) => {
+        refuseArguments(property, roles, args);
+        return value.apply(object, args);
+      };
+    },
+  });
+}

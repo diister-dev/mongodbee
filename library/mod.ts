@@ -59,6 +59,10 @@ export {
   type UpdateOperatorName,
 } from "./src/update-operators.ts";
 export { DocumentValidationError } from "./src/validation-error.ts";
+export {
+  ServerJavaScriptError,
+  type ServerJavaScriptOperator,
+} from "./src/server-javascript.ts";
 export type { Page } from "./src/page.ts";
 export type { TelemetryOptions } from "./src/telemetry.ts";
 export {

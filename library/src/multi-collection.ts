@@ -29,6 +29,7 @@ import {
   upsertInsertFields,
 } from "./guarded-write.ts";
 import { ambientSessionCollection, getSessionContext } from "./session.ts";
+import { refuseServerJavaScript } from "./server-javascript.ts";
 import { COMPUTED_ROOT } from "./computed-guard.ts";
 import { maintainedCollection } from "./computed-maintenance.ts";
 import {
@@ -986,11 +987,13 @@ export async function multiCollection<const T extends MultiCollectionSchema>(
     log.debug(`init(${collectionName}): end`);
   }
 
-  const collection = maintainedCollection(
-    db,
-    readingCollection<StoredDocument, typeof opts>(db, collectionName, opts),
-    collectionName,
-    Object.values(collectionSchema).some((fields) => COMPUTED_ROOT in fields),
+  const collection = refuseServerJavaScript(
+    maintainedCollection(
+      db,
+      readingCollection<StoredDocument, typeof opts>(db, collectionName, opts),
+      collectionName,
+      Object.values(collectionSchema).some((fields) => COMPUTED_ROOT in fields),
+    ),
   );
   await init();
 
