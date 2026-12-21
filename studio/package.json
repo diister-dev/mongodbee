@@ -35,8 +35,10 @@
     "./package.json": "./package.json"
   },
   "dependencies": {
-    "@diister/mongodbee": "0.23.0-beta.50",
-    "mongodb": "7.10.1"
+    "@diister/mongodbee": "0.23.0-beta.50"
+  },
+  "peerDependencies": {
+    "mongodb": "^7.10.1"
   },
   "devDependencies": {
     "@biomejs/biome": "2.5.14",
@@ -46,6 +48,7 @@
     "@types/node": "22.20.4",
     "bun-plugin-svelte": "0.0.6",
     "lucide": "1.47.0",
+    "mongodb": "7.10.1",
     "svelte": "5.57.1",
     "typescript": "6.0.3"
   },

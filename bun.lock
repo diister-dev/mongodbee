@@ -14,7 +14,6 @@
       "dependencies": {
         "@diister/valibot-mock": "0.1.11",
         "@opentelemetry/api": "1.9.1",
-        "mongodb": "7.10.1",
         "valibot": "1.5.0",
       },
       "devDependencies": {
@@ -23,10 +22,12 @@
         "@opentelemetry/sdk-trace-base": "2.11.0",
         "@types/bun": "1.4.2",
         "@types/node": "22.20.4",
+        "mongodb": "7.10.1",
         "typescript": "6.0.3",
       },
       "peerDependencies": {
         "@diister/mongodbee-studio": "0.23.0-beta.50",
+        "mongodb": "^7.10.1",
       },
       "optionalPeers": [
         "@diister/mongodbee-studio",
@@ -37,7 +38,6 @@
       "version": "0.23.0-beta.50",
       "dependencies": {
         "@diister/mongodbee": "0.23.0-beta.50",
-        "mongodb": "7.10.1",
       },
       "devDependencies": {
         "@biomejs/biome": "2.5.14",
@@ -47,8 +47,12 @@
         "@types/node": "22.20.4",
         "bun-plugin-svelte": "0.0.6",
         "lucide": "1.47.0",
+        "mongodb": "7.10.1",
         "svelte": "5.57.1",
         "typescript": "6.0.3",
+      },
+      "peerDependencies": {
+        "mongodb": "^7.10.1",
       },
     },
   },
