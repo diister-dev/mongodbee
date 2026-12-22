@@ -108,6 +108,7 @@ async function appliedRecords(db: Db): Promise<string[]> {
 }
 
 const LEASE_MS = 1_500;
+const RUN_ARGS = "Deno" in globalThis ? ["run", "-A", "--no-check"] : [];
 
 /** A `migrate` in a process of its own, with a short lease. */
 async function migrateElsewhere(cwd: string): Promise<{
@@ -123,7 +124,7 @@ await migrateCommand({ cwd: ${JSON.stringify(cwd)}, force: true, lock: { leaseMs
 process.exit(0);
 `,
   );
-  const child = spawn(process.execPath, [script], {
+  const child = spawn(process.execPath, [...RUN_ARGS, script], {
     stdio: ["ignore", "pipe", "pipe"],
   });
   let output = "";
@@ -185,7 +186,7 @@ test({
       await migrateCommand({ cwd, force: true });
       assert(Date.now() - started < 15_000);
       assertEquals(await items(), [10]);
-    }, `if (process.argv[1]?.includes("run-")) { require("node:fs").writeSync(1, "AT WORK"); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0); }`);
+    }, `if (process.argv[1]?.includes("run-")) { process.getBuiltinModule("node:fs").writeSync(1, "AT WORK"); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0); }`);
   },
 });
 
@@ -206,7 +207,7 @@ test({
         `applied ${BASE}`,
         `applied ${TENFOLD}`,
       ]);
-    }, `if (process.argv[1]?.includes("run-")) { require("node:fs").writeSync(1, "AT WORK"); process.kill(process.pid, "SIGSTOP"); }`);
+    }, `if (process.argv[1]?.includes("run-")) { process.getBuiltinModule("node:fs").writeSync(1, "AT WORK"); process.kill(process.pid, "SIGSTOP"); }`);
   },
 });
 
