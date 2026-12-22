@@ -115,3 +115,8 @@ validator byte for byte.
   which MongoDB refuses when the collection is created. Such a field is now
   left to Valibot, and such an array only checked to be one. Affected: only the
   schemas holding one of these forms.
+- **Options of mixed types, or listed twice.** A `picklist` or `enum` holding
+  strings and numbers took the type of its first option: MongoDB refused `0`
+  under `picklist(["auto", 0])`. An option listed twice (two enum names for one
+  value, two picklists spread together) made MongoDB refuse the collection's
+  creation. Affected: only these two forms.

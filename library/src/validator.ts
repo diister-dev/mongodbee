@@ -155,6 +155,17 @@ function buildPipelineResult(pipe: any) {
     }, {});
 }
 
+function bsonTypeOfOptions(options: readonly unknown[]): string | string[] {
+  const types = [
+    ...new Set(
+      options.map((option) =>
+        typeof option === "number" ? "number" : "string",
+      ),
+    ),
+  ];
+  return types.length === 1 ? types[0] : types;
+}
+
 function constructorToValidator(
   schema: UnknownSchema | UnknownValidation,
   ctx: { lazyStack: Set<v.LazySchema<any>> } = { lazyStack: new Set() },
@@ -378,59 +389,13 @@ function constructorToValidator(
           description: s.message ?? `must be ${s.literal}`,
         };
       }
-      case "enum": {
-        const s = schema as v.EnumSchema<any, any>;
-
-        // Get all the enum values (filtering out the keys in numeric enums)
-        const enumValues = s.options.filter(
-          (value) => typeof value === "string" || typeof value === "number",
-        );
-
-        // Determine bsonType based on the actual values
-        const firstValue = enumValues[0];
-        let bsonType: string;
-
-        switch (typeof firstValue) {
-          case "string":
-            bsonType = "string";
-            break;
-          case "number":
-            bsonType = "number";
-            break;
-          default:
-            bsonType = "string";
-        }
-
-        return {
-          bsonType,
-          enum: enumValues,
-          description: s.message ?? `must be one of the allowed values`,
-        };
-      }
+      case "enum":
       case "picklist": {
         const s = schema as v.PicklistSchema<any, any>;
-
-        // Get all the picklist values
-        const picklistValues = s.options;
-
-        // Determine bsonType based on the actual values
-        const firstValue = picklistValues[0];
-        let bsonType: string;
-
-        switch (typeof firstValue) {
-          case "string":
-            bsonType = "string";
-            break;
-          case "number":
-            bsonType = "number";
-            break;
-          default:
-            bsonType = "string";
-        }
-
         return {
-          bsonType,
-          enum: picklistValues,
+          bsonType: bsonTypeOfOptions(s.options),
+          // $jsonSchema refuses an enum that lists a value twice.
+          enum: [...new Set(s.options)],
           description: s.message ?? `must be one of the allowed values`,
         };
       }
