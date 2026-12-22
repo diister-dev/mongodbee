@@ -46,7 +46,7 @@ import {
   invalidateReadersFor,
   type WriteFootprint,
 } from "./reader-cache.ts";
-import { asMongodbeeWrite } from "./request-context.ts";
+import { asMongodbeeWrite, invalidateReads } from "./request-context.ts";
 import { ClientRegistry } from "./client-registry.ts";
 
 export const DEFAULT_INLINE_RECOMPUTE_LIMIT = 1000;
@@ -1090,10 +1090,12 @@ async function invalidatingReaders<T>(
   footprints: readonly WriteFootprint[],
   write: () => Promise<T>,
 ): Promise<T> {
+  invalidateReads();
   invalidateReadersFor(footprints);
   try {
     return await asMongodbeeWrite(write);
   } finally {
+    invalidateReads();
     invalidateReadersFor(footprints);
     invalidateReadersAtCommit(footprints);
   }

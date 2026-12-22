@@ -24,6 +24,7 @@ import {
 } from "./computed-topology.ts";
 import { getSessionContext } from "./session.ts";
 import { retryOnWriteConflict, TRANSACTION_REPLAY } from "./utils/retry.ts";
+import { idAfter } from "./utils/id-cursor.ts";
 import { isRecord } from "./utils/guards.ts";
 import { primaryCollection } from "./read-preference.ts";
 
@@ -542,7 +543,7 @@ async function readSubjects(
   const filter: Filter<StoredDocument> = {
     ...locationFilter(field.at),
     ...(options.scope !== undefined && { _scope: options.scope }),
-    ...(options.after !== undefined && { _id: { $gt: options.after } }),
+    ...(options.after !== undefined && idAfter(options.after)),
   };
   return toSubjects(
     await storedCollection(db, field.at.collection)

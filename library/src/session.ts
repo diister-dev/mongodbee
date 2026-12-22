@@ -5,6 +5,7 @@ import { PRIMARY } from "./read-preference.ts";
 import { asMongodbeeWrite, invalidateReads } from "./request-context.ts";
 import { getTransactionTracer } from "./telemetry.ts";
 import {
+  type AfterCommit,
   runInTransactionScope,
   runOutsideTransactionScope,
   type TransactionRun,
@@ -38,6 +39,19 @@ const MAX_TIME_MS_EXPIRED = 50;
 
 function hasErrorLabel(error: unknown, label: string): boolean {
   return error instanceof m.MongoError && error.hasErrorLabel(label);
+}
+
+/**
+ * Whether the server itself answered that the probe transaction cannot run.
+ * An unreachable server or a primary election says nothing about transactions.
+ */
+function refusesTransactions(error: unknown): boolean {
+  return (
+    error instanceof m.MongoServerError &&
+    !error.hasErrorLabel("TransientTransactionError") &&
+    !error.hasErrorLabel("UnknownTransactionCommitResult") &&
+    !error.hasErrorLabel("RetryableWriteError")
+  );
 }
 
 /**
@@ -94,6 +108,7 @@ async function commitWithRetry(
  * @param mongoClient - MongoDB client instance
  * @param mongoDb - MongoDB database instance
  * @returns A promise that resolves to true if transactions are enabled, false otherwise
+ * @throws The probe's error when the server could not be asked; nothing is cached then
  * @internal
  */
 export async function checkTransactionEnabled(
@@ -156,8 +171,9 @@ export async function checkTransactionEnabled(
       await session.commitTransaction();
       transactionSupportCache.set(mongoClient, true);
       return true;
-    } catch (_) {
-      await session.abortTransaction();
+    } catch (probeError) {
+      if (session.inTransaction()) await session.abortTransaction();
+      if (!refusesTransactions(probeError)) throw probeError;
       transactionSupportCache.set(mongoClient, false);
       return false;
     } finally {
@@ -294,6 +310,15 @@ export function createSessionContext(mongoClient: MongoClient): {
       : undefined;
   }
 
+  /** Outside the ended session, which a callback registered late still sees. */
+  async function runAfterCommit(callback: AfterCommit): Promise<void> {
+    try {
+      await outsideTransaction(callback);
+    } catch (error) {
+      log.error("An afterCommit callback failed after the commit", error);
+    }
+  }
+
   async function withSession<T>(
     fn: (session?: ClientSession) => Promise<T>,
     options?: WithSessionOptions,
@@ -303,7 +328,10 @@ export function createSessionContext(mongoClient: MongoClient): {
       transactionsEnabledPromise = checkTransactionEnabled(
         mongoClient,
         mongoClient.db(),
-      );
+      ).catch((error) => {
+        transactionsEnabledPromise = undefined;
+        throw error;
+      });
     }
 
     const transactionsEnabled = await transactionsEnabledPromise;
@@ -320,57 +348,58 @@ export function createSessionContext(mongoClient: MongoClient): {
       return await fn(session);
     }
 
-    const newSession = mongoClient.startSession();
-    const ambient = { session: newSession, detachment: detachment.get() };
-    const committed = await asyncSession.run(ambient, () => {
-      const txOptions = transactionOptions(options);
-      const startedAt = Date.now();
-      const canRetry = (e: unknown) =>
-        options?.retry === true &&
-        hasErrorLabel(e, "TransientTransactionError") &&
-        Date.now() - startedAt < TRANSACTION_RETRY_BUDGET_MS;
-      const execute = async () => {
-        try {
-          while (true) {
-            newSession.startTransaction(txOptions);
-            let result: TransactionRun<T>;
-            try {
-              result = await runInTransactionScope(() => fn(newSession));
-            } catch (e) {
-              if (newSession.inTransaction()) {
-                await newSession.abortTransaction();
-              }
-              if (canRetry(e)) continue;
-              throw e;
-            }
+    const txOptions = transactionOptions(options);
+    const startedAt = Date.now();
+    const canRetry = (e: unknown) =>
+      options?.retry === true &&
+      hasErrorLabel(e, "TransientTransactionError") &&
+      Date.now() - startedAt < TRANSACTION_RETRY_BUDGET_MS;
+    const attempt = async (
+      newSession: ClientSession,
+    ): Promise<TransactionRun<T>> => {
+      try {
+        newSession.startTransaction(txOptions);
+        return await runInTransactionScope(
+          () => fn(newSession),
+          async () => {
             try {
               await asMongodbeeWrite(() =>
                 commitWithRetry(newSession, startedAt),
               );
-            } catch (e) {
-              if (canRetry(e)) continue;
-              throw e;
             } finally {
               invalidateReads();
-              for (const invalidate of result.atCommit) invalidate();
             }
-            return result;
-          }
-        } finally {
-          await newSession.endSession();
-        }
-      };
-      const txTracer = getTransactionTracer(mongoClient);
-      return txTracer
-        ? txTracer.withTransaction(newSession, execute)
-        : execute();
-    });
-    for (const callback of committed.afterCommit) {
-      try {
-        await callback();
-      } catch (error) {
-        log.error("An afterCommit callback failed after the commit", error);
+          },
+          runAfterCommit,
+        );
+      } catch (e) {
+        if (newSession.inTransaction()) await newSession.abortTransaction();
+        throw e;
+      } finally {
+        await newSession.endSession();
       }
+    };
+    const execute = async (watch?: (session: ClientSession) => void) => {
+      let causality: m.Timestamp | undefined;
+      while (true) {
+        const newSession = mongoClient.startSession();
+        if (causality) newSession.advanceOperationTime(causality);
+        watch?.(newSession);
+        const ambient = { session: newSession, detachment: detachment.get() };
+        try {
+          return await asyncSession.run(ambient, () => attempt(newSession));
+        } catch (e) {
+          if (!canRetry(e)) throw e;
+          causality = newSession.operationTime;
+        }
+      }
+    };
+    const txTracer = getTransactionTracer(mongoClient);
+    const committed = await (txTracer
+      ? txTracer.withTransaction(execute)
+      : execute());
+    for (const callback of committed.afterCommit) {
+      await runAfterCommit(callback);
     }
     return committed.result;
   }

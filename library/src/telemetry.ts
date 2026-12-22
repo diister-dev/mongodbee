@@ -188,9 +188,12 @@ export interface TransactionTracer {
   /**
    * Runs `run` under an INTERNAL `mongodb.transaction` span recording the
    * outcome (`committed`/`aborted`) and the write-conflict retries of the
-   * operations executed within `session`.
+   * operations executed within the sessions `run` hands to `watch`, one per
+   * attempt.
    */
-  withTransaction<T>(session: ClientSession, run: () => Promise<T>): Promise<T>;
+  withTransaction<T>(
+    run: (watch: (session: ClientSession) => void) => Promise<T>,
+  ): Promise<T>;
 }
 
 const clientTransactionTracers = new WeakMap<MongoClient, TransactionTracer>();
@@ -531,8 +534,7 @@ export function registerClientTelemetry(
   const tracer = resolveTracer(telemetry);
   clientTransactionTracers.set(client, {
     withTransaction<T>(
-      session: ClientSession,
-      run: () => Promise<T>,
+      run: (watch: (session: ClientSession) => void) => Promise<T>,
     ): Promise<T> {
       return tracer.startActiveSpan(
         "mongodb.transaction",
@@ -542,9 +544,10 @@ export function registerClientTelemetry(
         },
         async (span) => {
           const counter = { count: 0 };
-          transactionRetryCounters.set(session, counter);
           try {
-            const result = await run();
+            const result = await run((session) => {
+              transactionRetryCounters.set(session, counter);
+            });
             span.setAttribute(A.TX_OUTCOME, "committed");
             return result;
           } catch (error) {
@@ -553,7 +556,6 @@ export function registerClientTelemetry(
             throw error;
           } finally {
             span.setAttribute(A.TX_RETRY_COUNT, counter.count);
-            transactionRetryCounters.delete(session);
             span.end();
           }
         },
