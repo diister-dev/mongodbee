@@ -4,6 +4,22 @@ import { test } from "./+harness.ts";
 import { assertEquals, assertRejects } from "./+assert.ts";
 import { TEST_URI, withDatabase } from "./+shared.ts";
 import { getSessionContext } from "../src/session.ts";
+import { collection } from "../src/collection.ts";
+import * as v from "../src/schema.ts";
+
+function transientError(): m.MongoError {
+  const error = new m.MongoError("transient");
+  error.addErrorLabel("TransientTransactionError");
+  return error;
+}
+
+function gate(): { opened: Promise<void>; open: () => void } {
+  let open = () => {};
+  const opened = new Promise<void>((resolve) => {
+    open = resolve;
+  });
+  return { opened, open };
+}
 
 async function relay(): Promise<{
   uri: string;
@@ -81,5 +97,41 @@ test("withSession: a server unreachable at the first call does not turn transact
       await client.close();
       await network.stop();
     }
+  });
+});
+
+test("withSession retry: an operation left over from an aborted attempt never writes into the next one", async (t) => {
+  await withDatabase(t.name, async (db) => {
+    const notes = await collection(db, "notes", { text: v.string() });
+    const { withSession } = getSessionContext(db.client);
+    const secondAttempt = gate();
+    let attempt = 0;
+    let straggler: Promise<unknown> | undefined;
+
+    await withSession(
+      async () => {
+        attempt++;
+        if (attempt === 1) {
+          straggler = secondAttempt.opened
+            .then(() => notes.insertOne({ text: "from attempt 1" }))
+            .then(
+              () => "written",
+              () => "refused",
+            );
+          await notes.insertOne({ text: "attempt 1" });
+          throw transientError();
+        }
+        await notes.insertOne({ text: "attempt 2" });
+        secondAttempt.open();
+        await straggler;
+      },
+      { retry: true },
+    );
+
+    assertEquals(await straggler, "refused");
+    assertEquals(
+      (await notes.find({}).toArray()).map((note) => note.text),
+      ["attempt 2"],
+    );
   });
 });

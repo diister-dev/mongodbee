@@ -338,51 +338,56 @@ export function createSessionContext(mongoClient: MongoClient): {
       return await fn(session);
     }
 
-    const newSession = mongoClient.startSession();
-    const ambient = { session: newSession, detachment: detachment.get() };
-    const committed = await asyncSession.run(ambient, () => {
-      const txOptions = transactionOptions(options);
-      const startedAt = Date.now();
-      const canRetry = (e: unknown) =>
-        options?.retry === true &&
-        hasErrorLabel(e, "TransientTransactionError") &&
-        Date.now() - startedAt < TRANSACTION_RETRY_BUDGET_MS;
-      const execute = async () => {
+    const txOptions = transactionOptions(options);
+    const startedAt = Date.now();
+    const canRetry = (e: unknown) =>
+      options?.retry === true &&
+      hasErrorLabel(e, "TransientTransactionError") &&
+      Date.now() - startedAt < TRANSACTION_RETRY_BUDGET_MS;
+    const attempt = async (
+      newSession: ClientSession,
+    ): Promise<TransactionRun<T>> => {
+      try {
+        newSession.startTransaction(txOptions);
+        let result: TransactionRun<T>;
         try {
-          while (true) {
-            newSession.startTransaction(txOptions);
-            let result: TransactionRun<T>;
-            try {
-              result = await runInTransactionScope(() => fn(newSession));
-            } catch (e) {
-              if (newSession.inTransaction()) {
-                await newSession.abortTransaction();
-              }
-              if (canRetry(e)) continue;
-              throw e;
-            }
-            try {
-              await asMongodbeeWrite(() =>
-                commitWithRetry(newSession, startedAt),
-              );
-            } catch (e) {
-              if (canRetry(e)) continue;
-              throw e;
-            } finally {
-              invalidateReads();
-              for (const invalidate of result.atCommit) invalidate();
-            }
-            return result;
+          result = await runInTransactionScope(() => fn(newSession));
+        } catch (e) {
+          if (newSession.inTransaction()) {
+            await newSession.abortTransaction();
           }
-        } finally {
-          await newSession.endSession();
+          throw e;
         }
-      };
-      const txTracer = getTransactionTracer(mongoClient);
-      return txTracer
-        ? txTracer.withTransaction(newSession, execute)
-        : execute();
-    });
+        try {
+          await asMongodbeeWrite(() => commitWithRetry(newSession, startedAt));
+        } finally {
+          invalidateReads();
+          for (const invalidate of result.atCommit) invalidate();
+        }
+        return result;
+      } finally {
+        await newSession.endSession();
+      }
+    };
+    const execute = async (watch?: (session: ClientSession) => void) => {
+      let causality: m.Timestamp | undefined;
+      while (true) {
+        const newSession = mongoClient.startSession();
+        if (causality) newSession.advanceOperationTime(causality);
+        watch?.(newSession);
+        const ambient = { session: newSession, detachment: detachment.get() };
+        try {
+          return await asyncSession.run(ambient, () => attempt(newSession));
+        } catch (e) {
+          if (!canRetry(e)) throw e;
+          causality = newSession.operationTime;
+        }
+      }
+    };
+    const txTracer = getTransactionTracer(mongoClient);
+    const committed = await (txTracer
+      ? txTracer.withTransaction(execute)
+      : execute());
     for (const callback of committed.afterCommit) {
       try {
         await callback();
