@@ -657,6 +657,7 @@ export async function migrateCommand(
                   // Create applier for this migration
                   const applier = createMongodbApplier(db, migration, {
                     currentMigrationId: migration.id,
+                    onlyInstance: instance.collectionName,
                   });
 
                   // Apply filtered operations
@@ -863,6 +864,7 @@ export async function migrateCommand(
                   // Create applier and apply only filtered operations
                   const applier = createMongodbApplier(db, migration, {
                     currentMigrationId: migration.id,
+                    onlyInstance: instance.collectionName,
                   });
 
                   // Apply filtered operations
@@ -993,6 +995,7 @@ export async function migrateCommand(
                 // Create applier and apply only filtered operations
                 const applier = createMongodbApplier(db, migration, {
                   currentMigrationId: migration.id,
+                  onlyInstance: instance.collectionName,
                 });
 
                 // Apply filtered operations

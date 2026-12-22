@@ -225,9 +225,15 @@ export interface MongodbApplierOptions {
    * Defaults to a no-op, so it costs nothing when unused.
    */
   onProgress?: (event: MigrationProgressEvent) => void;
+  /**
+   * Limits the operations on "every instance of a model" to this one. A
+   * catch-up replays a migration for the instance that missed it, and the
+   * others already have it.
+   */
+  onlyInstance?: string;
 }
 
-const DEFAULT_OPTIONS: Required<MongodbApplierOptions> = {
+const DEFAULT_OPTIONS: Required<Omit<MongodbApplierOptions, "onlyInstance">> = {
   strictValidation: true,
   batchSize: 1000,
   currentMigrationId: "unknown",
@@ -341,6 +347,13 @@ export function createMongodbApplier(
       reporter.add(batch.length);
     }
     reporter.done();
+  }
+
+  async function instancesToMigrate(modelType: string): Promise<string[]> {
+    const instances = await discoverMultiCollectionInstances(db, modelType);
+    return options.onlyInstance === undefined
+      ? instances
+      : instances.filter((name) => name === options.onlyInstance);
   }
 
   /**
@@ -1808,10 +1821,7 @@ export function createMongodbApplier(
 
     seed_multimodel_instances_type: {
       apply: async (operation) => {
-        const instances = await discoverMultiCollectionInstances(
-          db,
-          operation.modelType,
-        );
+        const instances = await instancesToMigrate(operation.modelType);
 
         if (instances.length === 0) {
           log.warn(`No instances found for model type ${operation.modelType}`);
@@ -1875,10 +1885,7 @@ export function createMongodbApplier(
         }
       },
       reverse: async (operation) => {
-        const instances = await discoverMultiCollectionInstances(
-          db,
-          operation.modelType,
-        );
+        const instances = await instancesToMigrate(operation.modelType);
 
         const sig = `${operation.modelType}:${operation.documentType}`;
         for (const collectionName of instances) {
@@ -2030,10 +2037,7 @@ export function createMongodbApplier(
 
     transform_multimodel_instances_type: {
       apply: async (operation) => {
-        const instances = await discoverMultiCollectionInstances(
-          db,
-          operation.modelType,
-        );
+        const instances = await instancesToMigrate(operation.modelType);
 
         if (instances.length === 0) {
           log.warn(`No instances found for model type ${operation.modelType}`);
@@ -2083,10 +2087,7 @@ export function createMongodbApplier(
           throw new Error(`Operation is irreversible`);
         }
 
-        const instances = await discoverMultiCollectionInstances(
-          db,
-          operation.modelType,
-        );
+        const instances = await instancesToMigrate(operation.modelType);
 
         for (const collectionName of instances) {
           await transformDocuments(
@@ -2265,10 +2266,7 @@ export function createMongodbApplier(
             where: from.where,
           });
         } else if (from.kind === "multiModelInstances") {
-          const instances = await discoverMultiCollectionInstances(
-            db,
-            from.model,
-          );
+          const instances = await instancesToMigrate(from.model);
           for (const inst of instances) {
             sources.push({
               coll: inst,
@@ -2589,10 +2587,7 @@ export function createMongodbApplier(
 
     delete_multimodel_instances_documents: {
       apply: async (operation) => {
-        const instances = await discoverMultiCollectionInstances(
-          db,
-          operation.modelType,
-        );
+        const instances = await instancesToMigrate(operation.modelType);
         if (instances.length === 0) {
           log.warn(`No instances found for model type ${operation.modelType}`);
           return;
@@ -2726,10 +2721,7 @@ export function createMongodbApplier(
 
     delete_multimodel_instances_type: {
       apply: async (operation) => {
-        const instances = await discoverMultiCollectionInstances(
-          db,
-          operation.modelType,
-        );
+        const instances = await instancesToMigrate(operation.modelType);
 
         if (instances.length === 0) {
           log.warn(`No instances found for model type ${operation.modelType}`);
@@ -3022,10 +3014,7 @@ export function createMongodbApplier(
 
     rename_multimodel_instances_type: {
       apply: async (operation) => {
-        const instances = await discoverMultiCollectionInstances(
-          db,
-          operation.modelType,
-        );
+        const instances = await instancesToMigrate(operation.modelType);
 
         if (instances.length === 0) {
           log.warn(`No instances found for model type ${operation.modelType}`);
@@ -3046,10 +3035,7 @@ export function createMongodbApplier(
         }
       },
       reverse: async (operation) => {
-        const instances = await discoverMultiCollectionInstances(
-          db,
-          operation.modelType,
-        );
+        const instances = await instancesToMigrate(operation.modelType);
 
         for (const collectionName of instances) {
           const collection = primaryCollection(db, collectionName);

@@ -250,6 +250,9 @@ export function filterOperationsForModelType(
 
       case "seed_multimodel_instances_type":
       case "transform_multimodel_instances_type":
+      case "rename_multimodel_instances_type":
+      case "delete_multimodel_instances_type":
+      case "delete_multimodel_instances_documents":
         return op.modelType === modelType;
 
       // A flow-to-scope that reads FROM every instance of this model is a
