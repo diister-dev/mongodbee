@@ -5,6 +5,7 @@ export type AfterCommit = () => unknown;
 interface TransactionScope {
   readonly afterCommit: AfterCommit[];
   readonly atCommit: (() => void)[];
+  outcome: "running" | "committed" | "aborted";
 }
 
 const transactionScope = contextVariable<TransactionScope>(
@@ -14,15 +15,30 @@ const transactionScope = contextVariable<TransactionScope>(
 export interface TransactionRun<T> {
   readonly result: T;
   readonly afterCommit: readonly AfterCommit[];
-  readonly atCommit: readonly (() => void)[];
 }
 
 export async function runInTransactionScope<T>(
   fn: () => Promise<T>,
+  commit: () => Promise<void>,
 ): Promise<TransactionRun<T>> {
-  const scope: TransactionScope = { afterCommit: [], atCommit: [] };
-  const result = await transactionScope.run(scope, fn);
-  return { result, afterCommit: scope.afterCommit, atCommit: scope.atCommit };
+  const scope: TransactionScope = {
+    afterCommit: [],
+    atCommit: [],
+    outcome: "running",
+  };
+  try {
+    const result = await transactionScope.run(scope, fn);
+    try {
+      await commit();
+    } finally {
+      for (const invalidate of scope.atCommit) invalidate();
+    }
+    scope.outcome = "committed";
+    return { result, afterCommit: scope.afterCommit };
+  } catch (error) {
+    scope.outcome = "aborted";
+    throw error;
+  }
 }
 
 export function runOutsideTransactionScope<T>(fn: () => T): T {
@@ -39,9 +55,10 @@ export function deferToCommit(action: () => void): void {
 
 export async function afterCommit(callback: AfterCommit): Promise<void> {
   const scope = transactionScope.get();
-  if (scope) {
+  if (scope?.outcome === "running") {
     scope.afterCommit.push(callback);
     return;
   }
+  if (scope?.outcome === "aborted") return;
   await callback();
 }

@@ -349,22 +349,21 @@ export function createSessionContext(mongoClient: MongoClient): {
     ): Promise<TransactionRun<T>> => {
       try {
         newSession.startTransaction(txOptions);
-        let result: TransactionRun<T>;
-        try {
-          result = await runInTransactionScope(() => fn(newSession));
-        } catch (e) {
-          if (newSession.inTransaction()) {
-            await newSession.abortTransaction();
-          }
-          throw e;
-        }
-        try {
-          await asMongodbeeWrite(() => commitWithRetry(newSession, startedAt));
-        } finally {
-          invalidateReads();
-          for (const invalidate of result.atCommit) invalidate();
-        }
-        return result;
+        return await runInTransactionScope(
+          () => fn(newSession),
+          async () => {
+            try {
+              await asMongodbeeWrite(() =>
+                commitWithRetry(newSession, startedAt),
+              );
+            } finally {
+              invalidateReads();
+            }
+          },
+        );
+      } catch (e) {
+        if (newSession.inTransaction()) await newSession.abortTransaction();
+        throw e;
       } finally {
         await newSession.endSession();
       }

@@ -4,6 +4,7 @@ import { test } from "./+harness.ts";
 import { assertEquals, assertRejects } from "./+assert.ts";
 import { TEST_URI, withDatabase } from "./+shared.ts";
 import { getSessionContext } from "../src/session.ts";
+import { afterCommit } from "../src/transaction-scope.ts";
 import { collection } from "../src/collection.ts";
 import * as v from "../src/schema.ts";
 
@@ -133,5 +134,48 @@ test("withSession retry: an operation left over from an aborted attempt never wr
       (await notes.find({}).toArray()).map((note) => note.text),
       ["attempt 2"],
     );
+  });
+});
+
+test("afterCommit: a callback registered once the transaction has committed still runs", async (t) => {
+  await withDatabase(t.name, async (db) => {
+    const notes = await collection(db, "notes", { text: v.string() });
+    const { withSession } = getSessionContext(db.client);
+    const committed = gate();
+    const ran: string[] = [];
+    let late: Promise<void> | undefined;
+    await withSession(async () => {
+      await notes.insertOne({ text: "kept" });
+      late = committed.opened.then(() =>
+        afterCommit(() => {
+          ran.push("late");
+        }),
+      );
+    });
+    committed.open();
+    await late;
+    assertEquals(ran, ["late"]);
+  });
+});
+
+test("afterCommit: a callback registered once the transaction has rolled back never runs", async (t) => {
+  await withDatabase(t.name, async (db) => {
+    const { withSession } = getSessionContext(db.client);
+    const ended = gate();
+    const ran: string[] = [];
+    let late: Promise<void> | undefined;
+    await assertRejects(() =>
+      withSession(async () => {
+        late = ended.opened.then(() =>
+          afterCommit(() => {
+            ran.push("late");
+          }),
+        );
+        throw new Error("rollback");
+      }),
+    );
+    ended.open();
+    await late;
+    assertEquals(ran, []);
   });
 });
