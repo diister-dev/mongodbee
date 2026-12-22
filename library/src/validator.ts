@@ -158,7 +158,7 @@ function buildPipelineResult(pipe: any) {
 function constructorToValidator(
   schema: UnknownSchema | UnknownValidation,
   ctx: { lazyStack: Set<v.LazySchema<any>> } = { lazyStack: new Set() },
-) {
+): Record<string, any> | undefined {
   const { kind, type } = schema;
 
   if (kind == "schema") {
@@ -292,7 +292,7 @@ function constructorToValidator(
       }
       case "array": {
         const s = schema as v.ArraySchema<any, undefined>;
-        const items = constructorToValidator(s.item, ctx) as any;
+        const items = constructorToValidator(s.item, ctx);
         const pipes: Record<string, any> = buildPipelineResult(
           (s as any).pipe ?? [],
         );
@@ -311,7 +311,7 @@ function constructorToValidator(
         return {
           ...pipes,
           bsonType: "array",
-          items,
+          ...(items ? { items } : {}),
           description: s.message ?? `must be an array`,
         };
       }
@@ -321,13 +321,9 @@ function constructorToValidator(
       }
       case "nullable": {
         const s = schema as v.OptionalSchema<any, any>;
-        const wrappedValidator = constructorToValidator(s.wrapped, ctx) as any;
+        const wrappedValidator = constructorToValidator(s.wrapped, ctx);
 
-        if (!wrappedValidator) {
-          return {
-            anyOf: [{ bsonType: "null" }],
-          };
-        }
+        if (!wrappedValidator) return;
 
         return {
           anyOf: [wrappedValidator, { bsonType: "null" }],
@@ -335,62 +331,30 @@ function constructorToValidator(
       }
       case "nullish": {
         const s = schema as v.NullishSchema<any, any>;
-        const wrappedValidator = constructorToValidator(s.wrapped, ctx) as any;
+        const wrappedValidator = constructorToValidator(s.wrapped, ctx);
 
-        if (!wrappedValidator) {
-          return {
-            anyOf: [{ bsonType: "null" }],
-          };
-        }
+        if (!wrappedValidator) return;
 
         return {
           anyOf: [wrappedValidator, { bsonType: "null" }],
         };
       }
-      case "union": {
-        const s = schema as v.UnionSchema<any, any>;
-        const anyOf: any[] = [];
-
-        for (const value of s.options) {
-          const element = constructorToValidator(value, ctx);
-          if (element) {
-            anyOf.push(element);
-          }
-        }
-
-        return {
-          anyOf,
-        };
-      }
+      case "union":
       case "variant": {
-        const s = schema as v.VariantSchema<any, any, any>;
-        const anyOf: any[] = [];
-
-        for (const value of s.options) {
-          const element = constructorToValidator(value, ctx);
-          if (element) {
-            anyOf.push(element);
-          }
-        }
-
-        return {
-          anyOf,
-        };
+        const s = schema as v.UnionSchema<any, any>;
+        const anyOf = s.options.map((option: UnknownSchema) =>
+          constructorToValidator(option, ctx),
+        );
+        if (anyOf.includes(undefined)) return;
+        return { anyOf };
       }
       case "intersect": {
         const s = schema as v.IntersectSchema<any, any>;
-        const allOf: any[] = [];
-
-        for (const value of s.options) {
-          const element = constructorToValidator(value, ctx);
-          if (element) {
-            allOf.push(element);
-          }
-        }
-
-        return {
-          allOf,
-        };
+        const allOf = s.options
+          .map((option: UnknownSchema) => constructorToValidator(option, ctx))
+          .filter(Boolean);
+        if (allOf.length === 0) return;
+        return { allOf };
       }
       case "literal": {
         const s = schema as v.LiteralSchema<any, any>;
@@ -678,6 +642,6 @@ export function toMongoValidator(
   schema: v.BaseSchema<unknown, unknown, v.BaseIssue<unknown>>,
 ) {
   return {
-    $jsonSchema: constructorToValidator(schema),
+    $jsonSchema: constructorToValidator(schema) ?? {},
   };
 }

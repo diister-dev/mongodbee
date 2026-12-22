@@ -108,3 +108,10 @@ validator byte for byte.
   and `s` flags were dropped with a warning, so `v.uuid()` (`/…/iu`) refused
   an uppercase uuid. Affected: string fields with two or more regex-based
   actions, or one with the `i`, `m` or `s` flag (`v.uuid()` among them).
+- **`unknown()` and `any()` inside another schema.** `nullable(unknown())`,
+  `nullish(any())` and a union holding `unknown()` produced a validator without
+  that branch: MongoDB refused everything but the other branches, `1` under
+  `nullable(unknown())` included. `array(unknown())` produced `items: null`,
+  which MongoDB refuses when the collection is created. Such a field is now
+  left to Valibot, and such an array only checked to be one. Affected: only the
+  schemas holding one of these forms.
