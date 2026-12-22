@@ -208,20 +208,25 @@ function covers(
 }
 
 const REGEX_TOKEN =
-  /\\u\{([\da-fA-F]+)\}|\\u([dD][89abAB][\da-fA-F]{2})\\u([dD][c-fC-F][\da-fA-F]{2})|\\u([\da-fA-F]{4})|\\[\s\S]|\[\^\]|\[\]|\[|\]/g;
+  /\\u\{([\da-fA-F]+)\}|\\u([dD][89abAB][\da-fA-F]{2})\\u([dD][c-fC-F][\da-fA-F]{2})|\\u([\da-fA-F]{4})|\\[pP]\{([^}]*)\}|\\[\s\S]|\[\^\]|\[\]|\[|\]/g;
+
+/** The properties every supported server knows: `L`, `Lu`, `Nd`… */
+const GENERAL_CATEGORY =
+  /^(?:C[cfnos]?|L[lmotu]?|M[cen]?|N[dlo]?|P[cdefios]?|S[ckmo]?|Z[lps]?)$/;
 
 /**
  * The PCRE spelling of a JavaScript regex source, for the forms PCRE refuses or
  * reads otherwise: `\u` escapes (Bun writes every non-ASCII character of a regex
  * literal as one), `[^]` and `[]`. `undefined` when it holds half a surrogate
- * pair, which no UTF-8 string can.
+ * pair, which no UTF-8 string can, or a property such as `\p{Emoji}`, which the
+ * PCRE of older servers does not know and refuses with the whole collection.
  */
 function pcreSource({ source, unicode }: RegExp): string | undefined {
   let inClass = false;
   let translatable = true;
   const pcre = source.replace(
     REGEX_TOKEN,
-    (token, codePoint, high, low, codeUnit) => {
+    (token, codePoint, high, low, codeUnit, property) => {
       if (codePoint) return unicode ? `\\x{${codePoint}}` : token;
       if (high) {
         if (inClass && !unicode) translatable = false;
@@ -234,6 +239,10 @@ function pcreSource({ source, unicode }: RegExp): string | undefined {
       if (codeUnit) {
         if (/^d[89a-f]/i.test(codeUnit)) translatable = false;
         return `\\x{${codeUnit}}`;
+      }
+      if (property !== undefined) {
+        if (!unicode || !GENERAL_CATEGORY.test(property)) translatable = false;
+        return token;
       }
       if (inClass) {
         if (token.endsWith("]") && !token.startsWith("\\")) inClass = false;

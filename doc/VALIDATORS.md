@@ -29,6 +29,7 @@ only, where the validator is in force, on values every test accepted.
 | `regex`, and actions built on a regex (`uuid`, `email`, …) | `pattern`; flags `i`, `m`, `s` as an inline group `(?ims:…)`; `u`, `g`, `d` dropped | yes, within the JS/PCRE differences below |
 | `base64()` | `pattern` on its alphabet and padding | looser on a length that is not a multiple of 4 |
 | a regex with the `y` or `v` flag | nothing | looser |
+| `emoji()`, a regex with a `\p{…}` other than a short general category (`\p{L}`, `\p{Lu}`) | nothing | looser |
 | any action on `v.date()` | nothing (`bsonType: "date"` only) | looser |
 | `value`, `notValue`, `multipleOf`, `minEntries`, `maxEntries`, `minWords`, `minBytes`, `minGraphemes`, `finite`, `check`, `url`, and the other actions without a regex | nothing | looser |
 
@@ -50,7 +51,9 @@ PCRE (JavaScript's `\s` matches `\u00a0`), and under `m` PCRE breaks lines on
 `\n` only (JavaScript also on `\r`, `\u2028`, `\u2029`). The forms PCRE refuses
 or reads otherwise are rewritten: `\u0041` and `\u{1F600}` as `\x{…}`, `[^]` as
 `[\s\S]`, `[]` as `(?!)`. A regex holding half a surrogate pair is left to
-Valibot.
+Valibot, and so is one with a property such as `\p{Emoji}`, `\p{Alphabetic}` or
+`\p{Script=Greek}`: MongoDB 6.0 does not know them and refuses to create the
+collection.
 
 PCRE also gives up where JavaScript does not: a repeated group, as in
 `^\d+(?:,\d+)*$`, refuses a matching string past a few thousand characters
@@ -151,7 +154,8 @@ validator byte for byte.
 - **`\u` escapes, `[^]` and `[]` in a regex.** PCRE refused them when the
   collection was created, and read `[^]+[a-z]` as one class. Bun writes every
   non-ASCII character of a regex literal as a `\u` escape, so `/é/` created its
-  collection under Node and failed under Bun; `v.emoji()` failed under both.
+  collection under Node and failed under Bun; `v.emoji()` failed under both, and
+  is now left to Valibot.
   Affected: only the patterns holding one of these forms.
 - **Several regexes, one with a group reference or a named group.** Combined in
   one pattern, `\1` pointed at a group of the first regex and MongoDB refused

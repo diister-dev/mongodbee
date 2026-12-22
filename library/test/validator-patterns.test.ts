@@ -87,8 +87,41 @@ for (const [name, [regex, probes]] of Object.entries(DIALECT)) {
     expectExact(t, v.pipe(v.string(), v.regex(regex)), probes));
 }
 
-test("emoji() creates its collection and accepts emojis", (t) =>
-  expectExact(t, v.pipe(v.string(), v.emoji()), ["😀", "👨‍👩‍👧", "🇫🇷", "a"]));
+const PROPERTIES: Record<string, [FieldSchema, readonly string[]]> = {
+  "emoji()": [v.pipe(v.string(), v.emoji()), ["😀", "👨‍👩‍👧", "🇫🇷", "a"]],
+  "a binary property": [
+    v.pipe(v.string(), v.regex(/^\p{Alphabetic}+$/u)),
+    ["été", "1"],
+  ],
+  "a script": [
+    v.pipe(v.string(), v.regex(/^\p{Script=Greek}+$/u)),
+    ["αβγ", "abc"],
+  ],
+  "a category by its long name": [
+    v.pipe(v.string(), v.regex(/^\P{Letter}+$/u)),
+    ["123", "abc"],
+  ],
+};
+
+for (const [name, [field, probes]] of Object.entries(PROPERTIES)) {
+  test(`a property some servers do not know is left to valibot: ${name}`, async (t) => {
+    await withDatabase(t.name, async (db) => {
+      const { stricter } = await compareAcceptance(db, "values", field, probes);
+      assertEquals(stricter, []);
+    });
+    assertEquals(
+      toMongoValidator(v.object({ x: field })).$jsonSchema.properties.x.pattern,
+      undefined,
+    );
+  });
+}
+
+test("a general category is checked by every server", (t) =>
+  expectExact(t, v.pipe(v.string(), v.regex(/^\p{Lu}[\p{L}\P{N}]+$/u)), [
+    "Été",
+    "été",
+    "A1",
+  ]));
 
 test("a regex holding half a surrogate pair is left to valibot", async (t) => {
   await withDatabase(t.name, async (db) => {
