@@ -2,6 +2,7 @@ import {
   applyCollectionIndexes,
   applyMultiCollectionIndexes,
   applyScopedMultiCollectionIndexes,
+  UniqueIndexBlockedError,
 } from "../src/indexes-applier.ts";
 import {
   type CompositeIndexDescriptor,
@@ -355,3 +356,34 @@ test("a collation change that is not rebuilt is logged with the index's name", a
     assertEquals(collation?.numericOrdering, false);
   });
 });
+
+for (const [family, apply] of Object.entries(FAMILIES)) {
+  test(`${family}: a unique index a hand-made one blocks fails, before anything changes`, async (t) => {
+    await withDatabase(t.name, async (db) => {
+      const collection = await db.createCollection("users");
+      await apply(collection, indexed({ unique: true }));
+      const [declared] = await uniqueIndexes(collection);
+      await collection.dropIndex(declared);
+      await collection.createIndex({ email: 1, at: 1 }, { name: declared });
+      const before = await namesOf(collection);
+
+      const failure = await apply(collection, {
+        email: withIndex(v.string(), { unique: true }),
+        nick: withIndex(v.string()),
+      }).then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+      assertEquals(failure instanceof UniqueIndexBlockedError, true);
+      const { message } = failure as UniqueIndexBlockedError;
+      for (const part of ['"users"', `"${declared}"`, '{"email":1,"at":1}']) {
+        assertEquals(message.includes(part), true, message);
+      }
+      assertEquals(await namesOf(collection), before);
+
+      await collection.dropIndex(declared);
+      await apply(collection, indexed({ unique: true }));
+      assertEquals(await uniqueIndexes(collection), [declared]);
+    });
+  });
+}

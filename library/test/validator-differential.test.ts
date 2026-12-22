@@ -113,6 +113,54 @@ const STRING_ACTIONS: readonly Action[] = [
   ].map((regex) => ({ label: `regex(${regex})`, action: v.regex(regex) })),
 ] as readonly Action[];
 
+const CHARACTERS = ["a", "b", "1", "-", " ", "\n", "é", "😀", "\uffee"];
+const REGEX_ATOMS = [
+  "a",
+  "b",
+  "-",
+  ".",
+  "\\w",
+  "\\W",
+  "\\S",
+  "\\D",
+  "[^a]",
+  "[^-]",
+  "[ab]",
+  "[\\u0080-\\uffff]",
+  "(?:.a?)",
+  "(?:b|.)",
+  "(?:[^a]b)",
+  "(?!.a)",
+  "(?!a)",
+  "(?=.b?)",
+  "(.)",
+  "😀",
+];
+const QUANTIFIERS = ["", "", "", "+", "*", "?", "{2}", "{1,3}", "{2,}", "+?"];
+
+function randomRegex(random: Random): Action {
+  const atoms = Array.from({ length: 1 + Math.floor(random() * 3) }, () => {
+    const atom = pick(random, REGEX_ATOMS);
+    return /^\(\?[!=]/.test(atom) ? atom : atom + pick(random, QUANTIFIERS);
+  });
+  const body = atoms.join(random() < 0.15 ? "|" : "");
+  const source = random() < 0.8 ? `^(?:${body})$` : body;
+  const regex = new RegExp(source, random() < 0.2 ? "u" : "");
+  return {
+    label: `regex(${regex})`,
+    action: v.regex(regex) as unknown as PipeAction,
+  };
+}
+
+function randomString(random: Random): string {
+  if (random() < 0.4) return pick(random, STRINGS);
+  return some(random, 4, () => pick(random, CHARACTERS)).join("");
+}
+
+function randomStringAction(random: Random): Action {
+  return random() < 0.4 ? randomRegex(random) : pick(random, STRING_ACTIONS);
+}
+
 const NUMBER_ACTIONS: readonly Action[] = [
   ...[0, 3, 5].flatMap((n) => [
     { label: `minValue(${n})`, action: v.minValue(n) },
@@ -205,8 +253,8 @@ function wrapper(
 const LEAVES: readonly ((random: Random) => Node)[] = [
   (random) =>
     pipeNode(
-      leaf("string()", v.string(), STRINGS),
-      some(random, 3, () => pick(random, STRING_ACTIONS)),
+      { ...leaf("string()", v.string(), STRINGS), value: randomString },
+      some(random, 3, () => randomStringAction(random)),
     ),
   (random) =>
     pipeNode(
@@ -293,7 +341,7 @@ function schemaNode(random: Random, depth = 0): Node {
     },
     () => {
       const item = child();
-      const key = pick(random, STRING_ACTIONS);
+      const key = randomStringAction(random);
       return wrapper(
         `record<${key.label}>`,
         [item],
@@ -301,7 +349,7 @@ function schemaNode(random: Random, depth = 0): Node {
           v.record(piped(v.string(), key.action) as v.GenericSchema<string>, s),
         (r) =>
           Object.fromEntries(
-            some(r, 3, () => [pick(r, STRINGS) || "a", item.value(r)]),
+            some(r, 3, () => [randomString(r) || "a", item.value(r)]),
           ),
       );
     },

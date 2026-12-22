@@ -1,4 +1,5 @@
 import type * as v from "./schema.ts";
+import { splitsCharacters } from "./regex-units.ts";
 import { createLogger } from "./utils/logger.ts";
 
 const log = createLogger("validator");
@@ -220,8 +221,11 @@ const GENERAL_CATEGORY =
  * literal as one), `[^]` and `[]`. `undefined` when it holds half a surrogate
  * pair, which no UTF-8 string can, or a property such as `\p{Emoji}`, which the
  * PCRE of older servers does not know and refuses with the whole collection.
+ * A regex that counts UTF-16 units also lets any string with a character of two
+ * units through: valibot counts them.
  */
-function pcreSource({ source, unicode }: RegExp): string | undefined {
+function pcreSource(regex: RegExp): string | undefined {
+  const { source, unicode } = regex;
   let inClass = false;
   let translatable = true;
   const pcre = source.replace(
@@ -254,7 +258,8 @@ function pcreSource({ source, unicode }: RegExp): string | undefined {
       return token;
     },
   );
-  return translatable ? pcre : undefined;
+  if (!translatable) return undefined;
+  return splitsCharacters(regex) ? `(?:${pcre})|${ASTRAL_CHARACTER}` : pcre;
 }
 
 function allPatterns(patterns: readonly string[]): string {

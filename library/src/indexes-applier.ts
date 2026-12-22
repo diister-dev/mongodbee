@@ -267,33 +267,69 @@ function hasSameSpec(
   );
 }
 
+/** A declared index the database does not hold as declared, and why it stays so. */
+interface HeldIndex {
+  planned: PlannedIndex;
+  existing: ExistingIndex;
+  message: string;
+  /** Whether documents a unique declaration forbids are accepted. */
+  isUnenforced: boolean;
+}
+
+export interface IndexPlan {
+  toCreate: PlannedIndex[];
+  toDrop: string[];
+  held: HeldIndex[];
+  /** Undeclared indexes under a name of ours that mongodbee did not create. */
+  foreign: string[];
+}
+
+/** A unique index is declared, and an index made by hand keeps it from existing. */
+export class UniqueIndexBlockedError extends Error {
+  override readonly name = "UniqueIndexBlockedError";
+  readonly collectionName: string;
+  readonly indexNames: readonly string[];
+
+  constructor(collectionName: string, held: readonly HeldIndex[]) {
+    super(
+      held
+        .map(({ planned, message }) => {
+          const { name } = planned.options;
+          return `collection "${collectionName}": unique index "${name}" on ${JSON.stringify(planned.key)} ${message}. Nothing enforces its uniqueness: drop or rename that index, then start again`;
+        })
+        .join("; "),
+    );
+    this.collectionName = collectionName;
+    this.indexNames = held.map(({ planned }) => `${planned.options.name}`);
+  }
+}
+
 /**
- * Compares the indexes of a collection with the declared ones. A declaration is
- * first matched by name; one with no index under its name is served by an
- * identical index that stays, whatever its name, since MongoDB refuses to build
- * the same index twice. Orphans are the undeclared indexes `isOrphan`
- * recognises. An index mongodbee cannot have created is kept, and logged when it
- * is in the way.
+ * Compares the indexes of a collection with the declared ones, without touching
+ * the database. A declaration is first matched by name; one with no index under
+ * its name is served by an identical index that stays, whatever its name, since
+ * MongoDB refuses to build the same index twice. Orphans are the undeclared
+ * indexes `isOrphan` recognises. An index mongodbee cannot have created is never
+ * planned to be dropped.
  */
 function planIndexes(
-  collectionName: string,
   family: IndexFamily,
   currentIndexes: readonly ExistingIndex[],
   planned: readonly PlannedIndex[],
   isOrphan: (name: string, index: ExistingIndex) => boolean,
-): { toCreate: PlannedIndex[]; toDrop: string[] } {
-  const warn = (name: string | undefined, message: string) =>
-    log.warn(`${collectionName}: index "${name}" ${message}`);
+): IndexPlan {
   const toCreate: PlannedIndex[] = [];
   const toDrop: string[] = [];
+  const held: HeldIndex[] = [];
+  const foreign: string[] = [];
   const expectedNames = new Set(planned.map(({ options }) => options.name));
 
   for (const index of currentIndexes) {
     const { name } = index;
     if (!name || name === "_id_" || expectedNames.has(name)) continue;
     if (!isOrphan(name, index)) continue;
-    if (isGenerated(index, family, { declared: false })) toDrop.push(name);
-    else warn(name, "is not declared, kept: mongodbee did not create it");
+    const isOurs = isGenerated(index, family, { declared: false });
+    (isOurs ? toDrop : foreign).push(name);
   }
 
   const missing: PlannedIndex[] = [];
@@ -308,19 +344,23 @@ function planIndexes(
         plan.options.collation,
       );
       if (ignored.length > 0) {
-        warn(
-          name,
-          `keeps the collation it was built with, its declaration changed ${ignored.join(", ")}: drop it to have it rebuilt`,
-        );
+        held.push({
+          planned: plan,
+          existing,
+          message: `keeps the collation it was built with, its declaration changed ${ignored.join(", ")}: drop it to have it rebuilt`,
+          isUnenforced: false,
+        });
       }
     } else if (isGenerated(existing, family, { declared: true })) {
       toDrop.push(name!);
       missing.push(plan);
     } else {
-      warn(
-        name,
-        "is declared but not created: an index mongodbee did not create holds its name",
-      );
+      held.push({
+        planned: plan,
+        existing,
+        message: `is declared but not created: an index mongodbee did not create, on ${JSON.stringify(indexKeyOf(existing))}, holds its name`,
+        isUnenforced: plan.options.unique === true,
+      });
     }
   }
 
@@ -348,15 +388,48 @@ function planIndexes(
       }),
     );
     if (blocking) {
-      warn(
-        plan.options.name,
-        `is declared but not created: "${blocking.name}" has the same key and another expiry`,
-      );
+      held.push({
+        planned: plan,
+        existing: blocking,
+        message: `is declared but not created: "${blocking.name}" has the same key and another expiry`,
+        isUnenforced: false,
+      });
     } else {
       toCreate.push(plan);
     }
   }
-  return { toCreate, toDrop };
+  return { toCreate, toDrop, held, foreign };
+}
+
+/**
+ * Logs what the plan leaves aside, and refuses it before anything is dropped or
+ * created when a unique declaration would be left unenforced.
+ */
+function assertPlan(
+  collectionName: string,
+  { held, foreign }: IndexPlan,
+): void {
+  const unenforced = held.filter(({ isUnenforced }) => isUnenforced);
+  if (unenforced.length > 0) {
+    throw new UniqueIndexBlockedError(collectionName, unenforced);
+  }
+  for (const { planned, message } of held) {
+    log.warn(`${collectionName}: index "${planned.options.name}" ${message}`);
+  }
+  for (const name of foreign) {
+    log.warn(
+      `${collectionName}: index "${name}" is not declared, kept: mongodbee did not create it`,
+    );
+  }
+}
+
+async function applyPlan(
+  collection: IndexTarget,
+  plan: IndexPlan,
+): Promise<void> {
+  assertPlan(collection.collectionName, plan);
+  await dropIndexes(collection, plan.toDrop);
+  await createIndexes(collection, plan.toCreate);
 }
 
 /**
@@ -495,6 +568,18 @@ export async function applyCollectionIndexes(
   options: ApplyCollectionIndexesOptions = {},
 ): Promise<void> {
   const currentIndexes = await collection.indexes({ readPreference: PRIMARY });
+  await applyPlan(
+    collection,
+    planCollectionIndexes(currentIndexes, schema, options),
+  );
+}
+
+/** What {@link applyCollectionIndexes} would do, for a check that only reports. */
+export function planCollectionIndexes(
+  currentIndexes: readonly ExistingIndex[],
+  schema: v.ObjectSchema<any, any>,
+  options: ApplyCollectionIndexesOptions = {},
+): IndexPlan {
   const planned: PlannedIndex[] = [
     ...extractIndexes(schema).map(({ path, metadata }) => ({
       key: { [path]: 1, ...paginationKeySuffix(metadata) },
@@ -506,17 +591,13 @@ export async function applyCollectionIndexes(
     ...projectComposites(options.composites ?? [], "collection"),
   ];
   const fieldIndexNames = fieldIndexNamesOf(schema);
-
-  const { toCreate, toDrop } = planIndexes(
-    collection.collectionName,
+  return planIndexes(
     "collection",
     currentIndexes,
     planned,
     (name) =>
       fieldIndexNames.has(name) || name.startsWith(COMPOSITE_INDEX_MARKER),
   );
-  await dropIndexes(collection, toDrop);
-  await createIndexes(collection, toCreate);
 }
 
 /**
@@ -648,8 +729,7 @@ export async function applyScopedMultiCollectionIndexes(
       ? [index.name!]
       : [];
   });
-  const { toCreate, toDrop } = planIndexes(
-    collName,
+  const plan = planIndexes(
     "scoped",
     currentIndexes.filter(({ name }) => !legacy.includes(name!)),
     planned,
@@ -659,8 +739,7 @@ export async function applyScopedMultiCollectionIndexes(
       name.startsWith("__type_"),
   );
 
-  await dropIndexes(collection, [...legacy, ...toDrop]);
-  await createIndexes(collection, toCreate);
+  await applyPlan(collection, { ...plan, toDrop: [...legacy, ...plan.toDrop] });
 }
 
 export async function applyMultiCollectionIndexes(
@@ -699,8 +778,7 @@ export async function applyMultiCollectionIndexes(
     `${type}_`,
     sanitizePathName(`${type}_`),
   ]);
-  const { toCreate: indexesToCreate, toDrop: indexesToDrop } = planIndexes(
-    collName,
+  const plan = planIndexes(
     "multi",
     currentIndexes,
     planned,
@@ -710,28 +788,15 @@ export async function applyMultiCollectionIndexes(
         isGenerated(index, "multi", { declared: false })),
   );
   if (!currentIndexes.some(({ name }) => name === TYPE_INDEX.options.name)) {
-    indexesToCreate.unshift(TYPE_INDEX);
+    plan.toCreate.unshift(TYPE_INDEX);
   }
 
-  // Drop indexes
-  if (indexesToDrop.length > 0) {
-    log.debug(
-      `applyMultiCollectionIndexes(${collName}): dropping ${indexesToDrop.length} indexes: ${indexesToDrop.join(
-        ", ",
-      )}`,
-    );
-    await dropIndexes(collection, indexesToDrop);
-    log.debug(`applyMultiCollectionIndexes(${collName}): drops done`);
-  }
-
-  if (indexesToCreate.length > 0) {
-    log.debug(
-      `applyMultiCollectionIndexes(${collName}): creating ${indexesToCreate.length} indexes:`,
-      indexesToCreate.map((i) => i.options.name).join(", "),
-    );
-    await createIndexes(collection, indexesToCreate);
-    log.debug(`applyMultiCollectionIndexes(${collName}): creates done`);
-  }
+  const created = plan.toCreate.map(({ options }) => options.name);
+  log.debug(
+    `applyMultiCollectionIndexes(${collName}): dropping [${plan.toDrop.join(", ")}], creating [${created.join(", ")}]`,
+  );
+  await applyPlan(collection, plan);
+  log.debug(`applyMultiCollectionIndexes(${collName}): done`);
 }
 
 /**
@@ -781,14 +846,12 @@ export async function applyTimeSeriesIndexes(
   ];
   const fieldIndexNames = fieldIndexNamesOf(schema);
 
-  const { toCreate, toDrop } = planIndexes(
-    collection.collectionName,
+  const plan = planIndexes(
     "timeSeries",
     currentIndexes,
     planned,
     (name) =>
       fieldIndexNames.has(name) || name.startsWith(COMPOSITE_INDEX_MARKER),
   );
-  await dropIndexes(collection, toDrop);
-  await createIndexes(collection, toCreate);
+  await applyPlan(collection, plan);
 }

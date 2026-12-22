@@ -45,15 +45,23 @@ points: the second branch of the `anyOf` admits it, and Valibot enforces the
 exact count. For `maxLength`, code points never exceed units, so the plain
 keyword is safe.
 
-MongoDB compiles patterns with PCRE, not JavaScript. Two differences stay
+MongoDB compiles patterns with PCRE, not JavaScript. Three differences stay
 stricter than Valibot and are not translated: `\s` and `\w` are ASCII in
 PCRE (JavaScript's `\s` matches `\u00a0`), and under `m` PCRE breaks lines on
-`\n` only (JavaScript also on `\r`, `\u2028`, `\u2029`). The forms PCRE refuses
+`\n` only (JavaScript also on `\r`, `\u2028`, `\u2029`), and a
+`$` inside a negative lookahead also stands before a final `\n`. The forms PCRE refuses
 or reads otherwise are rewritten: `\u0041` and `\u{1F600}` as `\x{…}`, `[^]` as
 `[\s\S]`, `[]` as `(?!)`. A regex holding half a surrogate pair is left to
 Valibot, and so is one with a property such as `\p{Emoji}`, `\p{Alphabetic}` or
 `\p{Script=Greek}`: MongoDB 6.0 does not know them and refuses to create the
 collection.
+
+Without the `u` flag, JavaScript matches UTF-16 units: `/^.{2}$/` accepts `"😀"`,
+which PCRE reads as one character. A regex whose wildcards (`.`, `[^…]`, `\W`,
+`\S`, `\D`) can take the two halves apart, as `.{2,20}` or `.+.` do, becomes
+`(?:pattern)|<a character outside the BMP>`: exact without such a character, left
+to Valibot with one. A single `+`, `*` or `{0,n}`, or wildcards kept apart by a
+letter, read the same both ways and keep their pattern.
 
 PCRE also gives up where JavaScript does not: a repeated group, as in
 `^\d+(?:,\d+)*$`, refuses a matching string past a few thousand characters
@@ -173,3 +181,7 @@ validator byte for byte.
   characters. Affected: records whose key pattern holds a character outside
   ASCII, a `\p{…}`, a `.`, a negated class or `\W`, `\S`, `\D`; it now starts
   with `(*UTF)`.
+- **Wildcards counted in UTF-16 units.** MongoDB refused `"😀"` under
+  `regex(/^.{2}$/)`, in a value and in the key of a record. Affected: regexes
+  without the `u` flag whose wildcards are counted from two, stand side by side,
+  or are bounded inside a negative lookahead.

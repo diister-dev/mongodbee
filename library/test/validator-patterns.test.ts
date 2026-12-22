@@ -221,3 +221,56 @@ test("slug() accepts long strings, and exactly the same ones", (t) =>
     "a b",
     "é",
   ]));
+
+const UNITS: Record<string, [RegExp, readonly string[]]> = {
+  "a count of any character": [/^.{2}$/, ["😀", "ab", "a"]],
+  "a range of any character": [/^.{2,20}$/, ["😀", "a😀", "a"]],
+  "two wildcards side by side": [/^.+.$/, ["😀", "ab", "a"]],
+  "two negated classes, an optional letter between": [
+    /^[^a]+b?[^a]$/,
+    ["😀", "cd", "c"],
+  ],
+  "a repeated group of one wildcard": [/^(?:\W){2}$/, ["😀", "--", "-"]],
+  "a refused single character": [/^(?!.$)/, ["😀", "ab", "a"]],
+  "a range up to the last unit": [/^[\u0080-\uffff]+$/, ["😀", "é", "a"]],
+};
+
+for (const [name, [regex, probes]] of Object.entries(UNITS)) {
+  test(`a regex without u counts UTF-16 units, as valibot does: ${name}`, async (t) => {
+    await withDatabase(t.name, async (db) => {
+      const value = v.pipe(v.string(), v.regex(regex));
+      const asValue = await compareAcceptance(db, "values", value, probes);
+      const asKey = await compareAcceptance(
+        db,
+        "keys",
+        v.record(value, v.number()),
+        probes.map((key) => ({ [key]: 1 })),
+      );
+      assertEquals(
+        [asValue, asKey],
+        [
+          { stricter: [], looser: [] },
+          { stricter: [], looser: [] },
+        ],
+      );
+    });
+  });
+}
+
+test("a regex whose wildcards never split a character keeps its pattern", () => {
+  for (const regex of [
+    /^[^@]+@[^@]+$/,
+    /^.+$/,
+    /^.{1,40}$/,
+    /^[^/.][^/]{0,119}$/,
+    /^.*.$/,
+    /^\/(?:[^/]+\/)*$/,
+    /^(?=.*\d)(?!.*--)\S+$/,
+    /^.{2}$/u,
+  ]) {
+    const { x } = toMongoValidator(
+      v.object({ x: v.pipe(v.string(), v.regex(regex)) }),
+    ).$jsonSchema.properties;
+    assertEquals(x.pattern, regex.source);
+  }
+});
