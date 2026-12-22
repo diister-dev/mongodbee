@@ -349,8 +349,14 @@ export function createMongodbApplier(
     reporter.done();
   }
 
+  let adopting: ReadonlySet<string> = new Set();
+
+  function instancesOfModel(modelType: string): Promise<string[]> {
+    return discoverMultiCollectionInstances(db, modelType, { adopting });
+  }
+
   async function instancesToMigrate(modelType: string): Promise<string[]> {
-    const instances = await discoverMultiCollectionInstances(db, modelType);
+    const instances = await instancesOfModel(modelType);
     return options.onlyInstance === undefined
       ? instances
       : instances.filter((name) => name === options.onlyInstance);
@@ -687,7 +693,7 @@ export function createMongodbApplier(
       for (const [modelType, multiSchema] of Object.entries(
         schemas.multiModels,
       )) {
-        const instances = await discoverMultiCollectionInstances(db, modelType);
+        const instances = await instancesOfModel(modelType);
         if (instances.length === 0) continue;
 
         // Build union validator with metadata schemas (once per model type).
@@ -845,10 +851,7 @@ export function createMongodbApplier(
   ): Promise<Set<string> | undefined> {
     const written = new Set<string>();
     const instancesOf = async (modelType: string) => {
-      for (const name of await discoverMultiCollectionInstances(
-        db,
-        modelType,
-      )) {
+      for (const name of await instancesOfModel(modelType)) {
         written.add(name);
       }
     };
@@ -935,7 +938,7 @@ export function createMongodbApplier(
       ...Object.keys(schemas.scopedMultiCollections ?? {}),
     ];
     for (const modelType of Object.keys(schemas.multiModels ?? {})) {
-      declared.push(...(await discoverMultiCollectionInstances(db, modelType)));
+      declared.push(...(await instancesOfModel(modelType)));
     }
     // Switching off and back on a collection nothing writes into was most of
     // a migration's apply time: two collMods per collection per migration.
@@ -3248,6 +3251,14 @@ export function createMongodbApplier(
         ? migration.schemas
         : migration.parent?.schemas || migration.schemas;
 
+    adopting = new Set(
+      operations.flatMap((operation) =>
+        operation.type === "mark_as_multimodel"
+          ? [operation.collectionName]
+          : [],
+      ),
+    );
+
     // STEP 1: Disable ALL validators (prevents validation errors during transforms)
     // This is critical for both up and down migrations because:
     // - Up: old validators would reject documents transformed to new schema
@@ -3342,7 +3353,7 @@ export function createMongodbApplier(
     }
 
     for (const modelType of modelTypes) {
-      const instances = await discoverMultiCollectionInstances(db, modelType);
+      const instances = await instancesOfModel(modelType);
 
       await forEachInstance(instances, async (collectionName) => {
         const instanceKey = `${collectionName}:${opts.currentMigrationId}:${operation}`;

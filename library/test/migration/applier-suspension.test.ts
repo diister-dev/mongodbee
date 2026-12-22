@@ -6,6 +6,7 @@ import { createMongodbApplier } from "../../src/migration/appliers/mongodb.ts";
 import { migrationDefinition } from "../../src/migration/definition.ts";
 import { migrationBuilder } from "../../src/migration/builder.ts";
 import type { MigrationDefinition } from "../../src/migration/types.ts";
+import { discoverMultiCollectionInstances } from "../../src/migration/multicollection-registry.ts";
 import * as v from "../../src/schema.ts";
 
 type Doc = Record<string, unknown>;
@@ -118,8 +119,12 @@ const ADOPT = migrationDefinition("2026_01_02_0900_ADOPT@adopt", "adopt", {
       .markMultiModelType("visits", "log")
       .type("visit")
       .transform({
-        up: (doc: Doc) => ({ ...doc, count: Number(doc.count) }),
+        up: (doc: Doc) => ({ ...doc, count: [Number(doc.count)] }),
         down: (doc: Doc) => ({ ...doc, count: String(doc.count) }),
+      })
+      .transform({
+        up: ({ count, ...doc }: Doc) => ({ ...doc, count: Number(count) }),
+        down: ({ count, ...doc }: Doc) => ({ ...doc, count: [count] }),
       })
       .end()
       .end()
@@ -139,5 +144,34 @@ test("applyMigration: a collection adopted as an instance then transformed is mi
     await run(db, ADOPT, "down");
     assertEquals((await log.findOne({ _id: "visit:1" }))?.count, "3");
     assertEquals(await validationLevel(db, "visits"), "strict");
+  });
+});
+
+const LOG_MODEL = { log: { visit: { count: v.string() } } };
+
+const MODEL = migrationDefinition("2026_01_01_0900_MODEL@model", "model", {
+  parent: null,
+  schemas: { multiModels: LOG_MODEL },
+  migrate: (b) => b.compile(),
+});
+
+const REGISTER = migrationDefinition("2026_01_02_0900_REG@reg", "register", {
+  parent: MODEL,
+  schemas: { multiModels: LOG_MODEL },
+  migrate: (b) => b.markMultiModelType("log:1", "log").end().compile(),
+});
+
+test("applyMigration: a collection holding data under an instance name can be registered, and unregistered by the rollback", async (t) => {
+  await withDatabase(t.name, async (db) => {
+    const log = db.collection<{ _id: string; _type: string; count: string }>(
+      "log:1",
+    );
+    await log.insertOne({ _id: "visit:1", _type: "visit", count: "3" });
+    await run(db, REGISTER, "up");
+    assertEquals(await discoverMultiCollectionInstances(db, "log"), ["log:1"]);
+    await run(db, REGISTER, "down");
+    assertEquals(await log.find({}).toArray(), [
+      { _id: "visit:1", _type: "visit", count: "3" },
+    ]);
   });
 });
