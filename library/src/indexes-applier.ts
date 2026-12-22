@@ -115,6 +115,13 @@ function indexKeyOf(index: ExistingIndex): Record<string, unknown> {
   return (key ?? {}) as Record<string, unknown>;
 }
 
+/**
+ * Plans the index `options.name` over `key`: kept when one already matches,
+ * dropped and recreated when it differs. An index under another name is adopted
+ * by its key, except one another declaration expects (two types indexing the
+ * same field share a key pattern) and one already planned to be dropped: a
+ * declaration that changes name would otherwise end with no index at all.
+ */
 function reconcileIndex(
   currentIndexes: ExistingIndex[],
   expectedNames: Set<string>,
@@ -126,7 +133,10 @@ function reconcileIndex(
   const existing =
     currentIndexes.find((i) => i.name === options.name) ||
     currentIndexes.find(
-      (i) => !expectedNames.has(i.name ?? "") && keyEqual(indexKeyOf(i), key),
+      (i) =>
+        !expectedNames.has(i.name ?? "") &&
+        !toDrop.includes(i.name ?? "") &&
+        keyEqual(indexKeyOf(i), key),
     );
 
   if (existing) {
@@ -330,51 +340,19 @@ export async function applyCollectionIndexes(
   }
 
   for (const index of indexes) {
-    const keySpec = { [index.path]: 1, ...paginationKeySuffix(index.metadata) };
-    const indexPath = sanitizePathName(index.path);
-
-    // Try to find an existing index: prefer exact name, fallback to key match
-    const existingIndex =
-      currentIndexes.find((i) => i.name === indexPath) ||
-      currentIndexes.find((i) => keyEqual(i.key || {}, keySpec));
-
-    const desiredOptions = {
+    const key = { [index.path]: 1, ...paginationKeySuffix(index.metadata) };
+    const indexOptions = {
       ...stripIndexSentinels(index.metadata),
-      name: indexPath,
+      name: sanitizePathName(index.path),
     };
-
-    // Note: changes to expireAfterSeconds rebuild the index via drop+recreate.
-    // MongoDB's collMod could change just the TTL value online, but we keep
-    // drop+recreate for consistency with how unique/collation changes are handled.
-    let needsRecreate = true;
-    if (existingIndex) {
-      const existingNorm = normalizeIndexOptions(existingIndex);
-      const desiredNorm = normalizeIndexOptions(desiredOptions);
-      if (
-        existingNorm.unique === desiredNorm.unique &&
-        existingNorm.collation === desiredNorm.collation &&
-        existingNorm.partialFilterExpression ===
-          desiredNorm.partialFilterExpression &&
-        existingNorm.expireAfterSeconds === desiredNorm.expireAfterSeconds &&
-        // Key drift (e.g. the pagination `_id` suffix rollout) must rebuild:
-        // an index found by NAME with a stale key would otherwise be kept
-        // forever, and a same-name createIndex with a new key errors.
-        keyEqual(existingIndex.key || {}, keySpec)
-      ) {
-        needsRecreate = false;
-      }
-    }
-
-    if (!needsRecreate) continue;
-
-    if (existingIndex) {
-      indexesToDrop.push(existingIndex.name!);
-    }
-
-    indexesToCreate.push({
-      key: keySpec,
-      options: desiredOptions,
-    });
+    reconcileIndex(
+      currentIndexes,
+      expectedIndexNames,
+      key,
+      indexOptions,
+      indexesToCreate,
+      indexesToDrop,
+    );
   }
 
   for (const composite of composites) {
@@ -702,38 +680,14 @@ export async function applyScopedMultiCollectionIndexes(
         name: indexName,
       };
 
-      // Fallback by key must only adopt indexes that are NOT one of our own
-      // expected names. Without this guard, two sibling types declaring the
-      // same field (e.g. user.email + admin.email) produce identical key
-      // patterns { _scope:1, _type:1, <field>:1 } and the fallback would match
-      // the *other* type's live index — dropping it and oscillating on every
-      // init (see applyScopedMultiCollectionIndexes tests).
-      const existing =
-        currentIndexes.find((i) => i.name === indexName) ||
-        currentIndexes.find(
-          (i) => !expectedNames.has(i.name ?? "") && keyEqual(i.key || {}, key),
-        );
-
-      let needsRecreate = true;
-      if (existing) {
-        const existingNorm = normalizeIndexOptions(existing);
-        const desiredNorm = normalizeIndexOptions(desiredOptions);
-        if (
-          existingNorm.unique === desiredNorm.unique &&
-          existingNorm.collation === desiredNorm.collation &&
-          existingNorm.partialFilterExpression ===
-            desiredNorm.partialFilterExpression &&
-          existingNorm.expireAfterSeconds === desiredNorm.expireAfterSeconds &&
-          keyEqual(existing.key || {}, key)
-        ) {
-          needsRecreate = false;
-        }
-      }
-
-      if (!needsRecreate) continue;
-
-      if (existing) indexesToDrop.push(existing.name!);
-      indexesToCreate.push({ key, options: desiredOptions });
+      reconcileIndex(
+        currentIndexes,
+        expectedNames,
+        key,
+        desiredOptions,
+        indexesToCreate,
+        indexesToDrop,
+      );
     }
   }
 
@@ -862,18 +816,6 @@ export async function applyMultiCollectionIndexes(
       };
       const indexName = sanitizePathName(`${type}_${index.path}`);
 
-      // Fallback by key must only adopt indexes that are NOT one of our own
-      // expected names. Two types sharing a field name produce identical key
-      // patterns (e.g. `{email:1}`); without this guard the fallback would
-      // match a sibling type's index and drop/recreate it on every init.
-      const existingIndex =
-        currentIndexes.find((i) => i.name === indexName) ||
-        currentIndexes.find(
-          (i) =>
-            !expectedIndexNames.has(i.name ?? "") &&
-            keyEqual(i.key || {}, keySpec),
-        );
-
       // partialFilterExpression is needed to scope unique constraints by type
       // e.g., two different types can have the same value on a unique field.
       // If the user provided their own partialFilterExpression on the index,
@@ -892,38 +834,14 @@ export async function applyMultiCollectionIndexes(
         name: indexName,
       };
 
-      let needsRecreate = true;
-      if (existingIndex) {
-        const existingNorm = normalizeIndexOptions(existingIndex);
-        const desiredNorm = normalizeIndexOptions(desiredOptions);
-        if (
-          existingNorm.unique === desiredNorm.unique &&
-          existingNorm.collation === desiredNorm.collation &&
-          existingNorm.partialFilterExpression ===
-            desiredNorm.partialFilterExpression &&
-          existingNorm.expireAfterSeconds === desiredNorm.expireAfterSeconds &&
-          // Key drift (e.g. the pagination `_id` suffix rollout) must
-          // rebuild: an index found by NAME with a stale key would otherwise
-          // be kept forever, and a same-name createIndex with a new key
-          // errors.
-          keyEqual(existingIndex.key || {}, keySpec)
-        ) {
-          needsRecreate = false;
-        }
-      }
-
-      if (!needsRecreate) {
-        continue;
-      }
-
-      if (existingIndex) {
-        indexesToDrop.push(existingIndex.name!);
-      }
-
-      indexesToCreate.push({
-        key: keySpec,
-        options: desiredOptions,
-      });
+      reconcileIndex(
+        currentIndexes,
+        expectedIndexNames,
+        keySpec,
+        desiredOptions,
+        indexesToCreate,
+        indexesToDrop,
+      );
     }
   }
 
@@ -1032,15 +950,9 @@ export async function applyTimeSeriesIndexes(
       indexesToDrop.push(name);
     }
   }
-  // An index about to be dropped as an orphan is not adopted by key: a
-  // declaration moved from index(f.x) to withIndex() changes its name, and
-  // adopting the old one would keep nothing once the drop runs.
-  const kept = currentIndexes.filter(
-    (existing) => !indexesToDrop.includes(existing.name ?? ""),
-  );
   for (const { key, options: indexOptions } of planned) {
     reconcileIndex(
-      kept,
+      currentIndexes,
       expectedNames,
       key,
       indexOptions,

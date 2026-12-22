@@ -1,0 +1,87 @@
+import {
+  applyCollectionIndexes,
+  applyMultiCollectionIndexes,
+  applyScopedMultiCollectionIndexes,
+} from "../src/indexes-applier.ts";
+import {
+  type CompositeIndexDescriptor,
+  type IndexMetadata,
+  withIndex,
+} from "../src/indexes.ts";
+import type * as m from "mongodb";
+import * as v from "../src/schema.ts";
+import { assertEquals } from "./+assert.ts";
+import { test } from "./+harness.ts";
+import { withDatabase } from "./+shared.ts";
+
+type Entries = Record<string, v.GenericSchema>;
+
+type Apply = (
+  collection: m.Collection,
+  entries: Entries,
+  composites?: readonly CompositeIndexDescriptor[],
+) => Promise<void>;
+
+const FAMILIES: Record<string, Apply> = {
+  collection: (collection, entries, composites) =>
+    applyCollectionIndexes(collection, v.object(entries), { composites }),
+  multiCollection: (collection, entries, composites = []) =>
+    applyMultiCollectionIndexes(
+      collection,
+      { user: v.object(entries) },
+      { composites: { user: composites } },
+    ),
+  scopedMultiCollection: (collection, entries, composites = []) =>
+    applyScopedMultiCollectionIndexes(
+      collection,
+      { user: v.object(entries) },
+      { composites: { user: composites } },
+    ),
+};
+
+const UNIQUE_EMAIL: CompositeIndexDescriptor = {
+  key: { email: 1 },
+  unique: true,
+};
+const plain = { email: v.string() };
+const indexed = (metadata: IndexMetadata) => ({
+  email: withIndex(v.string(), metadata),
+});
+
+async function uniqueIndexes(collection: m.Collection): Promise<string[]> {
+  const indexes = await collection.indexes();
+  return indexes.filter(({ unique }) => unique).map(({ name }) => `${name}`);
+}
+
+for (const [family, apply] of Object.entries(FAMILIES)) {
+  test(`${family}: a unique index survives a change of its declaration's name`, async (t) => {
+    await withDatabase(t.name, async (db) => {
+      const collection = await db.createCollection("users");
+      const declarations: [Entries, CompositeIndexDescriptor[]][] = [
+        [plain, [UNIQUE_EMAIL]],
+        [indexed({ unique: true }), []],
+        [plain, [{ ...UNIQUE_EMAIL, name: "one" }]],
+        [plain, [{ ...UNIQUE_EMAIL, name: "two" }]],
+      ];
+      for (const [entries, composites] of declarations) {
+        await apply(collection, entries, composites);
+        assertEquals((await uniqueIndexes(collection)).length, 1);
+      }
+    });
+  });
+}
+
+test("a field index added beside a composite on the same key leaves the composite in place", async (t) => {
+  await withDatabase(t.name, async (db) => {
+    const collection = await db.createCollection("users");
+    const insensitive = { ...UNIQUE_EMAIL, insensitive: true };
+    await FAMILIES.collection(collection, plain, [insensitive]);
+    await FAMILIES.collection(collection, indexed({ unique: true }), [
+      insensitive,
+    ]);
+    assertEquals((await uniqueIndexes(collection)).sort(), [
+      "_idx_email_asc",
+      "email",
+    ]);
+  });
+});
