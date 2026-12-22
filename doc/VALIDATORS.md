@@ -46,8 +46,10 @@ keyword is safe.
 MongoDB compiles patterns with PCRE, not JavaScript. Two differences stay
 stricter than Valibot and are not translated: `\s` and `\w` are ASCII in
 PCRE (JavaScript's `\s` matches `\u00a0`), and under `m` PCRE breaks lines on
-`\n` only (JavaScript also on `\r`, `\u2028`, `\u2029`). A `\u0041` escape
-is refused when the collection is created.
+`\n` only (JavaScript also on `\r`, `\u2028`, `\u2029`). The forms PCRE refuses
+or reads otherwise are rewritten: `\u0041` and `\u{1F600}` as `\x{…}`, `[^]` as
+`[\s\S]`, `[]` as `(?!)`. A regex holding half a surrogate pair is left to
+Valibot.
 
 ## Actions before a transformation
 
@@ -138,3 +140,8 @@ validator byte for byte.
   minLength(5), pipe(string(), trim()))` kept `minLength: 5` on the trimmed
   value. Affected: pipes nesting a transforming pipe after a check; their
   validator loses that check.
+- **`\u` escapes, `[^]` and `[]` in a regex.** PCRE refused them when the
+  collection was created, and read `[^]+[a-z]` as one class. Bun writes every
+  non-ASCII character of a regex literal as a `\u` escape, so `/é/` created its
+  collection under Node and failed under Bun; `v.emoji()` failed under both.
+  Affected: only the patterns holding one of these forms.

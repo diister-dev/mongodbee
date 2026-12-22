@@ -61,3 +61,42 @@ test("a sticky regex is left to valibot rather than translated wrongly", async (
     assertEquals(stricter, []);
   });
 });
+
+const DIALECT: Record<string, [RegExp, readonly string[]]> = {
+  "a unicode escape": [/^[a-z\u00e0-\u00ff]+$/, ["été", "É", "a1"]],
+  "an accented literal": [/^caf[éè]$/, ["café", "cafè", "cafe"]],
+  "a code point escape": [/^[\u{1F600}-\u{1F60E}]+$/u, ["😀😎", "a", "🙏"]],
+  "a surrogate pair escape": [/^a\uD83D\uDE00$/, ["a😀", "a", "a😎"]],
+  "an escaped backslash before u": [/^\\u0041$/, ["\\u0041", "A"]],
+  "any character, line breaks included": [
+    // biome-ignore lint/correctness/noEmptyCharacterClassInRegex: the case under test
+    /^a[^]+[a-z]$/,
+    ["a\nb", "axb", "ab", "a\n1"],
+  ],
+  "brackets inside a class": [/^[a[^]b\][[\]]$/, ["[b][", "ab]]", "^b]]", "b"]],
+  "an empty class matches nothing": [
+    // biome-ignore lint/correctness/noEmptyCharacterClassInRegex: the case under test
+    /^(?:a|[])$/,
+    ["a", "", "b"],
+  ],
+};
+
+for (const [name, [regex, probes]] of Object.entries(DIALECT)) {
+  test(`a JavaScript regex keeps its meaning in PCRE: ${name}`, (t) =>
+    expectExact(t, v.pipe(v.string(), v.regex(regex)), probes));
+}
+
+test("emoji() creates its collection and accepts emojis", (t) =>
+  expectExact(t, v.pipe(v.string(), v.emoji()), ["😀", "👨‍👩‍👧", "🇫🇷", "a"]));
+
+test("a regex holding half a surrogate pair is left to valibot", async (t) => {
+  await withDatabase(t.name, async (db) => {
+    const { stricter } = await compareAcceptance(
+      db,
+      "values",
+      v.pipe(v.string(), v.regex(/[\uD83D][\uDE00]/)),
+      ["😀"],
+    );
+    assertEquals(stricter, []);
+  });
+});

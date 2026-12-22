@@ -192,6 +192,47 @@ function covers(
   );
 }
 
+const REGEX_TOKEN =
+  /\\u\{([\da-fA-F]+)\}|\\u([dD][89abAB][\da-fA-F]{2})\\u([dD][c-fC-F][\da-fA-F]{2})|\\u([\da-fA-F]{4})|\\[\s\S]|\[\^\]|\[\]|\[|\]/g;
+
+/**
+ * The PCRE spelling of a JavaScript regex source, for the forms PCRE refuses or
+ * reads otherwise: `\u` escapes (Bun writes every non-ASCII character of a regex
+ * literal as one), `[^]` and `[]`. `undefined` when it holds half a surrogate
+ * pair, which no UTF-8 string can.
+ */
+function pcreSource({ source, unicode }: RegExp): string | undefined {
+  let inClass = false;
+  let translatable = true;
+  const pcre = source.replace(
+    REGEX_TOKEN,
+    (token, codePoint, high, low, codeUnit) => {
+      if (codePoint) return unicode ? `\\x{${codePoint}}` : token;
+      if (high) {
+        if (inClass && !unicode) translatable = false;
+        const pair = String.fromCharCode(
+          Number.parseInt(high, 16),
+          Number.parseInt(low, 16),
+        );
+        return `\\x{${pair.codePointAt(0)?.toString(16)}}`;
+      }
+      if (codeUnit) {
+        if (/^d[89a-f]/i.test(codeUnit)) translatable = false;
+        return `\\x{${codeUnit}}`;
+      }
+      if (inClass) {
+        if (token.endsWith("]") && !token.startsWith("\\")) inClass = false;
+        return token;
+      }
+      if (token === "[^]") return "[\\s\\S]";
+      if (token === "[]") return "(?!)";
+      if (token === "[") inClass = true;
+      return token;
+    },
+  );
+  return translatable ? pcre : undefined;
+}
+
 function allPatterns(patterns: readonly string[]): string {
   return `^${patterns.map((pattern) => `(?=[\\s\\S]*?(?:${pattern}))`).join("")}`;
 }
@@ -625,8 +666,8 @@ function constructorToValidator(
       default: {
         // Check if requirement is a regex
         if ((schema as v.RegexAction<any, any>).requirement instanceof RegExp) {
-          const { source, flags } = (schema as v.RegexAction<any, any>)
-            .requirement;
+          const regex = (schema as v.RegexAction<any, any>).requirement;
+          const { flags } = regex;
           const untranslatable = flags.replace(/[dgimsu]/g, "");
           if (untranslatable.length > 0) {
             log.warn(
@@ -634,6 +675,8 @@ function constructorToValidator(
             );
             return;
           }
+          const source = pcreSource(regex);
+          if (source === undefined) return;
           const inlineFlags = flags.replace(/[dgu]/g, "");
           return {
             pattern:
