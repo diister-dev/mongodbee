@@ -13,6 +13,7 @@ import {
 } from "../utils/transform-lookups.ts";
 import * as v from "valibot";
 import { isDeepStrictEqual } from "node:util";
+import { ObjectId } from "mongodb";
 import { idKey, MoveConflictError } from "./move-type.ts";
 import {
   extractIdPrefix,
@@ -235,9 +236,19 @@ function dedupeContent(
   const groups = new Map<string, Record<string, unknown>[]>();
   for (const doc of content) {
     if (!plan.candidate(doc)) continue;
-    const values = plan.by.map((path) => getFieldByPath(doc, path));
-    if (values.some((value) => value === undefined)) continue;
-    const key = JSON.stringify([plan.groupPrefix(doc), ...values]);
+    if (
+      plan.by.some((path) =>
+        valuesAtPath(doc, path).every((value) => value === undefined),
+      )
+    ) {
+      continue;
+    }
+    const key = JSON.stringify([
+      plan.groupPrefix(doc),
+      ...plan.by.map((path) =>
+        groupIdentity(aggregatedAt(doc, path.split("."))),
+      ),
+    ]);
     const group = groups.get(key);
     if (group) group.push(doc);
     else groups.set(key, [doc]);
@@ -246,13 +257,7 @@ function dedupeContent(
   const doomed = new Set<Record<string, unknown>>();
   for (const group of groups.values()) {
     if (group.length < 2) continue;
-    const ordered = [...group].sort((a, b) =>
-      String(a._id) < String(b._id)
-        ? -1
-        : String(a._id) > String(b._id)
-          ? 1
-          : 0,
-    );
+    const ordered = [...group].sort((a, b) => compareIds(a._id, b._id));
     const losers =
       plan.keep === "first" ? ordered.slice(1) : ordered.slice(0, -1);
     for (const doc of losers) doomed.add(doc);
@@ -263,15 +268,40 @@ function dedupeContent(
     : content.filter((doc) => !doomed.has(doc));
 }
 
-function getFieldByPath(doc: Record<string, unknown>, path: string): unknown {
-  if (!path.includes(".")) return doc[path];
-  let current: unknown = doc;
-  for (const part of path.split(".")) {
-    if (current === null || current === undefined) return undefined;
-    if (typeof current !== "object") return undefined;
-    current = (current as Record<string, unknown>)[part];
+/** What the aggregation expression `"$a.b"` reads: through an array, the array
+ *  of what each element holds at the rest of the path. */
+function aggregatedAt(value: unknown, path: readonly string[]): unknown {
+  const [field, ...rest] = path;
+  if (field === undefined) return value;
+  if (Array.isArray(value)) {
+    return value
+      .map((element) => aggregatedAt(element, path))
+      .filter((element) => element !== undefined);
   }
-  return current;
+  if (value === null || typeof value !== "object") return undefined;
+  return aggregatedAt((value as Record<string, unknown>)[field], rest);
+}
+
+/** A value as `$group` tells it apart: a Date is not the string it prints as. */
+function groupIdentity(value: unknown): unknown {
+  if (value === undefined || value === null) return null;
+  if (typeof value === "number") return ["n", String(value)];
+  if (value instanceof Date) return ["d", value.getTime()];
+  if (value instanceof ObjectId) return ["o", value.toHexString()];
+  if (Array.isArray(value)) return ["a", ...value.map(groupIdentity)];
+  if (typeof value === "object") {
+    return ["e", Object.entries(value).map(([k, v]) => [k, groupIdentity(v)])];
+  }
+  return value;
+}
+
+/** `{ $sort: { _id: 1 } }`: numbers, then strings, then ObjectIds. */
+function compareIds(a: unknown, b: unknown): number {
+  const rank = (id: unknown) =>
+    typeof id === "number" ? 0 : typeof id === "string" ? 1 : 2;
+  if (rank(a) !== rank(b)) return rank(a) - rank(b);
+  if (typeof a === "number" && typeof b === "number") return a - b;
+  return String(a) < String(b) ? -1 : String(a) > String(b) ? 1 : 0;
 }
 
 /** Structural equality for the JSON-shaped data these migrations deal in. */
@@ -284,6 +314,9 @@ function valuesEqual(a: unknown, b: unknown): boolean {
     return a.getTime() === b.getTime();
   }
   if (typeof a !== "object" || typeof b !== "object") return false;
+  if (a instanceof ObjectId || b instanceof ObjectId) {
+    return a instanceof ObjectId && a.equals(b as ObjectId);
+  }
   if (Array.isArray(a) || Array.isArray(b)) {
     if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) {
       return false;
@@ -295,7 +328,8 @@ function valuesEqual(a: unknown, b: unknown): boolean {
   const ak = Object.keys(ao);
   const bk = Object.keys(bo);
   if (ak.length !== bk.length) return false;
-  return ak.every((k) => valuesEqual(ao[k], bo[k]));
+  // MongoDB compares embedded documents field by field, in order.
+  return ak.every((k, i) => k === bk[i] && valuesEqual(ao[k], bo[k]));
 }
 
 /**
@@ -311,8 +345,19 @@ function isOperatorExpression(cond: unknown): cond is Record<string, unknown> {
   return keys.length > 0 && keys.every((k) => k.startsWith("$"));
 }
 
-/** Ordering comparison for `$gt`/`$gte`/`$lt`/`$lte`; `undefined` if incomparable. */
+/** Ordering comparison for `$gt`/`$gte`/`$lt`/`$lte`; `undefined` if incomparable.
+ *  MongoDB also orders arrays and embedded documents: such an operand throws,
+ *  as an operator the simulation does not implement does. */
 function compareValues(a: unknown, b: unknown): number | undefined {
+  if (b === null || b === undefined) {
+    return a === null || a === undefined ? 0 : undefined;
+  }
+  if (typeof a === "boolean" && typeof b === "boolean") {
+    return Number(a) - Number(b);
+  }
+  if (a instanceof ObjectId && b instanceof ObjectId) {
+    return a.toHexString() < b.toHexString() ? -1 : a.equals(b) ? 0 : 1;
+  }
   if (typeof a === "number" && typeof b === "number") return a - b;
   if (typeof a === "string" && typeof b === "string") {
     return a < b ? -1 : a > b ? 1 : 0;
@@ -324,7 +369,8 @@ function compareValues(a: unknown, b: unknown): number | undefined {
 }
 
 /** The values a dotted path reaches, walking into arrays the way MongoDB
- *  does; a path that reaches nothing yields `[undefined]`. */
+ *  does: a missing field yields `undefined`, which `null` matches, while an
+ *  array holding no document yields nothing at all, which it does not. */
 function valuesAtPath(doc: Record<string, unknown>, path: string): unknown[] {
   let current: unknown[] = [doc];
   for (const part of path.split(".")) {
@@ -342,17 +388,30 @@ function valuesAtPath(doc: Record<string, unknown>, path: string): unknown[] {
         }
       } else if (value !== null && typeof value === "object") {
         next.push((value as Record<string, unknown>)[part]);
+      } else {
+        next.push(undefined);
       }
     }
     current = next;
   }
-  return current.length > 0 ? current : [undefined];
+  return current;
 }
 
 /** MongoDB equality: `null` also matches a missing field, and a scalar
  *  matches an array holding it. */
 function equalityMatches(fieldValue: unknown, operand: unknown): boolean {
-  if (operand === null && fieldValue === undefined) return true;
+  // The driver sends an undefined operand as null.
+  if (operand === null || operand === undefined) {
+    if (fieldValue === null || fieldValue === undefined) return true;
+    return Array.isArray(fieldValue) && fieldValue.includes(null);
+  }
+  if (operand instanceof RegExp) {
+    const elements = Array.isArray(fieldValue) ? fieldValue : [fieldValue];
+    return elements.some(
+      (element) =>
+        typeof element === "string" && element.search(operand) !== -1,
+    );
+  }
   if (valuesEqual(fieldValue, operand)) return true;
   return (
     Array.isArray(fieldValue) &&
@@ -365,6 +424,17 @@ function orderingMatches(
   operand: unknown,
   accept: (comparison: number) => boolean,
 ): boolean {
+  if (
+    Array.isArray(operand) ||
+    (typeof operand === "object" &&
+      operand !== null &&
+      !(operand instanceof Date) &&
+      !(operand instanceof ObjectId))
+  ) {
+    throw new Error(
+      "Ordering against an array or an embedded document is not supported in simulation (memory applier)",
+    );
+  }
   const elements = Array.isArray(fieldValue) ? fieldValue : [fieldValue];
   return elements.some((element) => {
     const c = compareValues(element, operand);

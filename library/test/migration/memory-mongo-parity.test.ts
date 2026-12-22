@@ -8,6 +8,7 @@
  * collection (memory buckets flattened by name, mongodbee bookkeeping docs
  * left out on the Mongo side because the simulation does not model them).
  */
+import { BSON, ObjectId } from "mongodb";
 import { test } from "../+harness.ts";
 import { assertEquals } from "../+assert.ts";
 import { withDatabase } from "../+shared.ts";
@@ -39,7 +40,12 @@ type Outcome =
   | { threw: false; physical: Record<string, Doc[]> }
   | { threw: true };
 
+function cloned(docs: Doc[]): Doc[] {
+  return BSON.deserialize(BSON.serialize({ docs })).docs;
+}
+
 function canonical(value: unknown): unknown {
+  if (value instanceof ObjectId) return { $oid: value.toHexString() };
   if (value instanceof Date) return { $date: value.toISOString() };
   if (Array.isArray(value)) return value.map(canonical);
   if (value !== null && typeof value === "object") {
@@ -68,20 +74,20 @@ function normalise(byName: Record<string, Doc[]>): Record<string, Doc[]> {
 function memoryState(seed: PhysicalSeed): DatabaseState {
   const state = createEmptyDatabaseState();
   for (const [name, docs] of Object.entries(seed.collections ?? {})) {
-    state.collections[name] = { content: structuredClone(docs) };
+    state.collections[name] = { content: cloned(docs) };
   }
   for (const [name, docs] of Object.entries(seed.multiCollections ?? {})) {
-    state.multiCollections[name] = { content: structuredClone(docs) };
+    state.multiCollections[name] = { content: cloned(docs) };
   }
   for (const [name, docs] of Object.entries(
     seed.scopedMultiCollections ?? {},
   )) {
-    state.scopedMultiCollections[name] = { content: structuredClone(docs) };
+    state.scopedMultiCollections[name] = { content: cloned(docs) };
   }
   for (const [name, inst] of Object.entries(seed.multiModels ?? {})) {
     state.multiModels[name] = {
       modelType: inst.modelType,
-      content: structuredClone(inst.content),
+      content: cloned(inst.content),
     };
   }
   return state;
@@ -139,7 +145,7 @@ async function runParity(
     for (const [coll, docs] of inserts) {
       await db.createCollection(coll);
       if (docs.length > 0) {
-        await db.collection(coll).insertMany(structuredClone(docs) as never);
+        await db.collection(coll).insertMany(cloned(docs) as never);
       }
     }
     for (const [coll, inst] of Object.entries(seed.multiModels ?? {})) {
@@ -628,3 +634,90 @@ test("parity renameType of instances: a new _id already taken fails on both side
   );
   assertEquals(outcome, { threw: true });
 });
+
+const VALUES = v.object({ value: v.any() }).entries;
+
+function deletedBy(where: Doc, values: readonly unknown[]) {
+  return [
+    `delete-${JSON.stringify(values).length}-${Object.keys(where).join()}`,
+    { collections: { items: VALUES } },
+    (b: MigrationBuilder) => b.collection("items").deleteWhere(where).end(),
+    {
+      collections: {
+        items: values.map((value, i) => ({ _id: `item:${i}`, value })),
+      },
+    },
+  ] as const;
+}
+
+const ID = new ObjectId("65f000000000000000000001");
+const LATER_ID = new ObjectId("65f000000000000000000002");
+
+for (const [label, where, values, kept] of [
+  ["a regular expression", { value: /^te/i }, ["Test", "prod", ["x", "te"]], 1],
+  ["$in with a regular expression", { value: { $in: [/^te/] } }, ["te", 1], 1],
+  ["an undefined operand", { value: undefined }, [null, 1], 1],
+  ["$gte null", { value: { $gte: null } }, [null, 1], 1],
+  ["an ObjectId bound", { value: { $gt: ID } }, [ID, LATER_ID], 1],
+  ["a boolean bound", { value: { $gt: false } }, [true, false], 1],
+  [
+    "an embedded document whose fields are in another order",
+    { value: { a: 1, b: 2 } },
+    [
+      { a: 1, b: 2 },
+      { b: 2, a: 1 },
+    ],
+    1,
+  ],
+] as const) {
+  test(`parity where: ${label}`, async () => {
+    const outcome = await assertParity(...deletedBy(where, values));
+    assertEquals(
+      outcome.threw ? undefined : outcome.physical.items?.length,
+      kept,
+    );
+  });
+}
+
+for (const [label, by, items, kept] of [
+  [
+    "numeric ids are ordered as numbers",
+    ["value"],
+    [
+      { _id: 9, value: "same" },
+      { _id: 10, value: "same" },
+    ],
+    [{ _id: 10, value: "same" }],
+  ],
+  [
+    "a date is not the string it prints as",
+    ["value"],
+    [
+      { _id: 1, value: new Date(0) },
+      { _id: 2, value: new Date(0).toISOString() },
+    ],
+    undefined,
+  ],
+  [
+    "a path through an array",
+    ["lines.sku"],
+    [
+      { _id: 1, lines: [{ sku: "a" }] },
+      { _id: 2, lines: [{ sku: "a" }] },
+    ],
+    [{ _id: 2, lines: [{ sku: "a" }] }],
+  ],
+] as [string, string[], Doc[], Doc[] | undefined][]) {
+  test(`parity dedupe: ${label}`, async () => {
+    const outcome = await assertParity(
+      `dedupe-${label}`,
+      { collections: { items: VALUES } },
+      (b) => b.collection("items").dedupe({ by, keep: "last" }).end(),
+      { collections: { items } },
+    );
+    assertEquals(outcome, {
+      threw: false,
+      physical: { items: (kept ?? items).map((doc) => canonical(doc) as Doc) },
+    });
+  });
+}
