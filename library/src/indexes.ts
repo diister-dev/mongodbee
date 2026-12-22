@@ -188,7 +188,8 @@ function fieldPathOf(node: NavigationNode): string {
 
 /**
  * Every field path an index could name, through optional and nullable parents,
- * arrays and union branches.
+ * arrays and union branches. The values of a record are left out: their path
+ * goes through a key only the data knows.
  * @internal
  */
 export function fieldPaths(schema: v.ObjectSchema<any, any>): string[] {
@@ -197,6 +198,7 @@ export function fieldPaths(schema: v.ObjectSchema<any, any>): string[] {
     schema,
     createSimpleVisitor({
       onNode: (node) => {
+        if (node.key === "$key" || node.key === "$value") return false;
         paths.add(fieldPathOf(node));
       },
     }),
@@ -307,6 +309,32 @@ function normalizeCollation(
     locale: obj.locale,
     strength: obj.strength ?? DEFAULT_COLLATION_STRENGTH,
   };
+}
+
+/** The collation fields MongoDB fills in alike for every locale. */
+const COLLATION_DEFAULTS: Record<string, unknown> = {
+  strength: DEFAULT_COLLATION_STRENGTH,
+  caseLevel: false,
+  numericOrdering: false,
+  maxVariable: "punct",
+};
+
+/**
+ * The fields on which the collation of a built index differs from a declared
+ * one, those {@link normalizeIndexOptions} ignores included.
+ * @internal
+ */
+export function collationDifferences(
+  built: m.CollationOptions | undefined,
+  declared: m.CollationOptions | undefined,
+): string[] {
+  const existing: Record<string, unknown> = { locale: "simple", ...built };
+  const desired: Record<string, unknown> = { locale: "simple", ...declared };
+  if (existing.locale === "simple" && desired.locale === "simple") return [];
+  const wanted = { ...COLLATION_DEFAULTS, ...desired };
+  return Object.keys(wanted).filter(
+    (field) => (existing[field] ?? COLLATION_DEFAULTS[field]) !== wanted[field],
+  );
 }
 
 /**
