@@ -1,4 +1,5 @@
 import * as v from "../src/schema.ts";
+import { toMongoValidator } from "../src/validator.ts";
 import { assertEquals } from "./+assert.ts";
 import { test } from "./+harness.ts";
 import { compareAcceptance, type FieldSchema } from "./+mongo-acceptance.ts";
@@ -137,4 +138,32 @@ test("base64() accepts a whole file, not only a short string", async (t) => {
     );
     assertEquals({ stricter, looser }, { stricter: [], looser: [] });
   });
+});
+
+const KEYS: Record<string, [RegExp, readonly string[]]> = {
+  "an accented class": [/^caf[éè]$/, ["café", "cafè", "cafe"]],
+  "a count of any character": [/^.{1,3}$/, ["été", "abc", "abcd"]],
+  "a letter property": [/^\p{L}+$/u, ["été", "a", "1"]],
+  "plain letters": [/^[a-z]+$/, ["abc", "été", "1"]],
+};
+
+for (const [name, [regex, keys]] of Object.entries(KEYS)) {
+  test(`the keys of a record are read as characters: ${name}`, async (t) => {
+    await withDatabase(t.name, async (db) => {
+      const { stricter, looser } = await compareAcceptance(
+        db,
+        "values",
+        v.record(v.pipe(v.string(), v.regex(regex)), v.number()),
+        keys.map((key) => ({ [key]: 1 })),
+      );
+      assertEquals({ stricter, looser }, { stricter: [], looser: [] });
+    });
+  });
+}
+
+test("a record key pattern on ASCII letters is written as it always was", () => {
+  const { x } = toMongoValidator(
+    v.object({ x: v.record(v.pipe(v.string(), v.regex(/^[a-z]+$/)), v.any()) }),
+  ).$jsonSchema.properties;
+  assertEquals(Object.keys(x.patternProperties), ["^[a-z]+$"]);
 });

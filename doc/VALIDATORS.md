@@ -161,3 +161,8 @@ validator byte for byte.
   characters, so MongoDB refused most encoded files. It now checks the alphabet
   and the padding, and leaves the length to Valibot. Affected: fields with
   `base64()`.
+- **Accents in the keys of a record.** MongoDB reads the patterns of
+  `patternProperties` as bytes, so `é` matched no class and counted for two
+  characters. Affected: records whose key pattern holds a character outside
+  ASCII, a `\p{…}`, or a count of any character (`.{1,40}`); it now starts with
+  `(*UTF)`.

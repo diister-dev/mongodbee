@@ -244,6 +244,17 @@ function allPatterns(patterns: readonly string[]): string {
  */
 const BASE64_PATTERN = "^[\\dA-Za-z+/]*={0,2}$";
 
+const READS_CHARACTERS = /[^\0-\x7f]|\\x\{|\\[pP]|(?:\.|\[\^|\\[WSD]).*\{\d/;
+
+/**
+ * MongoDB reads a `pattern` as UTF-8, but the keys of `patternProperties` as
+ * bytes: `é` counts for two characters and matches no class. `(*UTF)` asks PCRE
+ * for characters, where the pattern can tell the difference.
+ */
+function recordKeyPattern(pattern: string): string {
+  return READS_CHARACTERS.test(pattern) ? `(*UTF)${pattern}` : pattern;
+}
+
 const GROUP_REFERENCE = /\\[1-9]|\(\?<[^=!]/;
 
 function writePatterns(acc: Record<string, unknown>, patterns: string[]) {
@@ -582,7 +593,7 @@ function constructorToValidator(
         if (keyValidator && keyValidator.pattern) {
           // Use patternProperties with the key pattern to validate both key pattern and value
           result.patternProperties = {
-            [keyValidator.pattern]: valueValidator || {},
+            [recordKeyPattern(keyValidator.pattern)]: valueValidator || {},
           };
           // Don't allow additional properties that don't match the pattern
           result.additionalProperties = false;
