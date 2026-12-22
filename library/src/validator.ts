@@ -95,13 +95,16 @@ const VALUE_PRESERVING_TRANSFORMATIONS = new Set([
   "readonly",
 ]);
 
-function actionsCheckingStoredValue(pipe: any[]): any[] {
-  const lastReshaping = pipe.findLastIndex(
-    (item) =>
-      item.kind == "transformation" &&
-      !VALUE_PRESERVING_TRANSFORMATIONS.has(item.type),
+function reshapes(item: any): boolean {
+  if (item.kind == "schema") return (item.pipe ?? []).some(reshapes);
+  return (
+    item.kind == "transformation" &&
+    !VALUE_PRESERVING_TRANSFORMATIONS.has(item.type)
   );
-  return pipe.slice(lastReshaping + 1);
+}
+
+function actionsCheckingStoredValue(pipe: any[]): any[] {
+  return pipe.slice(pipe.findLastIndex(reshapes) + 1);
 }
 
 function allPatterns(patterns: readonly string[]): string {

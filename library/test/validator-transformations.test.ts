@@ -70,3 +70,23 @@ test("brand, flavor and readonly leave the value as it is, so checks before them
   ).$jsonSchema.properties!.x;
   assertEquals(x.minimum, 1);
 });
+
+test("a check before a nested pipe that trims is not applied to the trimmed value", async (t) => {
+  await withDatabase(t.name, async (db) => {
+    const trimmed = v.pipe(v.string(), v.trim());
+    const { stricter } = await compareAcceptance(
+      db,
+      "names",
+      v.pipe(v.string(), v.minLength(5), trimmed),
+      ["  ab  ", "abcde", "ab"],
+    );
+    assertEquals(stricter, []);
+  });
+});
+
+test("a check after a schema that trims still reaches the validator", () => {
+  const code = v.pipe(v.string(), v.trim());
+  const x = toMongoValidator(v.object({ x: v.pipe(code, v.maxLength(3)) }))
+    .$jsonSchema.properties.x;
+  assertEquals(x.maxLength, 3);
+});
