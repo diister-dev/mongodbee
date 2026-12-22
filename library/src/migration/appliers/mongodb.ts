@@ -8,7 +8,7 @@
  * @module
  */
 
-import type { Db } from "../../mongodb.ts";
+import type { ClientSession, Db } from "../../mongodb.ts";
 import type {
   MigrationDefinition,
   MigrationRule,
@@ -59,6 +59,12 @@ import {
 import { getIrreversibleOperations } from "../builder.ts";
 import { scopedMultiCollection } from "../../scoped-multi-collection.ts";
 import { getSessionContext } from "../../session.ts";
+import { insideTransaction } from "../../transaction-scope.ts";
+import {
+  isRetryableTransactionFailure,
+  retryOnWriteConflict,
+  TRANSACTION_REPLAY,
+} from "../../utils/retry.ts";
 import { PRIMARY, primaryCollection } from "../../read-preference.ts";
 import {
   planTimeSeriesChange,
@@ -114,6 +120,19 @@ export type SiblingsByScope = ReadonlyMap<
   string,
   Readonly<Record<string, readonly Record<string, unknown>[]>>
 >;
+
+const PAGE_TOO_LARGE_CODES: ReadonlySet<unknown> = new Set([
+  257, // TransactionTooLarge
+  388, // TransactionTooLargeForCache
+]);
+
+/** A page's transaction failed in a way a smaller page may not. */
+function isPageTooWide(error: unknown): boolean {
+  return (
+    isRetryableTransactionFailure(error) ||
+    PAGE_TOO_LARGE_CODES.has((error as { code?: unknown } | null)?.code)
+  );
+}
 
 /** A batch transformer: the document, plus what its lookups matched. */
 type DocumentTransformer = (
@@ -1036,6 +1055,37 @@ export function createMongodbApplier(
     return out;
   }
 
+  /**
+   * Runs `page` until it finds no document left, each run in a transaction of
+   * its own: a document written by someone else between its read and its
+   * rewrite aborts the page, which is read again, instead of being overwritten
+   * with what the page had read. A contended or too large page is retried
+   * smaller, down to one document.
+   */
+  async function inAtomicPages(
+    page: (limit: number, session?: ClientSession) => Promise<unknown[]>,
+    pageDone: (ids: unknown[]) => void,
+  ): Promise<void> {
+    const { withSession } = getSessionContext(db.client);
+    let limit = opts.batchSize;
+    while (true) {
+      const run = () => withSession((session) => page(limit, session));
+      try {
+        const ids = await (limit === 1
+          ? retryOnWriteConflict(run, TRANSACTION_REPLAY)
+          : run());
+        if (ids.length === 0) return;
+        pageDone(ids);
+        limit = Math.min(opts.batchSize, limit * 2);
+      } catch (error) {
+        if (limit === 1 || insideTransaction() || !isPageTooWide(error)) {
+          throw error;
+        }
+        limit = Math.max(1, Math.floor(limit / 8));
+      }
+    }
+  }
+
   async function transformDocuments(
     collectionName: string,
     filter: Record<string, unknown>,
@@ -1062,17 +1112,15 @@ export function createMongodbApplier(
       : undefined;
     let lastId: unknown = undefined;
 
-    while (true) {
+    const page = async (limit: number, session?: ClientSession) => {
       const pageFilter =
         lastId === undefined ? filter : { $and: [filter, idAfter(lastId)] };
 
       const documents = await collection
-        .find(pageFilter as Record<string, unknown>)
+        .find(pageFilter as Record<string, unknown>, { session })
         .sort({ _id: 1 })
-        .limit(opts.batchSize)
+        .limit(limit)
         .toArray();
-
-      if (documents.length === 0) break;
 
       // Read before `up` or `down` runs: a transform may edit the document it
       // is given, its `_id` included.
@@ -1112,12 +1160,15 @@ export function createMongodbApplier(
         .filter((op) => op !== null);
 
       if (bulkOps.length > 0) {
-        await collection.bulkWrite(bulkOps);
+        await collection.bulkWrite(bulkOps, { session });
       }
 
-      reporter?.add(documents.length);
+      return ids;
+    };
+    await inAtomicPages(page, (ids) => {
+      reporter?.add(ids.length);
       lastId = ids[ids.length - 1];
-    }
+    });
     reporter?.done();
   }
 
