@@ -9,7 +9,7 @@
  */
 
 import type { Collection, Document } from "mongodb";
-import type { ClientSession, Db } from "../../mongodb.ts";
+import type { Db } from "../../mongodb.ts";
 import type {
   MigrationDefinition,
   MigrationRule,
@@ -60,12 +60,6 @@ import {
 import { getIrreversibleOperations } from "../builder.ts";
 import { scopedMultiCollection } from "../../scoped-multi-collection.ts";
 import { getSessionContext } from "../../session.ts";
-import { insideTransaction } from "../../transaction-scope.ts";
-import {
-  isRetryableTransactionFailure,
-  retryOnWriteConflict,
-  TRANSACTION_REPLAY,
-} from "../../utils/retry.ts";
 import { PRIMARY, primaryCollection } from "../../read-preference.ts";
 import {
   planTimeSeriesChange,
@@ -77,7 +71,13 @@ import {
   ensureTimeSeries,
   inspectTimeSeries,
 } from "../../utils/ensure-time-series.ts";
-import { idKey, moveDocumentsOfType } from "./move-type.ts";
+import { MOVE_MAX_PASSES, moveDocumentsOfType } from "./move-type.ts";
+import {
+  createUnchangedWrites,
+  digestOf,
+  type Replacement,
+  type Snapshot,
+} from "./unchanged-writes.ts";
 import { createLogger } from "../../utils/logger.ts";
 import { applyComputed } from "../../computed-apply.ts";
 import {
@@ -91,6 +91,8 @@ import {
 } from "../computed-operation.ts";
 
 const log = createLogger("migration-applier");
+
+const NOTHING_REFUSED: ReadonlySet<string> = new Set();
 
 /**
  * Resolve the `_id` of a seed document: honour an explicit `_id`, else
@@ -122,18 +124,8 @@ export type SiblingsByScope = ReadonlyMap<
   Readonly<Record<string, readonly Record<string, unknown>[]>>
 >;
 
-const PAGE_TOO_LARGE_CODES: ReadonlySet<unknown> = new Set([
-  257, // TransactionTooLarge
-  388, // TransactionTooLargeForCache
-]);
-
-/** A page's transaction failed in a way a smaller page may not. */
-function isPageTooWide(error: unknown): boolean {
-  return (
-    isRetryableTransactionFailure(error) ||
-    PAGE_TOO_LARGE_CODES.has((error as { code?: unknown } | null)?.code)
-  );
-}
+/** A level at which a collection refuses invalid documents. */
+type ValidationLevel = "strict" | "moderate";
 
 /** A batch transformer: the document, plus what its lookups matched. */
 type DocumentTransformer = (
@@ -258,10 +250,16 @@ export function createMongodbApplier(
     direction: "up" | "down",
     hooks?: ApplyMigrationHooks,
   ) => Promise<void>;
+  catchUp: (
+    instance: string,
+    operations: readonly MigrationRule[],
+  ) => Promise<void>;
+  synchronizeModel: (modelType: string) => Promise<void>;
   setCurrentMigrationId: (migrationId: string) => void;
 } {
   const opts = { ...DEFAULT_OPTIONS, ...options };
   const context = createLiveTransformContext(migration.id);
+  const writes = createUnchangedWrites(db);
 
   // Track which multi-model instances have been recorded for this migration
   // to avoid duplicate recordings when multiple operations target the same instance
@@ -371,9 +369,9 @@ export function createMongodbApplier(
    * per-instance validator/index/record loops, which dominate the cost of a
    * migration spanning many multi-model instances.
    */
-  async function forEachInstance(
-    instances: string[],
-    fn: (instanceName: string) => Promise<void>,
+  async function forEachBounded<T>(
+    instances: readonly T[],
+    fn: (instance: T) => Promise<void>,
   ): Promise<void> {
     const session = getSessionContext(db.client).getSession();
     const concurrency = session ? 1 : Math.min(16, instances.length || 1);
@@ -738,7 +736,7 @@ export function createMongodbApplier(
           modelType,
           instances.length,
         );
-        await forEachInstance(instances, (instanceName) =>
+        await forEachBounded(instances, (instanceName) =>
           attempt(instanceName, async () => {
             await setValidator(instanceName, validator);
             await applyMultiCollectionIndexes(
@@ -839,7 +837,8 @@ export function createMongodbApplier(
 
   /** Collections the operations write into and the target schemas no longer
    *  (or do not yet) declare: a rename's source, a rolled back creation. */
-  let undeclared: string[] = [];
+  let recorded: string[] = [];
+  let undeclared = new Map<string, ValidationLevel>();
 
   /**
    * Physical collections `operations` write documents into, or `undefined`
@@ -952,52 +951,81 @@ export function createMongodbApplier(
       [...(written ?? [])].filter((name) => !known.has(name)),
     );
 
-    if (names.length === 0 && undeclared.length === 0) return;
+    if (names.length === 0 && undeclared.size === 0) return;
 
     // Recorded BEFORE anything is switched off: if the process dies between
     // here and the restore, the next command finds the record and repairs
-    // (see validator-guard.ts). Only a full restore clears it.
+    // (see validator-guard.ts). Only a full restore clears it. A rename takes
+    // the level along, so the name it gives is recorded too.
+    recorded = [
+      ...names,
+      ...undeclared.keys(),
+      ...operations.flatMap((operation) =>
+        undeclared.size > 0 && operation.type === "rename_collection"
+          ? [operation.from, operation.to]
+          : [],
+      ),
+    ];
     await recordValidatorSuspension(db, {
       migrationId: migration.id,
       direction,
-      collections: [...names, ...undeclared],
+      collections: [...new Set(recorded)],
     });
 
-    await forEachInstance(names, (name) => disableValidator(name));
-    await forEachInstance(undeclared, (name) =>
+    await forEachBounded(names, (name) => disableValidator(name));
+    await suspendLevels(undeclared);
+  }
+
+  async function suspendLevels(
+    levels: ReadonlyMap<string, ValidationLevel>,
+  ): Promise<void> {
+    await forEachBounded([...levels.keys()], (name) =>
       setValidationLevel(name, "off"),
     );
   }
 
-  async function restoreUndeclared(): Promise<void> {
-    for (const name of undeclared) {
-      if (await collectionExists(name))
-        await setValidationLevel(name, "strict");
+  async function restoreLevels(
+    levels: ReadonlyMap<string, ValidationLevel>,
+  ): Promise<void> {
+    for (const [name, level] of levels) {
+      if (await collectionExists(name)) await setValidationLevel(name, level);
     }
   }
 
   async function setValidationLevel(
     collectionName: string,
-    validationLevel: "off" | "strict",
+    validationLevel: ValidationLevel | "off",
   ): Promise<void> {
     await db.command({ collMod: collectionName, validationLevel });
   }
 
-  /** Those of `names` that exist and refuse invalid documents today. */
-  async function enforcedAmong(names: readonly string[]): Promise<string[]> {
-    if (names.length === 0) return [];
+  /** Those of `names` that exist and refuse invalid documents today, with the
+   *  level they do it at. */
+  async function enforcedAmong(
+    names: readonly string[],
+  ): Promise<Map<string, ValidationLevel>> {
+    if (names.length === 0) return new Map();
     const infos = await db
       .listCollections(
         { name: { $in: [...names] }, type: "collection" },
         { readPreference: PRIMARY },
       )
       .toArray();
-    return infos.flatMap((info) => {
-      const stored = (info as { options?: Record<string, unknown> }).options;
-      return stored?.validator !== undefined && stored.validationLevel !== "off"
-        ? [info.name]
-        : [];
-    });
+    return new Map(
+      infos.flatMap((info): [string, ValidationLevel][] => {
+        const stored = (info as { options?: Record<string, unknown> }).options;
+        const level = stored?.validationLevel;
+        if (stored?.validator === undefined || level === "off") return [];
+        return [[info.name, level === "moderate" ? "moderate" : "strict"]];
+      }),
+    );
+  }
+
+  function followRename(from: string, to: string): void {
+    const level = undeclared.get(from);
+    undeclared.delete(from);
+    undeclared.delete(to);
+    if (level !== undefined) undeclared.set(to, level);
   }
 
   /**
@@ -1160,70 +1188,54 @@ export function createMongodbApplier(
   }
 
   /**
-   * Runs `page` until it finds no document left, each run in a transaction of
-   * its own: a document written by someone else between its read and its
-   * rewrite aborts the page, which is read again, instead of being overwritten
-   * with what the page had read. A contended or too large page is retried
-   * smaller, down to one document.
+   * Empties `source` of what `filter` matches, each document only while it
+   * still holds what was copied from it. A document changed or written since
+   * the copy goes through `copy` again first; one that stopped matching stays.
+   * `copy` returns the keys of the documents it did not take: they stay too.
+   * Resolves to whether nothing was left.
    */
-  async function inAtomicPages(
-    page: (limit: number, session?: ClientSession) => Promise<unknown[]>,
-    pageDone: (ids: unknown[]) => void,
-  ): Promise<void> {
-    const { withSession } = getSessionContext(db.client);
-    let limit = opts.batchSize;
-    while (true) {
-      const run = () => withSession((session) => page(limit, session));
-      try {
-        const ids = await (limit === 1
-          ? retryOnWriteConflict(run, TRANSACTION_REPLAY)
-          : run());
-        if (ids.length === 0) return;
-        pageDone(ids);
-        limit = Math.min(opts.batchSize, limit * 2);
-      } catch (error) {
-        if (limit === 1 || insideTransaction() || !isPageTooWide(error)) {
-          throw error;
-        }
-        limit = Math.max(1, Math.floor(limit / 8));
-      }
-    }
-  }
-
-  /**
-   * Whether every document `filter` matches is one of `copied`. A document
-   * inserted behind the page cursor while a flow ran was never copied, and
-   * emptying the whole source would destroy it.
-   */
-  async function wasCopiedWhole(
+  async function drainSource(
     source: Collection<Document>,
     filter: Record<string, unknown>,
-    copied: readonly unknown[],
+    copied: ReadonlyMap<string, string>,
+    copy: (snapshots: readonly Snapshot[]) => Promise<ReadonlySet<string>>,
+    refused: ReadonlySet<string>,
   ): Promise<boolean> {
-    const known = new Set(copied.map(idKey));
-    let missed = 0;
-    for await (const { _id } of source.find(filter, {
-      projection: { _id: 1 },
-    })) {
-      if (!known.has(idKey(_id))) missed++;
-    }
-    if (missed > 0) {
-      log.warn(
-        `${missed} document(s) were written in ${source.collectionName} while it was being consumed: they were not copied and stay there.`,
+    const kept = new Set(refused);
+    const take = async (snapshots: readonly Snapshot[]) => {
+      const news = snapshots.filter(
+        (snapshot) => copied.get(snapshot.key) !== digestOf(snapshot),
       );
+      if (news.length > 0) {
+        for (const key of await copy(news)) kept.add(key);
+      }
+      return await writes.remove(
+        source,
+        snapshots.filter(({ key }) => !kept.has(key)),
+      );
+    };
+    for (let pass = 1; pass <= MOVE_MAX_PASSES; pass++) {
+      let taken = 0;
+      let lastId: unknown;
+      while (true) {
+        const page = await writes.read(
+          source,
+          lastId === undefined ? filter : { $and: [filter, idAfter(lastId)] },
+          opts.batchSize,
+        );
+        if (page.length === 0) break;
+        lastId = page[page.length - 1].id;
+        const candidates = page.filter(({ key }) => !kept.has(key));
+        taken += candidates.length;
+        const changed = await take(candidates);
+        await writes.settle(source, filter, changed, (fresh) => take([fresh]));
+      }
+      if (taken === 0) return kept.size === 0;
     }
-    return missed === 0;
-  }
-
-  async function deleteByIds(
-    source: Collection<Document>,
-    ids: readonly unknown[],
-  ): Promise<void> {
-    for (let i = 0; i < ids.length; i += opts.batchSize) {
-      await source.deleteMany({
-        _id: { $in: ids.slice(i, i + opts.batchSize) },
-      } as Record<string, unknown>);
-    }
+    log.warn(
+      `${source.collectionName} kept receiving documents while it was being consumed: the last ones stay there.`,
+    );
+    return false;
   }
 
   async function transformDocuments(
@@ -1250,65 +1262,54 @@ export function createMongodbApplier(
           await countForProgress(collectionName, filter),
         )
       : undefined;
-    let lastId: unknown = undefined;
-
-    const page = async (limit: number, session?: ClientSession) => {
-      const pageFilter =
-        lastId === undefined ? filter : { $and: [filter, idAfter(lastId)] };
-
-      const documents = await collection
-        .find(pageFilter as Record<string, unknown>, { session })
-        .sort({ _id: 1 })
-        .limit(limit)
-        .toArray();
-
-      // Read before `up` or `down` runs: a transform may edit the document it
-      // is given, its `_id` included.
-      const ids = documents.map((doc) => doc._id);
+    const transformAll = async (
+      snapshots: readonly Snapshot[],
+    ): Promise<Replacement[]> => {
       const looked = await resolveLookups(
-        documents as Record<string, unknown>[],
+        snapshots.map(({ document }) => document),
         lookups,
         fetchLookup,
       );
-      const bulkOps = documents
-        .map((doc, i) => {
-          try {
-            const { found, error } = looked[i];
-            if (error) throw error;
-            const transformed = transformer(doc, found);
-            return {
-              replaceOne: {
-                filter: { _id: ids[i] },
-                replacement: transformed,
-              },
-            };
-          } catch (error) {
-            if (opts.strictValidation) {
-              throw new Error(
-                `Transform failed for document ${ids[i]}: ${
-                  error instanceof Error ? error.message : String(error)
-                }`,
-              );
-            }
-            log.warn(
-              `Skipping document ${ids[i]} due to transform error:`,
-              error,
+      return snapshots.flatMap((snapshot, i) => {
+        // Read before `up` or `down` runs: a transform may edit the document
+        // it is given, its `_id` included.
+        const id = String(snapshot.document._id);
+        try {
+          const { found, error } = looked[i];
+          if (error) throw error;
+          const document = transformer(snapshot.document, found);
+          return [{ snapshot, document }];
+        } catch (error) {
+          if (opts.strictValidation) {
+            throw new Error(
+              `Transform failed for document ${id}: ${
+                error instanceof Error ? error.message : String(error)
+              }`,
             );
-            return null;
           }
-        })
-        .filter((op) => op !== null);
-
-      if (bulkOps.length > 0) {
-        await collection.bulkWrite(bulkOps, { session });
-      }
-
-      return ids;
+          log.warn(`Skipping document ${id} due to transform error:`, error);
+          return [];
+        }
+      });
     };
-    await inAtomicPages(page, (ids) => {
-      reporter?.add(ids.length);
-      lastId = ids[ids.length - 1];
-    });
+    let lastId: unknown;
+    while (true) {
+      const page = await writes.read(
+        collection,
+        lastId === undefined ? filter : { $and: [filter, idAfter(lastId)] },
+        opts.batchSize,
+      );
+      if (page.length === 0) break;
+      const changed = await writes.replace(
+        collection,
+        await transformAll(page),
+      );
+      await writes.settle(collection, filter, changed, async (fresh) =>
+        writes.replace(collection, await transformAll([fresh])),
+      );
+      reporter?.add(page.length);
+      lastId = page[page.length - 1].id;
+    }
     reporter?.done();
   }
 
@@ -2257,22 +2258,8 @@ export function createMongodbApplier(
         );
         await ensureCollection(operation.into.collection);
 
-        // Batch by _id cursor (stable on a mutating set; see transformDocuments).
-        const copied: unknown[] = [];
-        let lastId: unknown = undefined;
-        while (true) {
-          const pageFilter =
-            lastId === undefined
-              ? baseFilter
-              : { $and: [baseFilter, idAfter(lastId)] };
-          const docs = await source
-            .find(pageFilter as Record<string, unknown>)
-            .sort({ _id: 1 })
-            .limit(opts.batchSize)
-            .toArray();
-          if (docs.length === 0) break;
-
-          const mapped = docs.map((doc) => {
+        const copy = async (snapshots: readonly Snapshot[]) => {
+          const mapped = snapshots.map(({ document: doc }) => {
             const out = operation.map({ ...doc }) as Record<string, unknown>;
             out._id = flowTargetId(
               flowDocumentPrefix(operation.targetIsTyped, prefix, out),
@@ -2285,23 +2272,42 @@ export function createMongodbApplier(
           // Idempotent copy: the target `_id` is DETERMINISTIC (flowTargetId),
           // so upsert-by-`_id` re-runs cleanly. A plain insertMany would throw
           // E11000 on a retry after a crash left some pages already written.
-          const bulkOps = mapped.map((doc) => ({
-            replaceOne: {
-              filter: { _id: doc._id } as Record<string, unknown>,
-              replacement: doc,
-              upsert: true,
-            },
-          }));
-          if (bulkOps.length > 0) {
-            await target.bulkWrite(bulkOps as any);
+          await target.bulkWrite(
+            mapped.map((doc) => ({
+              replaceOne: {
+                filter: { _id: doc._id } as Record<string, unknown>,
+                replacement: doc,
+                upsert: true,
+              },
+            })),
+          );
+          return NOTHING_REFUSED;
+        };
+
+        // Batch by _id cursor (stable on a mutating set; see transformDocuments).
+        const copied = new Map<string, string>();
+        let lastId: unknown;
+        while (true) {
+          const page = await writes.read(
+            source,
+            lastId === undefined
+              ? baseFilter
+              : { $and: [baseFilter, idAfter(lastId)] },
+            opts.batchSize,
+          );
+          if (page.length === 0) break;
+          await copy(page);
+          reporter.add(page.length);
+          if (consumes) {
+            for (const read of page) copied.set(read.key, digestOf(read));
           }
-          reporter.add(docs.length);
-          if (consumes) copied.push(...docs.map((doc) => doc._id));
-          lastId = docs[docs.length - 1]._id;
+          lastId = page[page.length - 1].id;
         }
         reporter.done();
 
-        if (consumes) await deleteByIds(source, copied);
+        if (consumes) {
+          await drainSource(source, baseFilter, copied, copy, NOTHING_REFUSED);
+        }
       },
       reverse: async (operation) => {
         if (operation.irreversible) {
@@ -2438,32 +2444,13 @@ export function createMongodbApplier(
           const sourceColl = primaryCollection(db, src.coll);
           const baseWhere = (src.where ?? {}) as Record<string, unknown>;
 
-          // Source `_id`s whose target doc actually LANDED (inserted/merged):
-          // what a `consume` may delete.
-          const landedSourceIds: unknown[] = [];
-          let anySkipped = false;
+          // The target `_id` each source document landed on, for a `consume`.
+          const landed = new Map<string, string>();
 
-          // Batch by `_id` cursor. The source is consumed only AFTER the whole
-          // loop, never mutated mid-iteration, so the cursor is stable. Each
-          // page does ONE bulk existence read + ONE bulkWrite — replacing the
-          // findOne+write-per-document N+1 of the previous implementation.
-          let lastId: unknown = undefined;
-          while (true) {
-            const pageFilter =
-              lastId === undefined
-                ? baseWhere
-                : { $and: [baseWhere, idAfter(lastId)] };
-            const page = await sourceColl
-              .find(pageFilter as Record<string, unknown>)
-              .sort({ _id: 1 })
-              .limit(opts.batchSize)
-              .toArray();
-            if (page.length === 0) break;
-            lastId = page[page.length - 1]._id;
-
+          // One bulk existence read + one bulkWrite per page.
+          const copy = async (snapshots: readonly Snapshot[]) => {
             // Compute the target shape for every source doc up front.
-            const computed = page.map((raw) => {
-              const doc = raw as Record<string, unknown>;
+            const computed = snapshots.map(({ key, document: doc }) => {
               const scope = operation.scope(doc, src.ctx);
               const mapped = operation.map
                 ? operation.map({ ...doc }, src.ctx)
@@ -2491,7 +2478,7 @@ export function createMongodbApplier(
               };
               return {
                 id: id as string,
-                sourceId: doc._id,
+                key,
                 scope,
                 toType,
                 outDoc,
@@ -2520,8 +2507,22 @@ export function createMongodbApplier(
             // source docs land so a `consume` deletes ONLY those (skipped docs
             // must survive in the source).
             const planned = new Map<string, Record<string, unknown>>();
+            const superseded: string[] = [];
+            const refused = new Set<string>();
             for (const c of computed) {
-              const base = planned.get(c.id) ?? existingMap.get(c.id);
+              const earlier = landed.get(c.key);
+              if (
+                earlier !== undefined &&
+                earlier !== String(c.id) &&
+                onConflict !== "merge"
+              ) {
+                superseded.push(earlier);
+              }
+              // Its own earlier copy is not a conflict: it is written again.
+              const base =
+                earlier === String(c.id) && onConflict !== "merge"
+                  ? undefined
+                  : (planned.get(c.id) ?? existingMap.get(c.id));
               if (base) {
                 if (onConflict === "error") {
                   throw new Error(
@@ -2530,7 +2531,7 @@ export function createMongodbApplier(
                 }
                 if (onConflict === "skip") {
                   // Incoming doc dropped — it never lands, so its source stays.
-                  anySkipped = true;
+                  refused.add(c.key);
                   continue;
                 }
                 const merged = operation.merge
@@ -2545,7 +2546,7 @@ export function createMongodbApplier(
               } else {
                 planned.set(c.id, c.outDoc);
               }
-              if (consumes) landedSourceIds.push(c.sourceId);
+              if (consumes) landed.set(c.key, String(c.id));
             }
 
             // Every write is an idempotent upsert keyed on `_id` — a crashed
@@ -2561,23 +2562,51 @@ export function createMongodbApplier(
             if (bulkOps.length > 0) {
               await target.bulkWrite(bulkOps as any);
             }
+            // A document changed while it was consumed may now have another
+            // target `_id`: its earlier copy must not stay beside the new one.
+            if (superseded.length > 0) {
+              await target.deleteMany({
+                _id: { $in: superseded },
+              } as Record<string, unknown>);
+            }
+            return refused;
+          };
+
+          // Batch by `_id` cursor. The source is consumed only AFTER the whole
+          // loop, never mutated mid-iteration, so the cursor is stable.
+          const copied = new Map<string, string>();
+          const skipped = new Set<string>();
+          let lastId: unknown;
+          while (true) {
+            const page = await writes.read(
+              sourceColl,
+              lastId === undefined
+                ? baseWhere
+                : { $and: [baseWhere, idAfter(lastId)] },
+              opts.batchSize,
+            );
+            if (page.length === 0) break;
+            lastId = page[page.length - 1].id;
+            for (const key of await copy(page)) skipped.add(key);
+            if (consumes) {
+              for (const read of page) copied.set(read.key, digestOf(read));
+            }
             reporter.add(page.length);
           }
 
           if (!consumes) continue;
-          // Delete ONLY what landed: a skipped document, or one written in the
-          // source meanwhile, exists nowhere else. A source consumed whole goes
-          // entirely, a multi-model instance with its bookkeeping documents.
+          // Delete ONLY what landed: a skipped document exists nowhere else. A
+          // source consumed whole goes entirely, a multi-model instance with
+          // its bookkeeping documents.
+          const drained = await drainSource(
+            sourceColl,
+            baseWhere,
+            copied,
+            copy,
+            skipped,
+          );
           const whole = src.where === undefined || src.ctx.instanceName;
-          if (
-            whole &&
-            !anySkipped &&
-            (await wasCopiedWhole(sourceColl, baseWhere, landedSourceIds))
-          ) {
-            await dropToleratingMissing(src.coll);
-          } else {
-            await deleteByIds(sourceColl, landedSourceIds);
-          }
+          if (whole && drained) await dropToleratingMissing(src.coll);
         }
         reporter.done();
       },
@@ -3181,39 +3210,40 @@ export function createMongodbApplier(
    * matching set shrinks as we rename).
    */
   async function renameTypeInPlace(
-    collection: ReturnType<Db["collection"]> | any,
+    collection: Collection<Document>,
     fromType: string,
     toType: string,
     fromPrefix: string,
     toPrefix: string,
   ): Promise<void> {
-    const renamed = (id: unknown): unknown =>
-      typeof id === "string" && id.startsWith(fromPrefix)
-        ? toPrefix + id.slice(fromPrefix.length)
-        : id;
-    const page = async (limit: number, session?: ClientSession) => {
-      const documents: Record<string, unknown>[] = await collection
-        .find({ _type: fromType }, { session })
-        .limit(limit)
-        .toArray();
-      const writes = documents.flatMap((doc): Record<string, unknown>[] => {
-        const { _id } = doc;
-        const nextId = renamed(_id);
-        if (nextId === _id) {
-          const update = { $set: { _type: toType } };
-          return [{ updateOne: { filter: { _id }, update } }];
+    const filter = { _type: fromType };
+    while (true) {
+      const page = await writes.read(collection, filter, opts.batchSize);
+      if (page.length === 0) break;
+      const moving: { snapshot: Snapshot; _id: string }[] = [];
+      const staying: unknown[] = [];
+      for (const snapshot of page) {
+        const { id } = snapshot;
+        if (typeof id === "string" && id.startsWith(fromPrefix)) {
+          moving.push({
+            snapshot,
+            _id: toPrefix + id.slice(fromPrefix.length),
+          });
+        } else {
+          staying.push(id);
         }
-        // _id is immutable in MongoDB → delete + re-insert with new id.
-        const document = { ...doc, _id: nextId, _type: toType };
-        const removal = { deleteOne: { filter: { _id } } };
-        const insertion = { insertOne: { document } };
-        // Without a transaction to undo it, the delete waits for the insert.
-        return session ? [removal, insertion] : [insertion, removal];
-      });
-      if (writes.length > 0) await collection.bulkWrite(writes, { session });
-      return documents.map((doc) => doc._id);
-    };
-    await inAtomicPages(page, () => {});
+      }
+      if (staying.length > 0) {
+        await collection.updateMany(
+          { $and: [filter, { _id: { $in: staying } }] } as Document,
+          { $set: { _type: toType } },
+        );
+      }
+      // _id is immutable in MongoDB → delete + re-insert with new id.
+      await forEachBounded(moving, ({ snapshot, _id }) =>
+        writes.reidentify(collection, snapshot, filter, { _id, _type: toType }),
+      );
+    }
   }
 
   async function applyOperation(operation: MigrationRule): Promise<void> {
@@ -3223,6 +3253,44 @@ export function createMongodbApplier(
     }
     // Type assertion is safe here because we're dispatching to the correct handler
     return await handler(operation as any);
+  }
+
+  /**
+   * Runs, on one instance that missed them, operations the others already
+   * went through. Its validator may be the one of any later migration, which
+   * the documents on their way would not satisfy: it is off meanwhile.
+   */
+  async function catchUp(
+    instance: string,
+    operations: readonly MigrationRule[],
+  ): Promise<void> {
+    const levels = await enforcedAmong([instance]);
+    if (levels.size > 0) {
+      await recordValidatorSuspension(db, {
+        migrationId: migration.id,
+        direction: "up",
+        collections: [instance],
+      });
+      await suspendLevels(levels);
+    }
+    try {
+      for (const operation of operations) await applyOperation(operation);
+    } finally {
+      await restoreLevels(levels);
+      if (levels.size > 0) await clearValidatorSuspension(db, [instance]);
+    }
+  }
+
+  /** Gives every instance of a model the validator and indexes it has in this
+   *  migration's schemas. */
+  async function synchronizeModel(modelType: string): Promise<void> {
+    const model = migration.schemas.multiModels?.[modelType];
+    if (model) {
+      await synchronizeValidatorsAndIndexes({
+        collections: {},
+        multiModels: { [modelType]: model },
+      });
+    }
   }
 
   async function reverseOperation(operation: MigrationRule): Promise<void> {
@@ -3311,6 +3379,11 @@ export function createMongodbApplier(
         } else {
           await reverseOperation(operation);
         }
+        if (operation.type === "rename_collection") {
+          const { from, to } = operation;
+          if (direction === "up") followRename(from, to);
+          else followRename(to, from);
+        }
         await suspendIfTransformedLater(
           operation,
           ordered.slice(index + 1),
@@ -3326,13 +3399,13 @@ export function createMongodbApplier(
       // mask the original error.
       try {
         // Before the pass below, which may rewrite what a rename left there.
-        await restoreUndeclared();
+        await restoreLevels(undeclared);
         await synchronizeValidatorsAndIndexes(targetSchemas);
         // Every validator is back: the run can no longer leave one off. The
         // whole declared set is cleared, not only what this run switched
         // off: the pass above restored every declared collection, so an
         // earlier interrupted run's record of them is settled too.
-        await clearValidatorSuspension(db, [...declared, ...undeclared]);
+        await clearValidatorSuspension(db, [...declared, ...recorded]);
       } catch (syncErr) {
         log.error(
           "CRITICAL: failed to re-enable validators after migration. " +
@@ -3381,7 +3454,7 @@ export function createMongodbApplier(
     for (const modelType of modelTypes) {
       const instances = await instancesOfModel(modelType);
 
-      await forEachInstance(instances, async (collectionName) => {
+      await forEachBounded(instances, async (collectionName) => {
         const instanceKey = `${collectionName}:${opts.currentMigrationId}:${operation}`;
 
         // Skip if already recorded by operation handlers
@@ -3405,6 +3478,8 @@ export function createMongodbApplier(
     applyOperation,
     reverseOperation,
     applyMigration,
+    catchUp,
+    synchronizeModel,
     setCurrentMigrationId: (migrationId: string) => {
       opts.currentMigrationId = migrationId;
     },

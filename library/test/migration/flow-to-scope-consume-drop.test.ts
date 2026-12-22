@@ -17,6 +17,7 @@ import type { Db } from "../../src/mongodb.ts";
 import { migrationDefinition } from "../../src/migration/definition.ts";
 import { migrationBuilder } from "../../src/migration/builder.ts";
 import { createMongodbApplier } from "../../src/migration/appliers/mongodb.ts";
+import type { MigrationRule } from "../../src/migration/types.ts";
 import * as v from "../../src/schema.ts";
 
 const S = { collections: { roots: { _id: v.string() } } };
@@ -71,6 +72,12 @@ function dbWithDropFailure(realDb: Db, targetName: string, error: unknown): Db {
   }) as unknown as Db;
 }
 
+function operationTarget(operations: readonly MigrationRule[]): string {
+  const flow = operations.find(({ type }) => type === "flow_to_scope");
+  if (flow?.type !== "flow_to_scope") throw new Error("no flow_to_scope");
+  return flow.into.collection;
+}
+
 test("mongodb flowToScope consume: a real drop() failure fails the migration loudly (not green)", async () => {
   await withDatabase("flow-consume-drop-fail", async (db) => {
     await db.collection("roots").insertMany([
@@ -97,9 +104,14 @@ test("mongodb flowToScope consume: a real drop() failure fails the migration lou
       "simulated drop failure",
     );
 
-    // The source was NOT silently consumed (it is still there) — the loud
-    // failure is exactly what lets an operator notice the incomplete state.
-    assertEquals(await db.collection("roots").countDocuments(), 2);
+    // The loud failure is what lets an operator notice the source left behind,
+    // empty: every document it held is in the target.
+    assertEquals(await db.collection("roots").countDocuments(), 0);
+    assertEquals(
+      (await db.listCollections({ name: "roots" }).toArray()).length,
+      1,
+    );
+    assertEquals(await db.collection(operationTarget(ops)).countDocuments(), 2);
   });
 });
 

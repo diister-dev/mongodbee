@@ -7,6 +7,7 @@ import { migrationDefinition } from "../../src/migration/definition.ts";
 import { migrationBuilder } from "../../src/migration/builder.ts";
 import type { MigrationDefinition } from "../../src/migration/types.ts";
 import { discoverMultiCollectionInstances } from "../../src/migration/multicollection-registry.ts";
+import { getValidatorSuspension } from "../../src/migration/validator-guard.ts";
 import * as v from "../../src/schema.ts";
 
 type Doc = Record<string, unknown>;
@@ -175,3 +176,21 @@ test("applyMigration: a collection holding data under an instance name can be re
     ]);
   });
 });
+
+const ARCHIVE = migrationDefinition("2026_01_02_0900_ARCH@arch", "archive", {
+  parent: BASE,
+  schemas: { collections: {} },
+  migrate: (b) => b.renameCollection("people", "people_old").compile(),
+});
+
+for (const level of ["strict", "moderate"] as const) {
+  test(`applyMigration: a collection renamed to a name the schemas do not declare keeps validating at level ${level}`, async (t) => {
+    await withDatabase(t.name, async (db) => {
+      await run(db, BASE, "up");
+      await db.command({ collMod: "people", validationLevel: level });
+      await run(db, ARCHIVE, "up");
+      assertEquals(await validationLevel(db, "people_old"), level);
+      assertEquals(await getValidatorSuspension(db), null);
+    });
+  });
+}

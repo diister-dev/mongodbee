@@ -48,6 +48,7 @@ async function withCaughtUpInstance(
   change: string,
   models: string,
   work: (db: Db) => Promise<void>,
+  beforeCatchUp: (db: Db) => Promise<void> = async () => {},
 ): Promise<void> {
   await withTempDir(async (dir) => {
     const dbName = `mongodbee_test_catchup_${crypto.randomUUID().replace(/-/g, "").slice(0, 8)}`;
@@ -83,6 +84,7 @@ async function withCaughtUpInstance(
       await instance("shop:early");
       await migrateCommand({ cwd: dir, force: true });
       await instance("shop:late");
+      await beforeCatchUp(db);
       await migrateCommand({ cwd: dir, autoSync: true });
       await work(db);
       assertEquals(await getMultiModelAppliedMigrationIds(db, "shop:late"), [
@@ -147,5 +149,42 @@ test({
         { _id: "product:2", _type: "product", price: 2 },
       ]);
     });
+  },
+});
+
+test({
+  name: "catch-up renames then transforms a late instance that already has the current validator, and leaves it on",
+  timeout: 60_000,
+  fn: async () => {
+    const validation = async (db: Db, name: string) => {
+      const [info] = await db.listCollections({ name }).toArray();
+      const { validator, validationLevel } =
+        (info as { options?: Record<string, unknown> }).options ?? {};
+      return { validator, validationLevel };
+    };
+    const label = `.multiModelInstances("shop").type("product").transform({ up: (doc) => ({ ...doc, price: String(doc.price) }), down: (doc) => ({ ...doc, price: Number(doc.price) }) }).end().end()`;
+    await withCaughtUpInstance(
+      PUBLISH_DRAFTS + label,
+      "shop: { product: { price: v.string() } }",
+      async (db) => {
+        assertEquals(
+          (await documentsOf(db, "shop:late")).map((doc) => doc as unknown),
+          [
+            { _id: "product:1", _type: "product", price: "1" },
+            { _id: "product:2", _type: "product", price: "2" },
+          ],
+        );
+        assertEquals(
+          await validation(db, "shop:late"),
+          await validation(db, "shop:early"),
+        );
+      },
+      async (db) => {
+        await db.command({
+          collMod: "shop:late",
+          ...(await validation(db, "shop:early")),
+        });
+      },
+    );
   },
 });

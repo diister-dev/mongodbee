@@ -261,7 +261,7 @@ async function readThrough<T>(
   return value;
 }
 
-function decodeOptions(
+export function decodeOptions(
   collection: BsonSource,
   options: m.BSONSerializeOptions,
 ): BSON.DeserializeOptions {

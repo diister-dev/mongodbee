@@ -34,12 +34,7 @@ import { parseDocsPerCollection, parseRetention } from "./check.ts";
 import { ensureMigrationPrivileges } from "../utils/privileges.ts";
 import { resolveMigrationRef } from "../utils/resolve-ref.ts";
 import { createProgressReporter } from "../utils/progress.ts";
-import {
-  detectInstancesNeedingCatchUp,
-  filterOperationsForModelType,
-  getMigrationsForCatchUp,
-} from "../../catch-up.ts";
-import { recordMultiCollectionMigration } from "../../multicollection-registry.ts";
+import { detectInstancesNeedingCatchUp } from "../../catch-up.ts";
 import {
   acceptDriftHint,
   acceptDriftIds,
@@ -61,6 +56,7 @@ import {
   stepsOf,
 } from "../../steps.ts";
 import type { Db } from "../../../mongodb.ts";
+import { catchUpInstances } from "../utils/catch-up.ts";
 import type { MigrationDefinition } from "../../types.ts";
 
 type Extension = {
@@ -597,118 +593,7 @@ export async function migrateCommand(
           console.log(bold(blue("\n📦 Catching up multi-model instances...")));
           console.log();
 
-          for (const [
-            modelType,
-            instances,
-          ] of catchUpSummary.instancesByModel) {
-            for (const instance of instances) {
-              console.log(
-                bold(
-                  `Catching up: ${blue(instance.collectionName)} ${dim(
-                    `(${modelType})`,
-                  )}`,
-                ),
-              );
-
-              const migrationsToApply = getMigrationsForCatchUp(
-                allMigrations,
-                instance.missingMigrationIds,
-              );
-
-              for (const migration of migrationsToApply) {
-                console.log(
-                  dim(`  Applying: ${migration.name} (${migration.id})`),
-                );
-
-                const startTime = Date.now();
-
-                try {
-                  const builder = migrationBuilder({
-                    schemas: migration.schemas,
-                  });
-                  const migrator = migration.migrate(builder);
-
-                  // Filter operations for this specific model type
-                  const filteredOps = filterOperationsForModelType(
-                    migrator.operations,
-                    modelType,
-                  );
-
-                  if (filteredOps.length === 0) {
-                    console.log(dim(`    No relevant operations, skipping`));
-
-                    const duration = Date.now() - startTime;
-
-                    // Still record as applied to maintain consistency
-                    await recordMultiCollectionMigration(
-                      db,
-                      instance.collectionName,
-                      migration.id,
-                      "applied",
-                      duration,
-                    );
-                    continue;
-                  }
-
-                  console.log(
-                    dim(`    Applying ${filteredOps.length} operation(s)...`),
-                  );
-
-                  // Create applier for this migration
-                  const applier = createMongodbApplier(db, migration, {
-                    currentMigrationId: migration.id,
-                    onlyInstance: instance.collectionName,
-                  });
-
-                  // Apply filtered operations
-                  for (const op of filteredOps) {
-                    await applier.applyOperation(op);
-                  }
-
-                  const duration = Date.now() - startTime;
-
-                  // Record migration for this instance
-                  await recordMultiCollectionMigration(
-                    db,
-                    instance.collectionName,
-                    migration.id,
-                    "applied",
-                    duration,
-                  );
-
-                  console.log(
-                    green(`    ✓ Applied successfully (${duration}ms)`),
-                  );
-                } catch (error) {
-                  const duration = Date.now() - startTime;
-
-                  // Record failure
-                  await recordMultiCollectionMigration(
-                    db,
-                    instance.collectionName,
-                    migration.id,
-                    "failed",
-                    duration,
-                    error instanceof Error ? error.message : String(error),
-                  );
-
-                  console.error(
-                    red(
-                      `    ✗ Failed: ${
-                        error instanceof Error ? error.message : String(error)
-                      }`,
-                    ),
-                  );
-                  throw error;
-                }
-              }
-
-              console.log(
-                green(`  ✓ Catch-up complete for ${instance.collectionName}`),
-              );
-              console.log();
-            }
-          }
+          await catchUpInstances(db, allMigrations, catchUpSummary);
 
           console.log(green(`✓ All instances caught up successfully`));
         } else {
@@ -804,115 +689,7 @@ export async function migrateCommand(
           console.log(bold(blue("\n📦 Catching up multi-model instances...")));
           console.log();
 
-          for (const [
-            modelType,
-            instances,
-          ] of catchUpSummary.instancesByModel) {
-            for (const instance of instances) {
-              console.log(
-                bold(
-                  `Catching up: ${blue(instance.collectionName)} ${dim(
-                    `(${modelType})`,
-                  )}`,
-                ),
-              );
-
-              const migrationsToApply = getMigrationsForCatchUp(
-                allMigrations,
-                instance.missingMigrationIds,
-              );
-
-              for (const migration of migrationsToApply) {
-                console.log(
-                  dim(`  Applying: ${migration.name} (${migration.id})`),
-                );
-
-                const startTime = Date.now();
-
-                try {
-                  const builder = migrationBuilder({
-                    schemas: migration.schemas,
-                  });
-                  const migrator = migration.migrate(builder);
-
-                  // Filter operations for this specific model type
-                  const filteredOps = filterOperationsForModelType(
-                    migrator.operations,
-                    modelType,
-                  );
-
-                  if (filteredOps.length === 0) {
-                    console.log(dim(`    No relevant operations, skipping`));
-
-                    const duration = Date.now() - startTime;
-
-                    // Still record as applied to maintain consistency
-                    await recordMultiCollectionMigration(
-                      db,
-                      instance.collectionName,
-                      migration.id,
-                      "applied",
-                      duration,
-                    );
-                    continue;
-                  }
-
-                  console.log(
-                    dim(`    Applying ${filteredOps.length} operation(s)...`),
-                  );
-
-                  // Create applier and apply only filtered operations
-                  const applier = createMongodbApplier(db, migration, {
-                    currentMigrationId: migration.id,
-                    onlyInstance: instance.collectionName,
-                  });
-
-                  // Apply filtered operations
-                  for (const op of filteredOps) {
-                    await applier.applyOperation(op);
-                  }
-
-                  const duration = Date.now() - startTime;
-
-                  // Record migration as applied for this instance
-                  await recordMultiCollectionMigration(
-                    db,
-                    instance.collectionName,
-                    migration.id,
-                    "applied",
-                    duration,
-                  );
-
-                  console.log(
-                    green(`    ✓ Applied successfully (${duration}ms)`),
-                  );
-                } catch (error) {
-                  const duration = Date.now() - startTime;
-                  const errorMessage =
-                    error instanceof Error ? error.message : String(error);
-
-                  console.log(red(`    ✗ Failed: ${errorMessage}`));
-
-                  // Record migration as failed for this instance
-                  await recordMultiCollectionMigration(
-                    db,
-                    instance.collectionName,
-                    migration.id,
-                    "failed",
-                    duration,
-                    errorMessage,
-                  );
-
-                  throw new Error(
-                    `Catch-up failed for ${instance.collectionName}: ${errorMessage}`,
-                  );
-                }
-              }
-
-              console.log(green(`  ✓ Caught up ${instance.collectionName}`));
-              console.log();
-            }
-          }
+          await catchUpInstances(db, allMigrations, catchUpSummary);
 
           console.log(
             green(
@@ -938,112 +715,7 @@ export async function migrateCommand(
         console.log(bold(blue("📦 Catching up multi-model instances...")));
         console.log();
 
-        for (const [modelType, instances] of catchUpSummary.instancesByModel) {
-          for (const instance of instances) {
-            console.log(
-              bold(
-                `Catching up: ${blue(instance.collectionName)} ${dim(
-                  `(${modelType})`,
-                )}`,
-              ),
-            );
-
-            const migrationsToApply = getMigrationsForCatchUp(
-              allMigrations,
-              instance.missingMigrationIds,
-            );
-
-            for (const migration of migrationsToApply) {
-              console.log(
-                dim(`  Applying: ${migration.name} (${migration.id})`),
-              );
-
-              const startTime = Date.now();
-
-              try {
-                const builder = migrationBuilder({
-                  schemas: migration.schemas,
-                });
-                const migrator = migration.migrate(builder);
-
-                // Filter operations for this specific model type
-                const filteredOps = filterOperationsForModelType(
-                  migrator.operations,
-                  modelType,
-                );
-
-                if (filteredOps.length === 0) {
-                  console.log(dim(`    No relevant operations, skipping`));
-
-                  const duration = Date.now() - startTime;
-
-                  // Still record as applied to maintain consistency
-                  await recordMultiCollectionMigration(
-                    db,
-                    instance.collectionName,
-                    migration.id,
-                    "applied",
-                    duration,
-                  );
-                  continue;
-                }
-
-                console.log(
-                  dim(`    Applying ${filteredOps.length} operation(s)...`),
-                );
-
-                // Create applier and apply only filtered operations
-                const applier = createMongodbApplier(db, migration, {
-                  currentMigrationId: migration.id,
-                  onlyInstance: instance.collectionName,
-                });
-
-                // Apply filtered operations
-                for (const op of filteredOps) {
-                  await applier.applyOperation(op);
-                }
-
-                const duration = Date.now() - startTime;
-
-                // Record migration as applied for this instance
-                await recordMultiCollectionMigration(
-                  db,
-                  instance.collectionName,
-                  migration.id,
-                  "applied",
-                  duration,
-                );
-
-                console.log(
-                  green(`    ✓ Applied successfully (${duration}ms)`),
-                );
-              } catch (error) {
-                const duration = Date.now() - startTime;
-                const errorMessage =
-                  error instanceof Error ? error.message : String(error);
-
-                console.log(red(`    ✗ Failed: ${errorMessage}`));
-
-                // Record migration as failed for this instance
-                await recordMultiCollectionMigration(
-                  db,
-                  instance.collectionName,
-                  migration.id,
-                  "failed",
-                  duration,
-                  errorMessage,
-                );
-
-                throw new Error(
-                  `Catch-up failed for ${instance.collectionName}: ${errorMessage}`,
-                );
-              }
-            }
-
-            console.log(green(`  ✓ Caught up ${instance.collectionName}`));
-            console.log();
-          }
-        }
+        await catchUpInstances(db, allMigrations, catchUpSummary);
 
         console.log(
           green(
