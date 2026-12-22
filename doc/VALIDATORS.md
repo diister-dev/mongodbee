@@ -157,6 +157,9 @@ validator byte for byte.
   one pattern, `\1` pointed at a group of the first regex and MongoDB refused
   `"abbc"` under `regex(/^(a|b)/)` and `regex(/(.)\1/)`; two groups of one name
   failed the collection's creation. Affected: only these pipes.
+- **`slug()` on long strings.** Same limit, past about 6 000 characters. Its
+  pattern accepts the same strings, without a repeated group. Affected: fields
+  with `slug()`.
 - **`base64()` on long strings.** Its pattern gave up past about 16 000
   characters, so MongoDB refused most encoded files. It now checks the alphabet
   and the padding, and leaves the length to Valibot. Affected: fields with
@@ -164,5 +167,5 @@ validator byte for byte.
 - **Accents in the keys of a record.** MongoDB reads the patterns of
   `patternProperties` as bytes, so `é` matched no class and counted for two
   characters. Affected: records whose key pattern holds a character outside
-  ASCII, a `\p{…}`, or a count of any character (`.{1,40}`); it now starts with
-  `(*UTF)`.
+  ASCII, a `\p{…}`, a `.`, a negated class or `\W`, `\S`, `\D`; it now starts
+  with `(*UTF)`.

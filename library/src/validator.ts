@@ -99,17 +99,28 @@ const VALUE_PRESERVING_TRANSFORMATIONS = new Set([
   "readonly",
 ]);
 
-function reshapes(item: any): boolean {
-  if (item.kind == "schema") return (item.pipe ?? []).some(reshapes);
-  return (
-    item.kind == "transformation" &&
-    !VALUE_PRESERVING_TRANSFORMATIONS.has(item.type)
-  );
+/** Whether `item` transforms its value in a way `harmless` does not list. */
+function transforms(item: any, harmless: ReadonlySet<string>): boolean {
+  if (item.kind == "transformation") return !harmless.has(item.type);
+  if (item.kind != "schema") return false;
+  if (item.type == "lazy") return true;
+  const nested = [
+    ...(item.pipe ?? []),
+    ...(item.wrapped ? [item.wrapped] : []),
+    ...(WITH_OPTION_SCHEMAS.has(item.type) ? item.options : []),
+  ];
+  return nested.some((inner) => transforms(inner, harmless));
 }
 
 function actionsCheckingStoredValue(pipe: any[]): any[] {
-  return pipe.slice(pipe.findLastIndex(reshapes) + 1);
+  const lastReshaping = pipe.findLastIndex(
+    (item, index) =>
+      index > 0 && transforms(item, VALUE_PRESERVING_TRANSFORMATIONS),
+  );
+  return pipe.slice(lastReshaping + 1);
 }
+
+const WITH_OPTION_SCHEMAS = new Set(["union", "variant", "intersect"]);
 
 const TYPE_PRESERVING_TRANSFORMATIONS = new Set([
   ...VALUE_PRESERVING_TRANSFORMATIONS,
@@ -164,7 +175,11 @@ function retypedOutput(
       retyped = true;
       const bsonType = TRANSFORMATION_OUTPUTS[item.type];
       output = bsonType ? { bsonType } : undefined;
-    } else if (item.kind == "schema" && retyped) {
+    } else if (
+      item.kind == "schema" &&
+      (retyped || transforms(item, TYPE_PRESERVING_TRANSFORMATIONS))
+    ) {
+      retyped = true;
       output = constructorToValidator(item, ctx);
     }
   }
@@ -244,7 +259,8 @@ function allPatterns(patterns: readonly string[]): string {
  */
 const BASE64_PATTERN = "^[\\dA-Za-z+/]*={0,2}$";
 
-const READS_CHARACTERS = /[^\0-\x7f]|\\x\{|\\[pP]|(?:\.|\[\^|\\[WSD]).*\{\d/;
+const ESCAPED_PUNCTUATION = /\\\W/g;
+const READS_CHARACTERS = /[^\0-\x7f]|\\x\{|\\[pPWSD]|\.|\[\^/;
 
 /**
  * MongoDB reads a `pattern` as UTF-8, but the keys of `patternProperties` as
@@ -252,8 +268,13 @@ const READS_CHARACTERS = /[^\0-\x7f]|\\x\{|\\[pP]|(?:\.|\[\^|\\[WSD]).*\{\d/;
  * for characters, where the pattern can tell the difference.
  */
 function recordKeyPattern(pattern: string): string {
-  return READS_CHARACTERS.test(pattern) ? `(*UTF)${pattern}` : pattern;
+  return READS_CHARACTERS.test(pattern.replace(ESCAPED_PUNCTUATION, ""))
+    ? `(*UTF)${pattern}`
+    : pattern;
 }
+
+/** `v.slug()` without its repeated group, for the same reason. */
+const SLUG_PATTERN = "^(?!.*[-_]{2})[\\da-z][\\da-z_-]*(?<![-_])$";
 
 const GROUP_REFERENCE = /\\[1-9]|\(\?<[^=!]/;
 
@@ -695,6 +716,9 @@ function constructorToValidator(
       }
       case "base64": {
         return { pattern: BASE64_PATTERN };
+      }
+      case "slug": {
+        return { pattern: SLUG_PATTERN };
       }
       case "finite":
       case "check":

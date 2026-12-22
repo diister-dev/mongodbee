@@ -2,7 +2,12 @@ import * as v from "../src/schema.ts";
 import { toMongoValidator } from "../src/validator.ts";
 import { assertEquals } from "./+assert.ts";
 import { test } from "./+harness.ts";
-import { compareAcceptance, type FieldSchema } from "./+mongo-acceptance.ts";
+import {
+  compareAcceptance,
+  type FieldSchema,
+  type PipeAction,
+  piped,
+} from "./+mongo-acceptance.ts";
 import { withDatabase } from "./+shared.ts";
 
 test("a check before trim describes the input, so the stored trimmed value is not held to it", async (t) => {
@@ -158,5 +163,40 @@ test("a pipe that keeps its type has the validator it always had", () => {
     bsonType: "array",
     items: text,
     description: "must be an array",
+  });
+});
+
+const trimmed = v.pipe(v.string(), v.trim());
+
+for (const [name, nested] of Object.entries({
+  optional: v.optional(trimmed),
+  "a union": v.union([v.number(), trimmed]),
+  lazy: v.lazy(() => trimmed),
+})) {
+  test(`a check before a pipe that trims under ${name} is not applied to the trimmed value`, async (t) => {
+    await withDatabase(t.name, async (db) => {
+      const { stricter } = await compareAcceptance(
+        db,
+        "names",
+        piped(v.string(), v.minLength(5), nested as unknown as PipeAction),
+        ["  ab  ", "abcde", "ab"],
+      );
+      assertEquals(stricter, []);
+    });
+  });
+}
+
+test("a pipe that changes the type under an optional stores its output", async (t) => {
+  await withDatabase(t.name, async (db) => {
+    const { stricter } = await compareAcceptance(
+      db,
+      "dates",
+      piped(
+        v.string(),
+        v.optional(v.pipe(v.string(), v.toDate())) as unknown as PipeAction,
+      ),
+      ["2024-01-01T00:00:00.000Z"],
+    );
+    assertEquals(stricter, []);
   });
 });

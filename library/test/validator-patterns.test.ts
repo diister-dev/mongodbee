@@ -144,6 +144,9 @@ const KEYS: Record<string, [RegExp, readonly string[]]> = {
   "an accented class": [/^caf[éè]$/, ["café", "cafè", "cafe"]],
   "a count of any character": [/^.{1,3}$/, ["été", "abc", "abcd"]],
   "a letter property": [/^\p{L}+$/u, ["été", "a", "1"]],
+  "any one character": [/^.$/, ["é", "a", "ab"]],
+  "a negated class": [/^[^a]$/, ["é", "b", "a"]],
+  "a negated shorthand": [/^\W$/, ["é", "-", "a"]],
   "plain letters": [/^[a-z]+$/, ["abc", "été", "1"]],
 };
 
@@ -167,3 +170,21 @@ test("a record key pattern on ASCII letters is written as it always was", () => 
   ).$jsonSchema.properties;
   assertEquals(Object.keys(x.patternProperties), ["^[a-z]+$"]);
 });
+
+test("slug() accepts long strings, and exactly the same ones", (t) =>
+  expectExact(t, v.pipe(v.string(), v.slug()), [
+    "ab-".repeat(20_000) + "a",
+    "ab-".repeat(20_000),
+    "",
+    "a",
+    "7",
+    "a-b_c",
+    "a--b",
+    "a-_b",
+    "-a",
+    "a-",
+    "_",
+    "A",
+    "a b",
+    "é",
+  ]));
