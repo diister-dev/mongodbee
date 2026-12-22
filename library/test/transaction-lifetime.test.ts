@@ -179,3 +179,24 @@ test("afterCommit: a callback registered once the transaction has rolled back ne
     assertEquals(ran, []);
   });
 });
+
+test("afterCommit: a late callback writes outside the ended session, and its failure is logged like the others", async (t) => {
+  await withDatabase(t.name, async (db) => {
+    const notes = await collection(db, "notes", { text: v.string() });
+    const { withSession } = getSessionContext(db.client);
+    const committed = gate();
+    let late: Promise<void> | undefined;
+    await withSession(async () => {
+      await notes.insertOne({ text: "kept" });
+      late = committed.opened.then(async () => {
+        await afterCommit(() => notes.insertOne({ text: "follow-up" }));
+        await afterCommit(() => {
+          throw new Error("callback failure");
+        });
+      });
+    });
+    committed.open();
+    await late;
+    assertEquals(await notes.countDocuments({ text: "follow-up" }), 1);
+  });
+});

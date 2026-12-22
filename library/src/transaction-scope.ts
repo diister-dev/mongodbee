@@ -5,6 +5,7 @@ export type AfterCommit = () => unknown;
 interface TransactionScope {
   readonly afterCommit: AfterCommit[];
   readonly atCommit: (() => void)[];
+  readonly runAfterCommit: (callback: AfterCommit) => Promise<void>;
   outcome: "running" | "committed" | "aborted";
 }
 
@@ -20,10 +21,12 @@ export interface TransactionRun<T> {
 export async function runInTransactionScope<T>(
   fn: () => Promise<T>,
   commit: () => Promise<void>,
+  runAfterCommit: (callback: AfterCommit) => Promise<void>,
 ): Promise<TransactionRun<T>> {
   const scope: TransactionScope = {
     afterCommit: [],
     atCommit: [],
+    runAfterCommit,
     outcome: "running",
   };
   try {
@@ -60,5 +63,5 @@ export async function afterCommit(callback: AfterCommit): Promise<void> {
     return;
   }
   if (scope?.outcome === "aborted") return;
-  await callback();
+  await (scope ? scope.runAfterCommit(callback) : callback());
 }

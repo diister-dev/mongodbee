@@ -5,6 +5,7 @@ import { PRIMARY } from "./read-preference.ts";
 import { asMongodbeeWrite, invalidateReads } from "./request-context.ts";
 import { getTransactionTracer } from "./telemetry.ts";
 import {
+  type AfterCommit,
   runInTransactionScope,
   runOutsideTransactionScope,
   type TransactionRun,
@@ -309,6 +310,15 @@ export function createSessionContext(mongoClient: MongoClient): {
       : undefined;
   }
 
+  /** Outside the ended session, which a callback registered late still sees. */
+  async function runAfterCommit(callback: AfterCommit): Promise<void> {
+    try {
+      await outsideTransaction(callback);
+    } catch (error) {
+      log.error("An afterCommit callback failed after the commit", error);
+    }
+  }
+
   async function withSession<T>(
     fn: (session?: ClientSession) => Promise<T>,
     options?: WithSessionOptions,
@@ -360,6 +370,7 @@ export function createSessionContext(mongoClient: MongoClient): {
               invalidateReads();
             }
           },
+          runAfterCommit,
         );
       } catch (e) {
         if (newSession.inTransaction()) await newSession.abortTransaction();
@@ -388,11 +399,7 @@ export function createSessionContext(mongoClient: MongoClient): {
       ? txTracer.withTransaction(execute)
       : execute());
     for (const callback of committed.afterCommit) {
-      try {
-        await callback();
-      } catch (error) {
-        log.error("An afterCommit callback failed after the commit", error);
-      }
+      await runAfterCommit(callback);
     }
     return committed.result;
   }
