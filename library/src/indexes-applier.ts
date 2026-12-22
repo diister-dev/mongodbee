@@ -14,6 +14,7 @@ import {
   type CompositeIndexDescriptor,
   deriveCompositeIndexName,
   extractIndexes,
+  fieldPaths,
   keyEqual,
   normalizeIndexOptions,
 } from "./indexes.ts";
@@ -207,6 +208,11 @@ export interface ApplyCollectionIndexesOptions {
   composites?: readonly CompositeIndexDescriptor[];
 }
 
+/** The name `withIndex()` gives, or would give, to an index on each field. */
+function fieldIndexNamesOf(schema: v.ObjectSchema<any, any>): Set<string> {
+  return new Set(fieldPaths(schema).map(sanitizePathName));
+}
+
 /** `codeName` on current servers; bare code 27 on legacy ones. */
 function isIndexNotFound(error: unknown): boolean {
   return (
@@ -309,20 +315,7 @@ export async function applyCollectionIndexes(
     expectedIndexNames.add(composite.name);
   }
 
-  // Get all possible field paths from the current schema to detect potential mongodbee indexes
-  const allSchemaPaths = new Set<string>();
-  function collectPaths(obj: Record<string, unknown>, prefix = "") {
-    for (const [key, value] of Object.entries(obj)) {
-      const fullPath = prefix ? `${prefix}.${key}` : key;
-      const sanitizedPath = sanitizePathName(fullPath);
-      allSchemaPaths.add(sanitizedPath);
-
-      if (value && typeof value === "object" && "entries" in value) {
-        collectPaths((value as any).entries, fullPath);
-      }
-    }
-  }
-  collectPaths((schema as any).entries);
+  const fieldIndexNames = fieldIndexNamesOf(schema);
 
   // Find orphaned indexes that were created by mongodbee but are no longer in the schema
   for (const existingIndex of currentIndexes) {
@@ -330,7 +323,7 @@ export async function applyCollectionIndexes(
     if (!indexName || indexName === "_id_") continue; // Skip default _id index
 
     // Check if this index name matches any field in our schema
-    const isSchemaField = allSchemaPaths.has(indexName);
+    const isSchemaField = fieldIndexNames.has(indexName);
     const isComposite = indexName.startsWith(COMPOSITE_INDEX_MARKER);
 
     if ((isSchemaField || isComposite) && !expectedIndexNames.has(indexName)) {
@@ -926,20 +919,7 @@ export async function applyTimeSeriesIndexes(
   ];
   const expectedNames = new Set(planned.map(({ options }) => options.name!));
 
-  const ownedFieldNames = new Set<string>();
-  const collectPaths = (entries: Record<string, unknown>, prefix = "") => {
-    for (const [key, value] of Object.entries(entries)) {
-      const path = prefix ? `${prefix}.${key}` : key;
-      ownedFieldNames.add(sanitizePathName(path));
-      if (value && typeof value === "object" && "entries" in value) {
-        collectPaths(
-          (value as { entries: Record<string, unknown> }).entries,
-          path,
-        );
-      }
-    }
-  };
-  collectPaths((schema as { entries: Record<string, unknown> }).entries);
+  const ownedFieldNames = fieldIndexNamesOf(schema);
 
   const indexesToCreate: PlannedIndex[] = [];
   const indexesToDrop: string[] = [];

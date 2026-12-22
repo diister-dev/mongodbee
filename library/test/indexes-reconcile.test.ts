@@ -113,3 +113,26 @@ for (const collation of [
     });
   });
 }
+
+const PARENTS: Record<string, (item: v.GenericSchema) => v.GenericSchema> = {
+  "an object": (item) => item,
+  "an optional object": (item) => v.optional(item),
+  "a nullable object": (item) => v.nullable(item),
+  "an array": (item) => v.array(item),
+  "a union branch": (item) => v.union([v.object({ none: v.literal(1) }), item]),
+};
+
+for (const [parent, wrap] of Object.entries(PARENTS)) {
+  test(`an index no longer declared is dropped under ${parent}`, async (t) => {
+    await withDatabase(t.name, async (db) => {
+      const collection = await db.createCollection("users");
+      const contact = (entries: Entries) => ({
+        contact: wrap(v.object(entries)),
+      });
+      await FAMILIES.collection(collection, contact(indexed({ unique: true })));
+      assertEquals(await uniqueIndexes(collection), ["contact.email"]);
+      await FAMILIES.collection(collection, contact(plain));
+      assertEquals(await uniqueIndexes(collection), []);
+    });
+  });
+}

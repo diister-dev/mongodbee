@@ -1,6 +1,7 @@
 import {
   computePath,
   createSimpleVisitor,
+  type NavigationNode,
   SchemaNavigator,
 } from "./schema-navigator.ts";
 import * as v from "./schema.ts";
@@ -178,6 +179,32 @@ export function withIndex<
   );
 }
 
+function fieldPathOf(node: NavigationNode): string {
+  return computePath(
+    node.context,
+    (element) => !element.toString().startsWith("$"),
+  ).join(".");
+}
+
+/**
+ * Every field path an index could name, through optional and nullable parents,
+ * arrays and union branches.
+ * @internal
+ */
+export function fieldPaths(schema: v.ObjectSchema<any, any>): string[] {
+  const paths = new Set<string>();
+  new SchemaNavigator().navigate(
+    schema,
+    createSimpleVisitor({
+      onNode: (node) => {
+        paths.add(fieldPathOf(node));
+      },
+    }),
+  );
+  paths.delete("");
+  return [...paths];
+}
+
 /**
  * Extracts all unique index field paths from an object schema
  * @param schema - Object schema to analyze
@@ -197,10 +224,7 @@ export function extractIndexes(
         return false;
       }
 
-      const fullPath = computePath(node.context, (element) => {
-        if (element.toString().startsWith("$")) return false;
-        return true;
-      }).join(".");
+      const fullPath = fieldPathOf(node);
 
       // Check for index metadata on the schema itself
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
