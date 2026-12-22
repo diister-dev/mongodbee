@@ -479,14 +479,20 @@ nothing to do.
   lock is given back and that one is simulated first.
 - **A run that dies** frees the database by itself, 40 seconds after it was last
   heard of. There is nothing to delete.
-- **A run that stops in the middle of a migration**, dead or failed: those
-  waiting for it refuse to go on and say which migration was interrupted
+- **A run that stops in the middle of a migration**, dead, frozen or failed:
+  those waiting for it refuse to go on and say which migration was interrupted
   (`MigrationInterruptedError`), because it would start again from its first
-  operation, and transform a second time what was already transformed. Check the
-  documents it writes, then run the command again: a run started afterwards
-  prints the same warning and applies it. An orchestrator that restarts a failed
-  job starts such a run by itself: where a transform is not safe to run twice,
-  do not let it restart.
+  operation, and transform a second time what was already transformed. First
+  make sure the old process is really gone: one that is only frozen can wake up
+  and transform the same documents as the new run. Check the documents the
+  migration writes, then run the command again: a run started afterwards prints
+  the same warning and applies it. An orchestrator that restarts a failed job
+  starts such a run by itself: where a transform is not safe to run twice, do
+  not let it restart.
+- **An interruption is forgotten** once its migration is applied, or once a
+  `migrate` finds it withdrawn from the chain. That of a rollback is forgotten
+  once it succeeds, or by the next `migrate` with nothing pending, which prints
+  it a last time.
 - **A run that loses time** (a suspended machine, a transform that holds the
   process) and that nobody replaced takes its lease back and goes on. If another
   run took over, it stops before its next write (`MigrationLockLostError`).

@@ -86,7 +86,8 @@ type LockDocument = {
   owner?: string;
   holder?: MigrationLockHolder;
   expiresAt?: Date;
-  applying?: ApplyingRecord;
+  /** What this run is in the middle of, and what earlier ones left so. */
+  applying?: ApplyingRecord[];
 };
 
 type LockState = LockDocument & { readonly free: boolean };
@@ -121,21 +122,34 @@ function describeInterrupted({
   return `${describe(holder)} stopped in the middle of ${what} ${migration}${instance ? ` on ${instance}` : ""}`;
 }
 
-const INTERRUPTED_ADVICE =
-  "Some of its operations, and some pages of a transform, may be done already, and they would run a second time: " +
-  "check the documents its operations write (a transform that is not safe to run twice needs them put back first).";
+/** What to do about `record`, whose run may only be frozen if `mayBeAlive`. */
+function adviseInterrupted(
+  { migration, direction, holder }: ApplyingRecord,
+  mayBeAlive: boolean,
+): string {
+  return [
+    mayBeAlive &&
+      `First make sure that process ${holder.pid} on ${holder.host} is really gone: if it is only frozen, it can wake up and go on, and a document both runs transform is transformed twice.`,
+    "Some of the operations, and some pages of a transform, may be done already: check the documents they write, and put back those a second run would damage.",
+    direction === "up"
+      ? `As long as ${migration} is pending, migrate starts it again from its first operation.`
+      : `As long as ${migration} is applied, rollback undoes all of its operations again.`,
+  ]
+    .filter(Boolean)
+    .join(" ");
+}
 
 /** The run this one was waiting for stopped in the middle of a migration. */
 export class MigrationInterruptedError extends Error {
   readonly migration: string;
 
-  constructor(database: string, applying: ApplyingRecord) {
+  constructor(database: string, record: ApplyingRecord, mayBeAlive: boolean) {
     super(
-      `Database "${database}": ${describeInterrupted(applying)}. This run was waiting for it, and applied nothing. ` +
-        `${INTERRUPTED_ADVICE} Then run the command again: it starts ${applying.migration} from its first operation.`,
+      `Database "${database}": ${describeInterrupted(record)}. This run was waiting for it, and applied nothing. ` +
+        `${adviseInterrupted(record, mayBeAlive)} Then run the command again.`,
     );
     this.name = "MigrationInterruptedError";
-    this.migration = applying.migration;
+    this.migration = record.migration;
   }
 }
 
@@ -179,6 +193,18 @@ async function within<T>(
   }
 }
 
+const APPLYING = { $ifNull: ["$applying", []] };
+
+/** The records of `applying` for which `condition`, on `$$record`, holds. */
+function keeping(condition: m.Document): m.Document {
+  return { $filter: { input: APPLYING, as: "record", cond: condition } };
+}
+
+/** `list`, or no field at all when it is empty. */
+function orRemoved(list: m.Document): m.Document {
+  return { $cond: [{ $eq: [list, []] }, "$$REMOVE", list] };
+}
+
 class MigrationLease {
   readonly #locks: m.Collection<LockDocument>;
   readonly #owner = crypto.randomUUID();
@@ -187,7 +213,6 @@ class MigrationLease {
   #remaining: () => number = () => 0;
   #renewal: Promise<void> | undefined;
   #lost: MigrationLockLostError | undefined;
-  #applied = false;
   #closed = false;
   readonly #writing = new Set<Promise<unknown>>();
 
@@ -271,7 +296,7 @@ class MigrationLease {
         since: "$$NOW",
       },
       expiresAt: { $add: ["$$NOW", this.#leaseMs] },
-      applying: "$applying",
+      applying: { $ifNull: ["$applying", "$$REMOVE"] },
     };
     const unchanged = {
       $eq: [
@@ -323,30 +348,66 @@ class MigrationLease {
    *  replaces it or the run ends well. */
   async applying(migration: ApplyingMigration): Promise<void> {
     await this.ensure();
-    this.#applied = true;
     const elapsed = stopwatch();
     const record = { ...migration, run: this.#owner };
-    const { owner, applying, holder } = await this.#write(
-      { _id: LOCK_ID, owner: this.#owner },
-      [
+    // What this run marked before is done by now. What others left is kept: a
+    // catch-up, or a migration before it, must not hide it.
+    const others = keeping({
+      $and: [
+        { $ne: ["$$record.run", this.#owner] },
         {
-          $set: {
-            applying: {
-              $mergeObjects: [{ $literal: record }, { holder: "$holder" }],
+          $or: [
+            { $ne: ["$$record.migration", { $literal: migration.migration }] },
+            {
+              $ne: [
+                { $ifNull: ["$$record.instance", null] },
+                { $literal: migration.instance ?? null },
+              ],
             },
-          },
+          ],
         },
       ],
+    });
+    const mine = {
+      $mergeObjects: [{ $literal: record }, { holder: "$holder" }],
+    };
+    const { owner, applying, holder } = await this.#write(
+      { _id: LOCK_ID, owner: this.#owner },
+      [{ $set: { applying: { $concatArrays: [others, [mine]] } } }],
     );
     if (owner !== this.#owner) {
       this.#lost = new MigrationLockLostError(this.#locks.dbName, holder);
       throw this.#lost;
     }
-    if (applying?.migration !== migration.migration) {
+    if (
+      !applying?.some(
+        ({ run, migration: marked }) =>
+          run === this.#owner && marked === migration.migration,
+      )
+    ) {
       throw new Error(
         `The server did not record in ${Math.round(elapsed() / 1000)} s that ${migration.migration} is being applied; nothing of it was`,
       );
     }
+  }
+
+  /** Forgets the interrupted migrations that `stillMatters` says no to. */
+  async forget(
+    stillMatters: (migration: ApplyingMigration) => boolean,
+  ): Promise<void> {
+    const { applying = [] } = await this.read();
+    const over = applying.filter((record) => !stillMatters(record));
+    if (over.length === 0) return;
+    await this.ensure();
+    await this.#write({ _id: LOCK_ID, owner: this.#owner }, [
+      {
+        $set: {
+          applying: orRemoved(
+            keeping({ $not: [{ $in: ["$$record", { $literal: over }] }] }),
+          ),
+        },
+      },
+    ]);
   }
 
   /** Resolves once the lease has at least half its time left, to the expiry
@@ -392,18 +453,13 @@ class MigrationLease {
   /** Frees the database, unless someone else has the lease by now. A run that
    *  fails leaves behind the migration it was in the middle of. */
   async release(succeeded: boolean): Promise<void> {
+    const left = succeeded
+      ? keeping({ $ne: ["$$record.run", this.#owner] })
+      : APPLYING;
     await within(
-      this.#locks.updateOne(
-        { _id: LOCK_ID, owner: this.#owner },
-        {
-          $unset: {
-            owner: "",
-            holder: "",
-            expiresAt: "",
-            ...(succeeded && this.#applied && { applying: "" }),
-          },
-        },
-      ),
+      this.#locks.updateOne({ _id: LOCK_ID, owner: this.#owner }, [
+        { $replaceWith: { _id: LOCK_ID, applying: orRemoved(left) } },
+      ]),
       CONFIRMATION_MS,
     );
   }
@@ -605,6 +661,15 @@ export async function recordApplying(
   await leases.get(db)?.applying(migration);
 }
 
+/** Forgets, of the migrations earlier runs were interrupted in, those that
+ *  `stillMatters` says no to. Only the caller knows the chain. */
+export async function forgetInterrupted(
+  db: Db,
+  stillMatters: (migration: ApplyingMigration) => boolean,
+): Promise<void> {
+  await leases.get(db)?.forget(stillMatters);
+}
+
 /** For work that holds the event loop between two writes: renews the lock of a
  *  `Db` that {@link withMigrationLock} handed out once half of its lease is
  *  gone, and waits for it. A timer alone gets no turn to do it. */
@@ -654,32 +719,46 @@ export async function withMigrationLock<T>(
   const lease = new MigrationLease(db, leaseMs);
   const waited = stopwatch();
   let announced: string | undefined;
+  /** The runs whose interruption is not news to this one: they left it before
+   *  it began to wait, and it did not wait for them. */
+  let earlier: ReadonlySet<string> | undefined;
   while (true) {
     const state = await lease.read();
+    const { holder, applying = [] } = state;
+    earlier ??= new Set(
+      applying.map(({ run }) => run).filter((run) => run !== state.owner),
+    );
     if (state.free) {
-      const { applying, holder } = state;
-      const interrupted =
-        applying && (await isUnfinished(db, applying)) ? applying : undefined;
-      if (interrupted && announced) {
-        throw new MigrationInterruptedError(db.databaseName, interrupted);
+      const interrupted: ApplyingRecord[] = [];
+      for (const record of applying) {
+        if (await isUnfinished(db, record)) interrupted.push(record);
+      }
+      const during = interrupted.find(({ run }) => !earlier?.has(run));
+      if (during && announced) {
+        throw new MigrationInterruptedError(
+          db.databaseName,
+          during,
+          state.owner === during.run,
+        );
       }
       if (await lease.acquire(command, state)) {
-        if (interrupted) {
+        for (const record of interrupted) {
           log.warn(
-            `Database "${db.databaseName}": ${describeInterrupted(interrupted)}. ${INTERRUPTED_ADVICE}`,
+            `Database "${db.databaseName}": ${describeInterrupted(record)}. ${adviseInterrupted(record, state.owner === record.run)}`,
           );
-        } else if (holder) {
+        }
+        if (holder && !interrupted.some(({ run }) => run === state.owner)) {
           log.warn(
             `${describe(holder)} stopped without releasing the migration lock of "${db.databaseName}"`,
           );
         }
         break;
       }
-    } else if (state.holder) {
+    } else if (holder) {
       if (waited() >= waitMs) {
-        throw new MigrationLockedError(db.databaseName, state.holder, waitMs);
+        throw new MigrationLockedError(db.databaseName, holder, waitMs);
       }
-      const seen = describe(state.holder);
+      const seen = describe(holder);
       if (seen !== announced) {
         console.log(
           `Waiting for ${seen} to finish migrating "${db.databaseName}"...`,

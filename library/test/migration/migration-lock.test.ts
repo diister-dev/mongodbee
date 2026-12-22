@@ -1,7 +1,7 @@
 import { type ChildProcess, spawn } from "node:child_process";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, rm, writeFile } from "node:fs/promises";
 import process from "node:process";
-import type { Collection } from "mongodb";
+import type { Collection, Document } from "mongodb";
 import { test } from "../+harness.ts";
 import { assert, assertEquals, assertRejects } from "../+assert.ts";
 import { TEST_URI, withDatabase } from "../+shared.ts";
@@ -17,6 +17,7 @@ import {
   MigrationInterruptedError,
   MigrationLockedError,
   MigrationLockLostError,
+  recordApplying,
   withMigrationLock,
 } from "../../src/migration/migration-lock.ts";
 import { getAllOperations } from "../../src/migration/history.ts";
@@ -45,6 +46,7 @@ async function withPending(
   work: (project: Project) => Promise<void>,
   duringUp = "",
   duringEveryUp = "",
+  duringDown = "",
 ): Promise<void> {
   await withTempDir(async (cwd) => {
     const name = `mongodbee_test_lock_${crypto.randomUUID().slice(0, 8)}`;
@@ -88,7 +90,7 @@ export default migrationDefinition(${JSON.stringify(id)}, ${JSON.stringify(id.sp
         migration(
           TENFOLD,
           BASE,
-          `.collection("items").transform({ up: (doc) => { if (doc._id === "real:0") { ${duringUp} } ${duringEveryUp} return { ...doc, n: doc.n * 10 }; }, down: (doc) => ({ ...doc, n: doc.n / 10 }) }).end()`,
+          `.collection("items").transform({ up: (doc) => { if (doc._id === "real:0") { ${duringUp} } ${duringEveryUp} return { ...doc, n: doc.n * 10 }; }, down: (doc) => { ${duringDown} return { ...doc, n: doc.n / 10 }; } }).end()`,
         ),
       );
       await work({
@@ -301,6 +303,150 @@ test({
       `if (process.argv[1]?.includes("run-") && !doc._id.startsWith("real:") && !globalThis.held) { globalThis.held = true; block(${LEASE_MS * 2}); }`,
     );
   },
+});
+
+async function interruptions(db: Db): Promise<Document[]> {
+  const lock = await db.collection(MIGRATION_LOCK_COLLECTION).findOne({});
+  return lock?.applying ?? [];
+}
+
+/** Two runs at once, again and again, each time after the interruption the
+ *  database now holds; nothing is pending. */
+async function deployTwiceAtOnce(db: Db, cwd: string): Promise<void> {
+  const left = await interruptions(db);
+  assertEquals(left.length, 1);
+  for (let round = 0; round < ROUNDS; round++) {
+    await db
+      .collection(MIGRATION_LOCK_COLLECTION)
+      .updateOne({}, { $set: { applying: left } });
+    await Promise.all([
+      migrateCommand({ cwd, force: true }),
+      migrateCommand({ cwd, force: true }),
+    ]);
+    assertEquals(await interruptions(db), []);
+  }
+}
+
+test({
+  name: "migration lock: a rollback that failed does not make the deploys after it fail",
+  timeout: 60_000 + ROUNDS * 5_000,
+  fn: async () => {
+    await withPending(
+      async ({ db, cwd, items }) => {
+        await migrateCommand({ cwd, force: true });
+        Reflect.set(globalThis, "refuseDown", true);
+        try {
+          await assertRejects(() => rollbackCommand({ cwd, force: true }));
+        } finally {
+          Reflect.deleteProperty(globalThis, "refuseDown");
+        }
+        await deployTwiceAtOnce(db, cwd);
+        assertEquals(await items(), [10]);
+      },
+      "",
+      "",
+      `if (globalThis.refuseDown) throw new Error("no way back");`,
+    );
+  },
+});
+
+const FAILS_ONCE = `if (globalThis.failOnce) { delete globalThis.failOnce; throw new Error("half-way"); }`;
+
+async function failMigrating(cwd: string): Promise<void> {
+  Reflect.set(globalThis, "failOnce", true);
+  await assertRejects(
+    () => migrateCommand({ cwd, force: true }),
+    Error,
+    "half-way",
+  );
+}
+
+test({
+  name: "migration lock: a failed migration withdrawn from the chain does not make the deploys after it fail",
+  timeout: 60_000 + ROUNDS * 5_000,
+  fn: async () => {
+    await withPending(async ({ db, cwd, items }) => {
+      await failMigrating(cwd);
+      await rm(`${cwd}/migrations/${TENFOLD}.ts`);
+      await deployTwiceAtOnce(db, cwd);
+      assertEquals(await items(), [1]);
+    }, FAILS_ONCE);
+  },
+});
+
+test({
+  name: "migration lock: a run does not refuse for what a run before the one it waited for left",
+  timeout: 60_000 + ROUNDS * 5_000,
+  fn: async () => {
+    for (let round = 0; round < ROUNDS; round++) {
+      await withPending(async ({ db, cwd, items }) => {
+        await failMigrating(cwd);
+        await Promise.all([
+          migrateCommand({ cwd, force: true }),
+          migrateCommand({ cwd, force: true }),
+        ]);
+        assertEquals(await items(), [10]);
+        assertEquals(await interruptions(db), []);
+      }, FAILS_ONCE);
+    }
+  },
+});
+
+test("migration lock: a run that waited for one that touched no migration applies the one an earlier run left", async () => {
+  await withPending(async ({ db, cwd, items }) => {
+    await failMigrating(cwd);
+    let waiting: Promise<void> | undefined;
+    await withMigrationLock(db, "elsewhere", async () => {
+      waiting = migrateCommand({ cwd, force: true });
+      await new Promise((resolve) => setTimeout(resolve, 2_000));
+    });
+    await waiting;
+    assertEquals(await items(), [10]);
+    assertEquals(await interruptions(db), []);
+  }, FAILS_ONCE);
+});
+
+test("migration lock: an interrupted migration still pending is not hidden by a run that did something else", async () => {
+  await withPending(async ({ db, cwd }) => {
+    await failMigrating(cwd);
+    await syncCommand({ cwd, force: true });
+    await withMigrationLock(db, "elsewhere", async (locked) => {
+      await recordApplying(locked, { migration: BASE, direction: "up" });
+      await recordApplying(locked, {
+        migration: TENFOLD,
+        direction: "up",
+        instance: "shop:1",
+      });
+    });
+    assertEquals(
+      (await interruptions(db)).map(({ migration }) => migration),
+      [TENFOLD],
+    );
+  }, FAILS_ONCE);
+});
+
+test("migration lock: a run waiting for one that fails in the middle of a migration refuses, without calling it frozen", async () => {
+  await withPending(async ({ db, cwd, items }) => {
+    let refused: Promise<Error> | undefined;
+    await assertRejects(
+      () =>
+        withMigrationLock(db, "elsewhere", async (locked) => {
+          await recordApplying(locked, { migration: TENFOLD, direction: "up" });
+          refused = assertRejects(
+            () => migrateCommand({ cwd, force: true }),
+            MigrationInterruptedError,
+          );
+          await new Promise((resolve) => setTimeout(resolve, 2_000));
+          throw new Error("half-way");
+        }),
+      Error,
+      "half-way",
+    );
+    const error = await refused;
+    assert(error?.message.includes("from its first operation"));
+    assert(!error?.message.includes("is really gone"));
+    assertEquals(await items(), [1]);
+  });
 });
 
 test({

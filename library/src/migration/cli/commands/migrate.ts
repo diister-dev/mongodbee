@@ -34,7 +34,10 @@ import { parseDocsPerCollection, parseRetention } from "./check.ts";
 import { ensureMigrationPrivileges } from "../utils/privileges.ts";
 import { resolveMigrationRef } from "../utils/resolve-ref.ts";
 import { createProgressReporter } from "../utils/progress.ts";
-import { detectInstancesNeedingCatchUp } from "../../catch-up.ts";
+import {
+  type CatchUpSummary,
+  detectInstancesNeedingCatchUp,
+} from "../../catch-up.ts";
 import {
   acceptDriftHint,
   acceptDriftIds,
@@ -58,6 +61,7 @@ import {
 import type { Db } from "../../../mongodb.ts";
 import { catchUpInstances } from "../utils/catch-up.ts";
 import {
+  forgetInterrupted,
   type MigrationLockOptions,
   migrationLockOptions,
   withMigrationLock,
@@ -677,6 +681,25 @@ async function applyPendingMigrations(
   let pendingMigrations = allMigrations.filter(
     (m) => pendingIdsBeforeExtensions.has(m.id) || appliedStepCount.has(m.id),
   );
+  const forgetSettled = (catchUp: CatchUpSummary) =>
+    forgetInterrupted(db, ({ migration, direction, instance }) => {
+      if (instance) {
+        return [...catchUp.instancesByModel.values()]
+          .flat()
+          .some(
+            ({ collectionName, missingMigrationIds }) =>
+              collectionName === instance &&
+              missingMigrationIds.includes(migration),
+          );
+      }
+      if (direction === "up") return pendingIdsBeforeExtensions.has(migration);
+      // A rollback that stopped half-way concerns what is applied after it.
+      return (
+        pendingIdsBeforeExtensions.size > 0 &&
+        !pendingIdsBeforeExtensions.has(migration) &&
+        allMigrations.some(({ id }) => id === migration)
+      );
+    });
 
   // `--target` stops the run part-way through the pending chain. Only ever a
   // PREFIX of it: applying a migration while an earlier one stays pending
@@ -710,6 +733,7 @@ async function applyPendingMigrations(
       db,
       allMigrations,
     );
+    await forgetSettled(catchUpSummary);
 
     if (catchUpSummary.totalInstances > 0) {
       console.log(
@@ -773,6 +797,7 @@ async function applyPendingMigrations(
     bold(blue("🔍 Checking for multi-model instances needing catch-up...")),
   );
   const catchUpSummary = await detectInstancesNeedingCatchUp(db, allMigrations);
+  await forgetSettled(catchUpSummary);
 
   if (catchUpSummary.totalInstances > 0) {
     console.log(
