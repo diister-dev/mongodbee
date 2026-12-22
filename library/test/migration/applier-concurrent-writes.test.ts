@@ -1,5 +1,5 @@
 import { test } from "../+harness.ts";
-import { assertEquals } from "../+assert.ts";
+import { assertEquals, assertRejects } from "../+assert.ts";
 import { withDatabase } from "../+shared.ts";
 import type { Db } from "../../src/mongodb.ts";
 import { createMongodbApplier } from "../../src/migration/appliers/mongodb.ts";
@@ -101,5 +101,39 @@ test("transform: a document that keeps changing does not stop the others from be
     await applier(contended, 16).applyOperation(CENTS_TO_EUROS);
     assertEquals(await prices.countDocuments({ euros: 1 }), 20);
     assertEquals((await prices.findOne({ _id: "p:00" }))?.edits, 5);
+  });
+});
+
+test("renameType of instances: a document whose new _id is taken is refused, not deleted", async (t) => {
+  await withDatabase(t.name, async (db) => {
+    const instance = db.collection<{
+      _id: string;
+      _type: string;
+      collectionType?: string;
+    }>("shop:1");
+    const documents = [
+      { _id: "item:1", _type: "item" },
+      { _id: "product:1", _type: "product" },
+    ];
+    await instance.insertMany([
+      { _id: "_information", _type: "_information", collectionType: "shop" },
+      ...documents,
+    ]);
+    await assertRejects(() =>
+      applier(db, 10).applyOperation({
+        type: "rename_multimodel_instances_type",
+        schema: {},
+        modelType: "shop",
+        oldTypeName: "item",
+        newTypeName: "product",
+      }),
+    );
+    assertEquals(
+      await instance
+        .find({ _type: { $ne: "_information" } })
+        .sort({ _id: 1 })
+        .toArray(),
+      documents,
+    );
   });
 });

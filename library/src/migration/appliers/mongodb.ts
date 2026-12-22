@@ -3085,36 +3085,33 @@ export function createMongodbApplier(
     fromPrefix: string,
     toPrefix: string,
   ): Promise<void> {
-    while (true) {
-      const documents = await collection
-        .find({ _type: fromType } as Record<string, unknown>)
-        .limit(opts.batchSize)
+    const renamed = (id: unknown): unknown =>
+      typeof id === "string" && id.startsWith(fromPrefix)
+        ? toPrefix + id.slice(fromPrefix.length)
+        : id;
+    const page = async (limit: number, session?: ClientSession) => {
+      const documents: Record<string, unknown>[] = await collection
+        .find({ _type: fromType }, { session })
+        .limit(limit)
         .toArray();
-
-      if (documents.length === 0) break;
-
-      for (const doc of documents) {
-        const currentId = doc._id;
-        let nextId = currentId;
-        if (typeof currentId === "string" && currentId.startsWith(fromPrefix)) {
-          nextId = toPrefix + currentId.slice(fromPrefix.length);
+      const writes = documents.flatMap((doc): Record<string, unknown>[] => {
+        const { _id } = doc;
+        const nextId = renamed(_id);
+        if (nextId === _id) {
+          const update = { $set: { _type: toType } };
+          return [{ updateOne: { filter: { _id }, update } }];
         }
-
-        if (nextId !== currentId) {
-          // _id is immutable in MongoDB → delete + re-insert with new id.
-          await collection.deleteOne({ _id: currentId } as Record<
-            string,
-            unknown
-          >);
-          await collection.insertOne({ ...doc, _id: nextId, _type: toType });
-        } else {
-          await collection.updateOne(
-            { _id: currentId } as Record<string, unknown>,
-            { $set: { _type: toType } } as Record<string, unknown>,
-          );
-        }
-      }
-    }
+        // _id is immutable in MongoDB → delete + re-insert with new id.
+        const document = { ...doc, _id: nextId, _type: toType };
+        const removal = { deleteOne: { filter: { _id } } };
+        const insertion = { insertOne: { document } };
+        // Without a transaction to undo it, the delete waits for the insert.
+        return session ? [removal, insertion] : [insertion, removal];
+      });
+      if (writes.length > 0) await collection.bulkWrite(writes, { session });
+      return documents.map((doc) => doc._id);
+    };
+    await inAtomicPages(page, () => {});
   }
 
   async function applyOperation(operation: MigrationRule): Promise<void> {

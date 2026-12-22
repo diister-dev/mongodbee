@@ -191,6 +191,22 @@ function replacement(
   return replaced;
 }
 
+/** The unique `_id` index: a rename onto an `_id` already held is refused. */
+function refuseTakenIds(
+  content: readonly Record<string, unknown>[],
+  name: string,
+): void {
+  const seen = new Set<string>();
+  for (const { _id } of content) {
+    if (_id === undefined) continue;
+    const key = idKey(_id);
+    if (seen.has(key)) {
+      throw new Error(`Duplicate _id ${String(_id)} in ${name}`);
+    }
+    seen.add(key);
+  }
+}
+
 function parsedSeed(
   schema: SchemaContent,
   doc: Record<string, unknown>,
@@ -1856,7 +1872,7 @@ export function createMemoryApplier(migration: MigrationDefinition) {
         const oldTypePrefix = `${operation.oldTypeName}:`;
         const newTypePrefix = `${operation.newTypeName}:`;
 
-        for (const [_instanceName, instance] of Object.entries(
+        for (const [instanceName, instance] of Object.entries(
           state.multiModels,
         )) {
           if (instance.modelType === modelType) {
@@ -1879,6 +1895,7 @@ export function createMemoryApplier(migration: MigrationDefinition) {
               }
               return doc;
             });
+            refuseTakenIds(instance.content, instanceName);
           }
         }
         return state;
@@ -1888,7 +1905,7 @@ export function createMemoryApplier(migration: MigrationDefinition) {
         const oldTypePrefix = `${operation.oldTypeName}:`;
         const newTypePrefix = `${operation.newTypeName}:`;
 
-        for (const [_instanceName, instance] of Object.entries(
+        for (const [instanceName, instance] of Object.entries(
           state.multiModels,
         )) {
           if (instance.modelType === modelType) {
@@ -1916,6 +1933,7 @@ export function createMemoryApplier(migration: MigrationDefinition) {
               }
               return doc;
             });
+            refuseTakenIds(instance.content, instanceName);
           }
         }
         return state;

@@ -604,3 +604,27 @@ test("parity flow: an empty source into a declared target then a rename", async 
   );
   assertEquals(outcome.threw, false);
 });
+
+test("parity renameType of instances: a new _id already taken fails on both sides", async () => {
+  const outcome = await assertParity(
+    "rename-taken-id",
+    {
+      multiModels: {
+        shop: { product: { _id: v.string(), label: v.string() } },
+      },
+    },
+    (b) => b.multiModelInstances("shop").renameType("item", "product").end(),
+    {
+      multiModels: {
+        "shop:1": {
+          modelType: "shop",
+          content: [
+            { _id: "item:1", _type: "item", label: "a" },
+            { _id: "product:1", _type: "product", label: "b" },
+          ],
+        },
+      },
+    },
+  );
+  assertEquals(outcome, { threw: true });
+});
