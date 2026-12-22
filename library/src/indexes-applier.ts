@@ -597,7 +597,9 @@ export async function applyScopedMultiCollectionIndexes(
     }
     const pfe = (existing as Record<string, unknown>).partialFilterExpression;
     const isLegacy = declaredTypeNames.some(
-      (t) => name.startsWith(`${t}_`) && partialFilterPinsType(pfe, t),
+      (t) =>
+        name.startsWith(sanitizePathName(`${t}_`)) &&
+        partialFilterPinsType(pfe, t),
     );
     if (isLegacy && !indexesToDrop.includes(name)) {
       indexesToDrop.push(name);
@@ -778,21 +780,21 @@ export async function applyMultiCollectionIndexes(
       indexName.startsWith(`${type}_`),
     );
 
-    // An index of a type the schema no longer declares (a rollback removing
-    // the type, a type dropped by a migration): no declared prefix matches
-    // it, so it used to survive forever. It is recognised by mongodbee's own
-    // signature instead: its name starts with the type it is pinned to by
-    // its `_type` partial filter. A user index without that filter is spared.
+    // Two cases that prefix misses: a type the schema no longer declares (a
+    // rollback removing it, a type dropped by a migration), and a type whose
+    // name loses characters in an index name ("user-profile"). Both are
+    // recognised by mongodbee's own signature: the name starts with the type
+    // the index is pinned to by its `_type` partial filter. A user index
+    // without that filter is spared.
     const pinned = pinnedTypeOf(
       (existingIndex as Record<string, unknown>).partialFilterExpression,
     );
-    const ofRemovedType =
+    const namedAfterItsType =
       pinned !== undefined &&
-      !(pinned in schemasPerType) &&
-      indexName.startsWith(`${pinned}_`);
+      indexName.startsWith(sanitizePathName(`${pinned}_`));
 
     if (
-      (hasTypePrefix || ofRemovedType) &&
+      (hasTypePrefix || namedAfterItsType) &&
       !expectedIndexNames.has(indexName)
     ) {
       // This is an orphaned mongodbee index that should be removed

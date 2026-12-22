@@ -136,3 +136,27 @@ for (const [parent, wrap] of Object.entries(PARENTS)) {
     });
   });
 }
+
+test("the index of a type with a dash in its name is dropped with its declaration", async (t) => {
+  await withDatabase(t.name, async (db) => {
+    const collection = await db.createCollection("people");
+    const declare = (types: Record<string, Entries>) =>
+      applyMultiCollectionIndexes(
+        collection,
+        Object.fromEntries(
+          Object.entries(types).map(([type, entries]) => [
+            type,
+            v.object(entries),
+          ]),
+        ),
+      );
+    await declare({ "user-profile": indexed({ unique: true }) });
+    assertEquals(await uniqueIndexes(collection), ["userprofile_email"]);
+    await declare({ "user-profile": plain });
+    assertEquals(await uniqueIndexes(collection), []);
+
+    await declare({ "user-profile": indexed({ unique: true }) });
+    await declare({ admin: plain });
+    assertEquals(await uniqueIndexes(collection), []);
+  });
+});
