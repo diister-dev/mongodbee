@@ -21,6 +21,7 @@ import { resolveLookups } from "../utils/transform-lookups.ts";
 import * as v from "valibot";
 import { toMongoValidator } from "../../validator.ts";
 import { dirtyEquivalent } from "../../utils/object.ts";
+import { idAfter } from "../../utils/id-cursor.ts";
 import {
   applyCollectionIndexes,
   applyTimeSeriesIndexes,
@@ -1063,9 +1064,7 @@ export function createMongodbApplier(
 
     while (true) {
       const pageFilter =
-        lastId === undefined
-          ? filter
-          : { $and: [filter, { _id: { $gt: lastId } }] };
+        lastId === undefined ? filter : { $and: [filter, idAfter(lastId)] };
 
       const documents = await collection
         .find(pageFilter as Record<string, unknown>)
@@ -2084,7 +2083,7 @@ export function createMongodbApplier(
           const pageFilter =
             lastId === undefined
               ? baseFilter
-              : { $and: [baseFilter, { _id: { $gt: lastId } }] };
+              : { $and: [baseFilter, idAfter(lastId)] };
           const docs = await source
             .find(pageFilter as Record<string, unknown>)
             .sort({ _id: 1 })
@@ -2145,7 +2144,7 @@ export function createMongodbApplier(
           const pageFilter =
             lastId === undefined
               ? baseFilter
-              : { $and: [baseFilter, { _id: { $gt: lastId } }] };
+              : { $and: [baseFilter, idAfter(lastId)] };
           const docs = await source
             .find(pageFilter as Record<string, unknown>)
             .sort({ _id: 1 })
@@ -2277,7 +2276,7 @@ export function createMongodbApplier(
             const pageFilter =
               lastId === undefined
                 ? baseWhere
-                : { $and: [baseWhere, { _id: { $gt: lastId } }] };
+                : { $and: [baseWhere, idAfter(lastId)] };
             const page = await sourceColl
               .find(pageFilter as Record<string, unknown>)
               .sort({ _id: 1 })
