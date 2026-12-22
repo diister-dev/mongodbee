@@ -128,7 +128,7 @@ test("isAllowedSpecifier accepts the defaults in their package forms", () => {
     "jsr:@diister/mongodbee@^0.23.0/migration",
     "npm:@diister/mongodbee@0.23.0",
     "valibot",
-    "npm:valibot@1.5.0",
+    "npm:valibot@1.6.0",
     "jsr:@valibot/valibot",
   ]) {
     assertEquals(isAllowedSpecifier(allowed, DEFAULT_FROZEN_ALLOW), true);
