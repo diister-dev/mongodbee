@@ -246,7 +246,13 @@ export function extractIndexes(
         }
       }
 
-      if (indexMetadata) {
+      // Union branches may declare the same index: MongoDB refuses to build one twice.
+      const isRepeated = uniqueIndexes.some(
+        ({ path, metadata }) =>
+          path === fullPath &&
+          JSON.stringify(metadata) === JSON.stringify(indexMetadata),
+      );
+      if (indexMetadata && !isRepeated) {
         uniqueIndexes.push({
           path: fullPath,
           metadata: indexMetadata,

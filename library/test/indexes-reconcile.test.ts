@@ -160,3 +160,15 @@ test("the index of a type with a dash in its name is dropped with its declaratio
     assertEquals(await uniqueIndexes(collection), []);
   });
 });
+
+test("two union branches declaring the same index share one", async (t) => {
+  await withDatabase(t.name, async (db) => {
+    const collection = await db.createCollection("users");
+    const branch = (kind: string) =>
+      v.object({ kind: v.literal(kind), ...indexed({ unique: true }) });
+    await FAMILIES.collection(collection, {
+      contact: v.variant("kind", [branch("person"), branch("company")]),
+    });
+    assertEquals(await uniqueIndexes(collection), ["contact.email"]);
+  });
+});
