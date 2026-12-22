@@ -110,6 +110,7 @@ export {
   MIGRATION_LOCK_COLLECTION,
   type MigrationLockHolder,
   type MigrationLockOptions,
+  MigrationInterruptedError,
   MigrationLockedError,
   MigrationLockLostError,
   withMigrationLock,

@@ -1,17 +1,19 @@
 /**
  * The lease that keeps two runs from migrating one database at once.
  *
- * One document holds it: who, since when, until when. Every date in it is the
- * server's (`$$NOW`), so the machines' clocks never matter. The holder renews
- * it while it lives; a holder that dies stops renewing, and the lease runs out
- * by itself.
+ * One document holds it: who, since when, until when, and which migration is
+ * being applied. Every date in it is the server's (`$$NOW`), so the machines'
+ * clocks never matter. The holder renews it while it lives; a holder that dies
+ * stops renewing, and the lease runs out by itself.
  *
- * A process can also freeze, lose the lease, then wake up in the middle of a
- * write. So the holder works on a `Db` that checks, before every command that
- * writes, that the lease is still its own; and every update and delete carries
- * the expiry it was sent under, which the server compares with its own clock
- * when it starts the command. Between that expiry and the moment another run
- * may take over, a grace period lets the commands already started finish.
+ * A process can also freeze, then wake up in the middle of a write. So the
+ * holder works on a `Db` that checks, before every command that writes, that
+ * the lease is still its own; and every update and delete carries the expiry
+ * it was sent under, which the server compares with its own clock when it
+ * starts the command. A command refused that way did nothing: if nobody took
+ * the lease meanwhile, it is renewed and the command sent again. Between the
+ * expiry and the moment another run may take over, a grace period lets the
+ * commands already started finish.
  *
  * @module
  */
@@ -22,6 +24,8 @@ import * as m from "mongodb";
 import type { Db } from "../mongodb.ts";
 import { PRIMARY } from "../read-preference.ts";
 import { createLogger } from "../utils/logger.ts";
+import { getAppliedMigrationIds } from "./history.ts";
+import { getMultiModelAppliedMigrationIds } from "./multicollection-registry.ts";
 
 const log = createLogger("migration-lock");
 
@@ -35,6 +39,16 @@ const POLL_MS = 500;
 const DUPLICATE_KEY = 11000;
 const CONVERSION_FAILURE = 241;
 const FENCED = "mongodbee-lease-over-";
+
+/** A lock write is done once the primary has it. Waiting longer for the write
+ *  concern would hang a replica set that has lost a member. */
+const CONFIRMATION_MS = 5_000;
+
+/** How long a holder keeps trying to renew against a server in trouble. */
+const RENEWAL_BUDGET_MS = 120_000;
+
+/** How many times one command may reach the server after its expiry. */
+const MAX_LATE_SENDS = 20;
 
 export interface MigrationLockOptions {
   /** How long to wait for another run to finish. Defaults to 5 minutes. */
@@ -54,12 +68,28 @@ export interface MigrationLockHolder {
   readonly since: Date;
 }
 
+/** The migration a run is in the middle of. */
+export interface ApplyingMigration {
+  readonly migration: string;
+  readonly direction: "up" | "down";
+  /** The multi-model instance being caught up, when only one is. */
+  readonly instance?: string;
+}
+
+type ApplyingRecord = ApplyingMigration & {
+  readonly run: string;
+  readonly holder: MigrationLockHolder;
+};
+
 type LockDocument = {
   _id: string;
   owner?: string;
   holder?: MigrationLockHolder;
   expiresAt?: Date;
+  applying?: ApplyingRecord;
 };
+
+type LockState = LockDocument & { readonly free: boolean };
 
 function describe({ command, host, pid, since }: MigrationLockHolder): string {
   return `mongodbee ${command} (host ${host}, pid ${pid}, since ${since.toISOString()})`;
@@ -78,6 +108,34 @@ export class MigrationLockedError extends Error {
     );
     this.name = "MigrationLockedError";
     this.holder = holder;
+  }
+}
+
+function describeInterrupted({
+  migration,
+  direction,
+  instance,
+  holder,
+}: ApplyingRecord): string {
+  const what = direction === "up" ? "applying" : "rolling back";
+  return `${describe(holder)} stopped in the middle of ${what} ${migration}${instance ? ` on ${instance}` : ""}`;
+}
+
+const INTERRUPTED_ADVICE =
+  "Some of its operations, and some pages of a transform, may be done already, and they would run a second time: " +
+  "check the documents its operations write (a transform that is not safe to run twice needs them put back first).";
+
+/** The run this one was waiting for stopped in the middle of a migration. */
+export class MigrationInterruptedError extends Error {
+  readonly migration: string;
+
+  constructor(database: string, applying: ApplyingRecord) {
+    super(
+      `Database "${database}": ${describeInterrupted(applying)}. This run was waiting for it, and applied nothing. ` +
+        `${INTERRUPTED_ADVICE} Then run the command again: it starts ${applying.migration} from its first operation.`,
+    );
+    this.name = "MigrationInterruptedError";
+    this.migration = applying.migration;
   }
 }
 
@@ -100,6 +158,27 @@ function stopwatch(): () => number {
   return () => Math.max(Date.now() - wall, performance.now() - monotonic);
 }
 
+const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** `operation`, or `undefined` if it takes longer than `ms`. */
+async function within<T>(
+  operation: Promise<T>,
+  ms: number,
+): Promise<T | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      operation,
+      new Promise<undefined>((resolve) => {
+        timer = setTimeout(resolve, ms, undefined);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+    operation.catch(() => {});
+  }
+}
+
 class MigrationLease {
   readonly #locks: m.Collection<LockDocument>;
   readonly #owner = crypto.randomUUID();
@@ -108,13 +187,15 @@ class MigrationLease {
   #remaining: () => number = () => 0;
   #renewal: Promise<void> | undefined;
   #lost: MigrationLockLostError | undefined;
+  #applied = false;
   #closed = false;
   readonly #writing = new Set<Promise<unknown>>();
 
   constructor(db: Db, leaseMs: number) {
+    // The deployment's own write concern: the lock is as durable as what the
+    // migration writes, and never waits for a member that is down.
     this.#locks = db.collection<LockDocument>(MIGRATION_LOCK_COLLECTION, {
       readPreference: PRIMARY,
-      writeConcern: { w: "majority" },
     });
     this.#leaseMs = leaseMs;
   }
@@ -124,13 +205,61 @@ class MigrationLease {
     this.#remaining = () => this.#leaseMs - elapsed();
   }
 
-  /** Takes the lease if nobody has it, and resolves to who has it now. */
-  async tryAcquire(
-    command: string,
-  ): Promise<
-    | { readonly held: true; readonly abandonedBy?: MigrationLockHolder }
-    | { readonly held: false; readonly holder?: MigrationLockHolder }
-  > {
+  /** Writes to the lock, then reads what it holds: neither a write concern
+   *  that is not met nor a lost answer says whether the write took place. */
+  async #write(
+    filter: m.Filter<LockDocument>,
+    update: m.UpdateFilter<LockDocument> | m.Document[],
+    upsert = false,
+  ): Promise<LockState> {
+    try {
+      await within(
+        this.#locks.updateOne(filter, update, { upsert }),
+        CONFIRMATION_MS,
+      );
+    } catch (error) {
+      const { code } = error as { code?: unknown };
+      if (
+        code !== DUPLICATE_KEY &&
+        !(error instanceof m.MongoWriteConcernError)
+      ) {
+        throw error;
+      }
+    }
+    return await this.read();
+  }
+
+  /** `free`: nobody has it, or its holder's lease and grace are over. */
+  get #isFree(): m.Document {
+    const freeAt = { $add: ["$expiresAt", Math.ceil(this.#leaseMs / 3)] };
+    return { $not: [{ $gt: [freeAt, "$$NOW"] }] };
+  }
+
+  async read(): Promise<LockState> {
+    const found = await within(
+      this.#locks
+        .find({ _id: LOCK_ID })
+        .project<LockState>({
+          owner: 1,
+          holder: 1,
+          expiresAt: 1,
+          applying: 1,
+          free: this.#isFree,
+        })
+        .toArray(),
+      CONFIRMATION_MS,
+    );
+    if (found === undefined) {
+      throw new Error(
+        `The server did not say within ${CONFIRMATION_MS / 1000} s who holds the migration lock of "${this.#locks.dbName}"`,
+      );
+    }
+    return found[0] ?? { _id: LOCK_ID, free: true };
+  }
+
+  /** Takes the lease if it is still free, with the same interrupted migration
+   *  as in `seen`. */
+  async acquire(command: string, seen: LockState): Promise<boolean> {
     const elapsed = stopwatch();
     const mine = {
       _id: LOCK_ID,
@@ -142,77 +271,104 @@ class MigrationLease {
         since: "$$NOW",
       },
       expiresAt: { $add: ["$$NOW", this.#leaseMs] },
+      applying: "$applying",
     };
-    const freeAt = { $add: ["$expiresAt", Math.ceil(this.#leaseMs / 3)] };
-    let before: LockDocument | null;
-    try {
-      before = await this.#locks.findOneAndUpdate(
-        { _id: LOCK_ID },
-        [
-          {
-            $replaceWith: {
-              $cond: [{ $gt: [freeAt, "$$NOW"] }, "$$ROOT", mine],
-            },
+    const unchanged = {
+      $eq: [
+        { $ifNull: ["$applying", null] },
+        { $literal: seen.applying ?? null },
+      ],
+    };
+    const now = await this.#write(
+      { _id: LOCK_ID },
+      [
+        {
+          $replaceWith: {
+            $cond: [{ $and: [this.#isFree, unchanged] }, mine, "$$ROOT"],
           },
-        ],
-        { upsert: true, returnDocument: "before" },
-      );
-    } catch (error) {
-      if ((error as { code?: unknown } | null)?.code === DUPLICATE_KEY) {
-        return { held: false };
-      }
-      throw error;
-    }
-    const now = await this.#locks.findOne({ _id: LOCK_ID });
-    if (now?.owner !== this.#owner) {
-      return { held: false, holder: now?.holder };
-    }
+        },
+      ],
+      true,
+    );
+    if (now.owner !== this.#owner) return false;
     this.#hold(elapsed, now);
-    return { held: true, abandonedBy: before?.holder };
+    return true;
   }
 
   /** Extends the lease. Late is fine as long as nobody took it over. */
   renew(): Promise<void> {
-    this.#renewal ??= this.#extend().finally(() => {
+    this.#renewal ??= this.#extend([
+      { $set: { expiresAt: { $add: ["$$NOW", this.#leaseMs] } } },
+    ]).finally(() => {
       this.#renewal = undefined;
     });
     return this.#renewal;
   }
 
-  async #extend(): Promise<void> {
+  async #extend(update: m.Document[]): Promise<void> {
     const elapsed = stopwatch();
-    const renewed = await this.#locks.findOneAndUpdate(
-      { _id: LOCK_ID, owner: this.#owner },
-      [{ $set: { expiresAt: { $add: ["$$NOW", this.#leaseMs] } } }],
-      { returnDocument: "after" },
-    );
-    if (renewed) {
-      this.#hold(elapsed, renewed);
+    const now = await this.#write({ _id: LOCK_ID, owner: this.#owner }, update);
+    if (now.owner === this.#owner) {
+      // The write may still be on its way: only what is read is relied on.
+      if (now.expiresAt?.getTime() !== this.#expiresAt.getTime()) {
+        this.#hold(elapsed, now);
+      }
       return;
     }
-    const other = await this.#locks.findOne({ _id: LOCK_ID });
-    this.#lost = new MigrationLockLostError(this.#locks.dbName, other?.holder);
+    this.#lost = new MigrationLockLostError(this.#locks.dbName, now.holder);
     throw this.#lost;
+  }
+
+  /** Says which migration this run is in the middle of, until another one
+   *  replaces it or the run ends well. */
+  async applying(migration: ApplyingMigration): Promise<void> {
+    await this.ensure();
+    this.#applied = true;
+    const elapsed = stopwatch();
+    const record = { ...migration, run: this.#owner };
+    const { owner, applying, holder } = await this.#write(
+      { _id: LOCK_ID, owner: this.#owner },
+      [
+        {
+          $set: {
+            applying: {
+              $mergeObjects: [{ $literal: record }, { holder: "$holder" }],
+            },
+          },
+        },
+      ],
+    );
+    if (owner !== this.#owner) {
+      this.#lost = new MigrationLockLostError(this.#locks.dbName, holder);
+      throw this.#lost;
+    }
+    if (applying?.migration !== migration.migration) {
+      throw new Error(
+        `The server did not record in ${Math.round(elapsed() / 1000)} s that ${migration.migration} is being applied; nothing of it was`,
+      );
+    }
   }
 
   /** Resolves once the lease has at least half its time left, to the expiry
    *  the next command goes under. */
   async ensure(): Promise<Date> {
-    if (this.#lost) throw this.#lost;
     if (this.#closed) {
       throw new Error(
         `A write on "${this.#locks.dbName}" came after its run had released the migration lock: await every operation of the run`,
       );
     }
-    while (this.#remaining() < this.#leaseMs / 2) await this.renew();
-    return this.#expiresAt;
-  }
-
-  /** A write reached the server after its expiry: this run stops for good,
-   *  even if nobody took the lease meanwhile. */
-  outlived(): MigrationLockLostError {
-    this.#lost ??= new MigrationLockLostError(this.#locks.dbName);
-    return this.#lost;
+    const tried = stopwatch();
+    while (true) {
+      if (this.#lost) throw this.#lost;
+      if (this.#remaining() >= this.#leaseMs / 2) return this.#expiresAt;
+      try {
+        await this.renew();
+      } catch (error) {
+        if (this.#lost || tried() > RENEWAL_BUDGET_MS) throw error;
+        log.debug("the migration lock was not renewed:", error);
+        await wait(POLL_MS);
+      }
+    }
   }
 
   /** Counts `write` among those the release waits for. */
@@ -233,13 +389,22 @@ class MigrationLease {
     await Promise.allSettled(this.#writing);
   }
 
-  /** Frees the database, unless someone else has the lease by now. */
-  async release(): Promise<void> {
-    await this.#locks.updateOne(
-      { _id: LOCK_ID, owner: this.#owner },
-      {
-        $unset: { owner: "", holder: "", expiresAt: "" },
-      },
+  /** Frees the database, unless someone else has the lease by now. A run that
+   *  fails leaves behind the migration it was in the middle of. */
+  async release(succeeded: boolean): Promise<void> {
+    await within(
+      this.#locks.updateOne(
+        { _id: LOCK_ID, owner: this.#owner },
+        {
+          $unset: {
+            owner: "",
+            holder: "",
+            expiresAt: "",
+            ...(succeeded && this.#applied && { applying: "" }),
+          },
+        },
+      ),
+      CONFIRMATION_MS,
     );
   }
 }
@@ -274,7 +439,32 @@ function isFenced(error: unknown): boolean {
   );
 }
 
-type Options = { upsert?: boolean } | undefined;
+/** Whether the server applied nothing of what `error` reports: a bulk the
+ *  driver sent as several commands may have got through in part. */
+function appliedNothing(error: unknown): boolean {
+  return (
+    !(error instanceof m.MongoBulkWriteError) ||
+    error.insertedCount +
+      error.matchedCount +
+      error.deletedCount +
+      error.upsertedCount ===
+      0
+  );
+}
+
+/** Makes whoever runs the transaction run it again, under a fresh expiry. */
+class LateInTransactionError extends m.MongoError {
+  constructor(cause: unknown) {
+    super("The transaction outlived the lease it was sent under", {
+      cause: cause as Error,
+    });
+    this.addErrorLabel("TransientTransactionError");
+  }
+}
+
+type Options =
+  | { upsert?: boolean; session?: { inTransaction(): boolean } }
+  | undefined;
 
 const fenced = (filter: unknown, expiresAt: Date, options: Options) =>
   // MongoDB takes no $expr in the filter of an upsert.
@@ -355,11 +545,24 @@ function lockedDatabase(db: Db, lease: MigrationLease): Db {
     (original: Method, prepare: (args: unknown[], until: Date) => unknown[]) =>
     (...args: unknown[]) =>
       lease.track(async () => {
-        const until = await lease.ensure();
-        try {
-          return await original(...prepare(args, until));
-        } catch (error) {
-          throw isFenced(error) ? lease.outlived() : error;
+        for (let sent = 1; ; sent++) {
+          const until = await lease.ensure();
+          try {
+            return await original(...prepare(args, until));
+          } catch (error) {
+            if (!isFenced(error)) throw error;
+            const last = args.at(-1) as Options;
+            if (last?.session?.inTransaction()) {
+              throw new LateInTransactionError(error);
+            }
+            if (!appliedNothing(error) || sent === MAX_LATE_SENDS) {
+              throw new Error(
+                `A write reached the server after the lease it was sent under, ${sent} time(s) in a row: the connection is too slow for it`,
+                { cause: error },
+              );
+            }
+            await lease.renew();
+          }
         }
       });
   const asGiven = (args: unknown[]) => args;
@@ -391,7 +594,35 @@ function lockedDatabase(db: Db, lease: MigrationLease): Db {
   });
 }
 
-const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+const leases = new WeakMap<object, MigrationLease>();
+
+/** Tells the runs waiting for this one what it is in the middle of. Does
+ *  nothing on a `Db` that {@link withMigrationLock} did not hand out. */
+export async function recordApplying(
+  db: Db,
+  migration: ApplyingMigration,
+): Promise<void> {
+  await leases.get(db)?.applying(migration);
+}
+
+/** For work that holds the event loop between two writes: renews the lock of a
+ *  `Db` that {@link withMigrationLock} handed out once half of its lease is
+ *  gone, and waits for it. A timer alone gets no turn to do it. */
+export async function keepMigrationLock(db: Db): Promise<void> {
+  await leases.get(db)?.ensure();
+}
+
+/** Whether the history says that the run which left `applying` did not finish
+ *  it: it stopped before recording it. */
+async function isUnfinished(
+  db: Db,
+  { migration, direction, instance }: ApplyingRecord,
+): Promise<boolean> {
+  const applied = instance
+    ? await getMultiModelAppliedMigrationIds(db, instance)
+    : await getAppliedMigrationIds(db);
+  return applied.includes(migration) !== (direction === "up");
+}
 
 /**
  * Runs `work` as the only run migrating `db`, and resolves to its result.
@@ -408,7 +639,10 @@ const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
  * ```
  *
  * @throws {MigrationLockedError} when another run still holds it after `waitMs`
- * @throws {MigrationLockLostError} when this run was paused past its lease
+ * @throws {MigrationInterruptedError} when the run it waited for stopped in the
+ *   middle of a migration
+ * @throws {MigrationLockLostError} when another run took over while this one was
+ *   paused
  */
 export async function withMigrationLock<T>(
   db: Db,
@@ -421,28 +655,42 @@ export async function withMigrationLock<T>(
   const waited = stopwatch();
   let announced: string | undefined;
   while (true) {
-    const outcome = await lease.tryAcquire(command);
-    if (outcome.held) {
-      if (outcome.abandonedBy) {
-        log.warn(
-          `${describe(outcome.abandonedBy)} stopped without releasing the migration lock of "${db.databaseName}". ` +
-            "If it died while applying a migration, that migration may be half-applied, and it runs again from its first operation: check its data.",
-        );
+    const state = await lease.read();
+    if (state.free) {
+      const { applying, holder } = state;
+      const interrupted =
+        applying && (await isUnfinished(db, applying)) ? applying : undefined;
+      if (interrupted && announced) {
+        throw new MigrationInterruptedError(db.databaseName, interrupted);
       }
-      break;
-    }
-    const { holder } = outcome;
-    if (holder) {
+      if (await lease.acquire(command, state)) {
+        if (interrupted) {
+          log.warn(
+            `Database "${db.databaseName}": ${describeInterrupted(interrupted)}. ${INTERRUPTED_ADVICE}`,
+          );
+        } else if (holder) {
+          log.warn(
+            `${describe(holder)} stopped without releasing the migration lock of "${db.databaseName}"`,
+          );
+        }
+        break;
+      }
+    } else if (state.holder) {
       if (waited() >= waitMs) {
-        throw new MigrationLockedError(db.databaseName, holder, waitMs);
+        throw new MigrationLockedError(db.databaseName, state.holder, waitMs);
       }
-      const seen = describe(holder);
+      const seen = describe(state.holder);
       if (seen !== announced) {
         console.log(
           `Waiting for ${seen} to finish migrating "${db.databaseName}"...`,
         );
         announced = seen;
       }
+    }
+    if (waited() >= waitMs + CONFIRMATION_MS * 2) {
+      throw new Error(
+        `The server did not grant the migration lock of "${db.databaseName}" within ${Math.round(waited() / 1000)} s, and names no holder: check that its primary accepts writes`,
+      );
     }
     await wait(Math.min(POLL_MS, Math.max(waitMs - waited(), 10)));
   }
@@ -452,12 +700,17 @@ export async function withMigrationLock<T>(
       log.debug("the migration lock was not renewed:", error);
     });
   }, leaseMs / 3);
+  const locked = lockedDatabase(db, lease);
+  leases.set(locked, lease);
+  let succeeded = false;
   try {
-    return await work(lockedDatabase(db, lease));
+    const result = await work(locked);
+    succeeded = true;
+    return result;
   } finally {
     await lease.drain();
     clearInterval(heartbeat);
-    await lease.release().catch((error) => {
+    await lease.release(succeeded).catch((error) => {
       log.warn("the migration lock was not released, it will expire:", error);
     });
   }

@@ -494,24 +494,41 @@ export async function migrateCommand(
     console.log(green("  ✓ Schema consistency validated"));
     console.log();
 
-    const run = (target: Db) =>
-      applyPendingMigrations(target, {
-        allMigrations,
-        cliArgs,
-        opts,
-        options,
-        docsPerCollection,
-        stateRetentionRatio,
-      });
-    if (options.dryRun || opts.dryRun) {
-      await run(db);
-    } else {
-      await withMigrationLock(
-        db,
-        "migrate",
-        run,
-        migrationLockOptions(options),
-      );
+    const dryRun = options.dryRun || opts.dryRun;
+    // Simulated before the lock is taken: it can take minutes, and it holds the
+    // event loop that keeps the lock alive.
+    let simulatedFrom = await firstToSimulate(db, allMigrations);
+    while (true) {
+      if (simulatedFrom < allMigrations.length) {
+        await simulateFrom(simulatedFrom, {
+          allMigrations,
+          opts,
+          docsPerCollection,
+          stateRetentionRatio,
+        });
+      }
+      const run = (target: Db) =>
+        applyPendingMigrations(target, {
+          allMigrations,
+          cliArgs,
+          opts,
+          options,
+          simulatedFrom,
+        });
+      try {
+        await (dryRun
+          ? run(db)
+          : withMigrationLock(
+              db,
+              "migrate",
+              run,
+              migrationLockOptions(options),
+            ));
+        break;
+      } catch (error) {
+        if (!(error instanceof SimulationOutdated)) throw error;
+        simulatedFrom = error.firstPending;
+      }
     }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
@@ -524,6 +541,94 @@ export async function migrateCommand(
   }
 }
 
+/** The history read under the lock has a migration to apply, at this position,
+ *  that the simulation done before did not cover. */
+class SimulationOutdated extends Error {
+  readonly firstPending: number;
+
+  constructor(firstPending: number) {
+    super(`migration #${firstPending + 1} was not simulated`);
+    this.name = "SimulationOutdated";
+    this.firstPending = firstPending;
+  }
+}
+
+/** The position in the chain of the first of `migrations`, or its length. */
+function firstIndexOf(
+  allMigrations: readonly MigrationDefinition[],
+  migrations: readonly MigrationDefinition[],
+): number {
+  const ids = new Set(migrations.map(({ id }) => id));
+  const index = allMigrations.findIndex(({ id }) => ids.has(id));
+  return index === -1 ? allMigrations.length : index;
+}
+
+/** What this run would start from if it had the lock now. A guess that turns
+ *  out wrong under the lock costs a second simulation, never a skipped one. */
+async function firstToSimulate(
+  db: Db,
+  allMigrations: MigrationDefinition[],
+): Promise<number> {
+  const pending = getPendingMigrations(
+    allMigrations,
+    await getAppliedMigrationIds(db),
+  );
+  const extended = (await appliedMigrationSteps(db, allMigrations))
+    .filter(({ drift }) => drift.kind === "extended")
+    .map(({ migration }) => migration);
+  return firstIndexOf(allMigrations, [...pending, ...extended]);
+}
+
+async function simulateFrom(
+  first: number,
+  context: {
+    readonly allMigrations: MigrationDefinition[];
+    readonly opts: MigrateCommandOptions;
+    readonly docsPerCollection: number | undefined;
+    readonly stateRetentionRatio: number | undefined;
+  },
+): Promise<void> {
+  const { allMigrations, opts, docsPerCollection, stateRetentionRatio } =
+    context;
+  const powerLevel = parseSimulationMode(opts.mode);
+  const requestedLastN = opts.last && opts.last > 0 ? opts.last : undefined;
+
+  // Only the pending migrations are simulated: the applied ones already
+  // passed this same validation when they were applied, and re-simulating
+  // the whole chain to apply its head cost minutes (25 migrations: 135 s
+  // for one pending). The window is seeded from the parent schemas of the
+  // first pending migration (`validateMigrationsWithSimulation`'s windowed
+  // path), and the schema consistency of the chain's LAST migration is
+  // checked before, unconditionally.
+  //
+  // Measured from the EARLIEST pending migration, not from their count: a
+  // hole in the history (a migration applied out of order) would leave a
+  // pending migration outside a count-sized window. Migrations `--target`
+  // defers stay inside it: they are pending, and they are still simulated
+  // before anything is written.
+  //
+  // `--last N` can only WIDEN the window (to re-validate applied ones too),
+  // never shrink it below what is about to be applied.
+  const pendingSpan = allMigrations.length - first;
+  const lastN = Math.max(requestedLastN ?? 0, pendingSpan);
+
+  if (requestedLastN !== undefined && lastN !== requestedLastN) {
+    console.log(
+      dim(
+        `  --last ${requestedLastN} widened to ${lastN}: every pending migration is validated before it is applied`,
+      ),
+    );
+  }
+
+  await validateMigrationsWithSimulation(allMigrations, {
+    verbose: opts.verbose,
+    powerLevel,
+    lastN,
+    docsPerCollection,
+    stateRetentionRatio,
+  });
+}
+
 /** Everything `migrate` decides from the database's state, and writes to it. */
 async function applyPendingMigrations(
   db: Db,
@@ -532,18 +637,11 @@ async function applyPendingMigrations(
     readonly cliArgs: CliArgs;
     readonly opts: MigrateCommandOptions;
     readonly options: MigrateCommandOptions;
-    readonly docsPerCollection: number | undefined;
-    readonly stateRetentionRatio: number | undefined;
+    /** Every migration of the chain from this position on was simulated. */
+    readonly simulatedFrom: number;
   },
 ): Promise<void> {
-  const {
-    allMigrations,
-    cliArgs,
-    opts,
-    options,
-    docsPerCollection,
-    stateRetentionRatio,
-  } = context;
+  const { allMigrations, cliArgs, opts, options } = context;
   // A previous run that died with validators off is repaired first, and
   // said out loud, before anything else touches the database.
   if (!opts.dryRun) {
@@ -774,49 +872,12 @@ async function applyPendingMigrations(
     console.log();
   }
 
-  // STEP 1: Validate ALL pending migrations BEFORE applying any
-  const powerLevel = parseSimulationMode(opts.mode);
-  const requestedLastN = opts.last && opts.last > 0 ? opts.last : undefined;
-
-  // Only the pending migrations are simulated: the applied ones already
-  // passed this same validation when they were applied, and re-simulating
-  // the whole chain to apply its head cost minutes (25 migrations: 135 s
-  // for one pending). The window is seeded from the parent schemas of the
-  // first pending migration (`validateMigrationsWithSimulation`'s windowed
-  // path), and the schema consistency of the chain's LAST migration was
-  // checked above, unconditionally.
-  //
-  // Measured from the EARLIEST pending migration, not from their count:
-  // `getPendingMigrations` filters rather than slices, so a hole in the
-  // history (a migration applied out of order) would leave a pending
-  // migration outside a count-sized window. Deferred migrations (`--target`)
-  // stay inside it: they are pending, and they are still simulated before
-  // anything is written.
-  //
-  // `--last N` can only WIDEN the window (to re-validate applied ones too),
-  // never shrink it below what is about to be applied.
-  const pendingIds = new Set(pendingMigrations.map((m) => m.id));
-  const firstPendingIndex = allMigrations.findIndex((m) =>
-    pendingIds.has(m.id),
-  );
-  const pendingSpan = allMigrations.length - firstPendingIndex;
-  const lastN = Math.max(requestedLastN ?? 0, pendingSpan);
-
-  if (requestedLastN !== undefined && lastN !== requestedLastN) {
-    console.log(
-      dim(
-        `  --last ${requestedLastN} widened to ${lastN}: every pending migration is validated before it is applied`,
-      ),
-    );
+  // STEP 1: every pending migration was simulated before the lock was taken.
+  // The history may have changed since: one that was not is simulated first.
+  const firstPending = firstIndexOf(allMigrations, pendingMigrations);
+  if (firstPending < context.simulatedFrom) {
+    throw new SimulationOutdated(firstPending);
   }
-
-  await validateMigrationsWithSimulation(allMigrations, {
-    verbose: opts.verbose,
-    powerLevel,
-    lastN,
-    docsPerCollection,
-    stateRetentionRatio,
-  });
 
   // STEP 2: Check for irreversible or lossy migrations
   const migrationsWithIssues: Array<{

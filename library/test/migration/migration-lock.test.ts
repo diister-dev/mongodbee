@@ -1,6 +1,7 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { mkdir, writeFile } from "node:fs/promises";
 import process from "node:process";
+import type { Collection } from "mongodb";
 import { test } from "../+harness.ts";
 import { assert, assertEquals, assertRejects } from "../+assert.ts";
 import { TEST_URI, withDatabase } from "../+shared.ts";
@@ -13,6 +14,7 @@ import { runCheck } from "../../src/migration/cli/commands/check.ts";
 import { statusCommand } from "../../src/migration/cli/commands/status.ts";
 import {
   MIGRATION_LOCK_COLLECTION,
+  MigrationInterruptedError,
   MigrationLockedError,
   MigrationLockLostError,
   withMigrationLock,
@@ -42,6 +44,7 @@ interface Project {
 async function withPending(
   work: (project: Project) => Promise<void>,
   duringUp = "",
+  duringEveryUp = "",
 ): Promise<void> {
   await withTempDir(async (cwd) => {
     const name = `mongodbee_test_lock_${crypto.randomUUID().slice(0, 8)}`;
@@ -51,6 +54,7 @@ async function withPending(
 import * as v from "${SRC}schema.ts";
 import { migrationDefinition } from "${SRC}migration/definition.ts";
 ${parent ? `import parent from "./${parent}.ts";` : ""}
+const block = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 export default migrationDefinition(${JSON.stringify(id)}, ${JSON.stringify(id.split("@")[1])}, {
   parent: ${parent ? "parent" : "null"},
   schemas: { collections: { items: { _id: v.string(), n: v.number() } } },
@@ -84,7 +88,7 @@ export default migrationDefinition(${JSON.stringify(id)}, ${JSON.stringify(id.sp
         migration(
           TENFOLD,
           BASE,
-          `.collection("items").transform({ up: (doc) => { if (doc._id === "real:0") { ${duringUp} } return { ...doc, n: doc.n * 10 }; }, down: (doc) => ({ ...doc, n: doc.n / 10 }) }).end()`,
+          `.collection("items").transform({ up: (doc) => { if (doc._id === "real:0") { ${duringUp} } ${duringEveryUp} return { ...doc, n: doc.n * 10 }; }, down: (doc) => ({ ...doc, n: doc.n / 10 }) }).end()`,
         ),
       );
       await work({
@@ -108,6 +112,7 @@ async function appliedRecords(db: Db): Promise<string[]> {
 }
 
 const LEASE_MS = 1_500;
+const SHORT = { leaseMs: LEASE_MS };
 const RUN_ARGS = "Deno" in globalThis ? ["run", "-A", "--no-check"] : [];
 
 /** A `migrate` in a process of its own, with a short lease. */
@@ -172,21 +177,51 @@ for (const runs of [2, 5]) {
   });
 }
 
+const elsewhereOnly = (code: string) =>
+  `if (process.argv[1]?.includes("run-")) { process.stdout.write("AT WORK"); ${code} }`;
+
 test({
-  name: "migration lock: a killed run frees the database by itself, and the next one applies the migration",
+  name: "migration lock: a run waiting for one that dies in the middle of a migration refuses to go on; a later one goes on",
   timeout: 60_000,
   fn: async () => {
     await withPending(async ({ cwd, items }) => {
       const killed = await migrateElsewhere(cwd);
       await until(() => killed.output().includes("AT WORK"), "the first run");
+      const waiting = migrateCommand({ cwd, force: true, lock: SHORT });
+      await new Promise((resolve) => setTimeout(resolve, 500));
       killed.child.kill("SIGKILL");
       await killed.exited;
+      const error = await assertRejects(
+        () => waiting,
+        MigrationInterruptedError,
+      );
+      assertEquals(error.migration, TENFOLD);
       assertEquals(await items(), [1]);
-      const started = Date.now();
-      await migrateCommand({ cwd, force: true });
-      assert(Date.now() - started < 15_000);
+      await migrateCommand({ cwd, force: true, lock: SHORT });
       assertEquals(await items(), [10]);
-    }, `if (process.argv[1]?.includes("run-")) { process.getBuiltinModule("node:fs").writeSync(1, "AT WORK"); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0); }`);
+    }, elsewhereOnly("block(60_000);"));
+  },
+});
+
+test({
+  name: "migration lock: a run that wakes up after a waiting one refused to take over finishes the migration",
+  timeout: 60_000,
+  fn: async () => {
+    await withPending(async ({ db, cwd, items }) => {
+      const paused = await migrateElsewhere(cwd);
+      await until(() => paused.output().includes("AT WORK"), "the first run");
+      await assertRejects(
+        () => migrateCommand({ cwd, force: true, lock: SHORT }),
+        MigrationInterruptedError,
+      );
+      paused.child.kill("SIGCONT");
+      assertEquals(await paused.exited, 0);
+      assertEquals(await items(), [10]);
+      assertEquals(await appliedRecords(db), [
+        `applied ${BASE}`,
+        `applied ${TENFOLD}`,
+      ]);
+    }, elsewhereOnly(`process.kill(process.pid, "SIGSTOP");`));
   },
 });
 
@@ -197,17 +232,74 @@ test({
     await withPending(async ({ db, cwd, items }) => {
       const paused = await migrateElsewhere(cwd);
       await until(() => paused.output().includes("AT WORK"), "the first run");
-      await migrateCommand({ cwd, force: true });
+      await new Promise((resolve) => setTimeout(resolve, LEASE_MS * 1.5));
+      await migrateCommand({ cwd, force: true, lock: SHORT });
       assertEquals(await items(), [10]);
       paused.child.kill("SIGCONT");
       assertEquals(await paused.exited, 3);
-      assertEquals(paused.output().includes("lost the migration lock"), true);
+      assert(paused.output().includes("lost the migration lock"));
       assertEquals(await items(), [10]);
       assertEquals(await appliedRecords(db), [
         `applied ${BASE}`,
         `applied ${TENFOLD}`,
       ]);
-    }, `if (process.argv[1]?.includes("run-")) { process.getBuiltinModule("node:fs").writeSync(1, "AT WORK"); process.kill(process.pid, "SIGSTOP"); }`);
+    }, elsewhereOnly(`process.kill(process.pid, "SIGSTOP");`));
+  },
+});
+
+test({
+  name: "migration lock: a run nobody else wants the database of goes on, however long it was held up",
+  timeout: 60_000,
+  fn: async () => {
+    await withPending(
+      async ({ cwd, items }) => {
+        const slow = await migrateElsewhere(cwd);
+        assertEquals(await slow.exited, 0);
+        assertEquals(await items(), [10]);
+      },
+      elsewhereOnly(`block(${LEASE_MS * 2});`),
+    );
+  },
+});
+
+test({
+  name: "migration lock: slow transforms keep it alive for the run that waits",
+  timeout: 60_000,
+  fn: async () => {
+    await withPending(
+      async ({ cwd, items }) => {
+        const slow = await migrateElsewhere(cwd);
+        await until(() => slow.output().includes("AT WORK"), "the first run");
+        await migrateCommand({ cwd, force: true, lock: SHORT });
+        assertEquals(await slow.exited, 0);
+        assertEquals(await items(), [10]);
+      },
+      elsewhereOnly("globalThis.slow = true;"),
+      "if (globalThis.slow) block(120);",
+    );
+  },
+});
+
+test({
+  name: "migration lock: a simulation longer than the lease costs neither of two runs the lock",
+  timeout: 60_000,
+  fn: async () => {
+    await withPending(
+      async ({ cwd, items }) => {
+        const [first, second] = [
+          await migrateElsewhere(cwd),
+          await migrateElsewhere(cwd),
+        ];
+        assertEquals(
+          [await first.exited, await second.exited],
+          [0, 0],
+          first.output() + second.output(),
+        );
+        assertEquals(await items(), [10]);
+      },
+      "",
+      `if (process.argv[1]?.includes("run-") && !doc._id.startsWith("real:") && !globalThis.held) { globalThis.held = true; block(${LEASE_MS * 2}); }`,
+    );
   },
 });
 
@@ -271,41 +363,119 @@ test("migration lock: every command that writes gives up after its wait, naming 
   });
 });
 
-test("migration lock: the server refuses a write sent before the lease ran out and started after", async (t) => {
+const LATE_WRITES: ((locked: Db) => Promise<unknown>)[] = [
+  (locked) =>
+    locked.collection<Item>("items").updateMany({}, { $inc: { n: 1 } }),
+  (locked) => locked.collection<Item>("items").deleteMany({ _id: "b" }),
+  (locked) =>
+    locked
+      .collection<Item>("items")
+      .bulkWrite(
+        [{ updateOne: { filter: { _id: "a" }, update: { $inc: { n: 1 } } } }],
+        {
+          ordered: false,
+        },
+      ),
+];
+
+test("migration lock: a write that reaches the server after its lease is refused, then sent again under a new one", async (t) => {
   await withDatabase(t.name, async (db) => {
     const items = db.collection<Item>("items");
     await items.insertMany([
       { _id: "a", n: 1 },
       { _id: "b", n: 1 },
     ]);
-    const writes: ((locked: Db) => Promise<unknown>)[] = [
-      (locked: Db) =>
-        locked.collection<Item>("items").updateMany({}, { $inc: { n: 1 } }),
-      (locked: Db) => locked.collection<Item>("items").deleteMany({}),
-      (locked: Db) =>
-        locked.collection<Item>("items").bulkWrite(
-          [
-            {
-              updateOne: { filter: { _id: "a" }, update: { $inc: { n: 1 } } },
-            },
-          ],
-          { ordered: false },
-        ),
-    ];
-    for (const write of writes) {
-      await assertRejects(
-        () =>
-          withMigrationLock(slowToSend(db, 900), "migrate", write, {
-            leaseMs: 600,
-          }),
-        MigrationLockLostError,
-      );
+    for (const write of LATE_WRITES) {
+      await withMigrationLock(slowToSend(db, 900, 1), "migrate", write, {
+        leaseMs: 600,
+      });
     }
-    assertEquals(await items.find({}).sort({ _id: 1 }).toArray(), [
+    assertEquals(await items.find({}).toArray(), [{ _id: "a", n: 3 }]);
+  });
+});
+
+test("migration lock: a write that reaches the server after another run took over is refused for good", async (t) => {
+  await withDatabase(t.name, async (db) => {
+    const items = db.collection<Item>("items");
+    await items.insertMany([
       { _id: "a", n: 1 },
       { _id: "b", n: 1 },
     ]);
+    for (const write of LATE_WRITES) {
+      await assertRejects(
+        () =>
+          withMigrationLock(
+            slowToSend(db, 900, 1, () =>
+              db
+                .collection(MIGRATION_LOCK_COLLECTION)
+                .updateOne({}, [{ $set: { owner: "another run" } }]),
+            ),
+            "migrate",
+            write,
+            { leaseMs: 600 },
+          ),
+        MigrationLockLostError,
+      );
+      await db.collection(MIGRATION_LOCK_COLLECTION).deleteMany({});
+    }
+    assertEquals(await items.countDocuments({ n: 1 }), 2);
   });
+});
+
+test("migration lock: a dead run's database is only taken a third of a lease after the lease", async (t) => {
+  await withDatabase(t.name, async (db) => {
+    const leaseMs = 3_000;
+    const abandon = () =>
+      db.collection<{ _id: string }>(MIGRATION_LOCK_COLLECTION).updateOne(
+        { _id: "migration" },
+        [
+          {
+            $set: {
+              owner: "dead",
+              holder: { command: "migrate", host: "h", pid: 1, since: "$$NOW" },
+              expiresAt: "$$NOW",
+            },
+          },
+        ],
+        { upsert: true },
+      );
+    await abandon();
+    await assertRejects(
+      () =>
+        withMigrationLock(db, "migrate", async () => {}, {
+          leaseMs,
+          waitMs: 600,
+        }),
+      MigrationLockedError,
+    );
+    await abandon();
+    assertEquals(
+      await withMigrationLock(db, "migrate", async () => "ran", { leaseMs }),
+      "ran",
+    );
+  });
+});
+
+test({
+  name: "migration lock: a server that never confirms the lock's writes does not hang the run",
+  timeout: 60_000,
+  fn: async (t) => {
+    await withDatabase(t.name, async (db) => {
+      const silent = withCollection(db, MIGRATION_LOCK_COLLECTION, (locks) => {
+        const updateOne = locks.updateOne.bind(locks);
+        Reflect.set(locks, "updateOne", (...args: unknown[]) => {
+          Reflect.apply(updateOne, locks, args);
+          return new Promise(() => {});
+        });
+      });
+      assertEquals(
+        await withMigrationLock(silent, "migrate", async () => "ran"),
+        "ran",
+      );
+      const held = await db.collection(MIGRATION_LOCK_COLLECTION).findOne({});
+      assertEquals(Object.keys(held ?? {}), ["_id"]);
+    });
+  },
 });
 
 test("migration lock: a run that fails releases only once its other writes have landed", async (t) => {
@@ -352,8 +522,12 @@ test("migration lock: a long write under a lease that is renewed goes through", 
   });
 });
 
-/** `db`, whose writes to `items` leave `ms` after they were decided. */
-function slowToSend(db: Db, ms: number): Db {
+/** `db`, where `alter` edits the handle of one collection. */
+function withCollection(
+  db: Db,
+  altered: string,
+  alter: (collection: Collection) => void,
+): Db {
   return new Proxy(db, {
     get(target, property) {
       const value = Reflect.get(target, property, target);
@@ -362,16 +536,31 @@ function slowToSend(db: Db, ms: number): Db {
       }
       return (name: string, options?: object) => {
         const collection = target.collection(name, options);
-        if (name !== "items") return collection;
-        for (const method of ["updateMany", "deleteMany", "bulkWrite"]) {
-          const original = Reflect.get(collection, method).bind(collection);
-          Reflect.set(collection, method, async (...args: unknown[]) => {
-            await new Promise((resolve) => setTimeout(resolve, ms));
-            return await Reflect.apply(original, collection, args);
-          });
-        }
+        if (name === altered) alter(collection);
         return collection;
       };
     },
+  });
+}
+
+/** `db`, whose first writes to `items` leave `ms` after they were decided. */
+function slowToSend(
+  db: Db,
+  ms: number,
+  times = Number.POSITIVE_INFINITY,
+  meanwhile: () => Promise<unknown> = async () => {},
+): Db {
+  let sent = 0;
+  return withCollection(db, "items", (collection) => {
+    for (const method of ["updateMany", "deleteMany", "bulkWrite"]) {
+      const original = Reflect.get(collection, method).bind(collection);
+      Reflect.set(collection, method, async (...args: unknown[]) => {
+        if (sent++ < times) {
+          await meanwhile();
+          await new Promise((resolve) => setTimeout(resolve, ms));
+        }
+        return await Reflect.apply(original, collection, args);
+      });
+    }
   });
 }

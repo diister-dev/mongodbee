@@ -14,7 +14,11 @@ import * as m from "mongodb";
 import type { Db } from "../../mongodb.ts";
 import { PRIMARY } from "../../read-preference.ts";
 import { decodeOptions } from "../../request-context.ts";
-import { checkTransactionEnabled, getSessionContext } from "../../session.ts";
+import {
+  checkTransactionEnabled,
+  getSessionContext,
+  type WithSessionOptions,
+} from "../../session.ts";
 import {
   isRetryableTransactionFailure,
   isWriteConflictError,
@@ -29,12 +33,28 @@ const CONTENTION_BUDGET_MS = 120_000;
 /** After this many refusals in a row, a document is locked before it is read. */
 const ATTEMPTS_BEFORE_LOCK = 20;
 
+/** Its writes are as durable as the ones around them, and like them do not
+ *  wait for a member of the replica set that is down: the history record that
+ *  follows them is what the deployment confirms. */
+const ONE_DOCUMENT: WithSessionOptions = {
+  readConcern: { level: "local" },
+  writeConcern: { w: 1 },
+};
+
 /** Written to lock a document, in a transaction that replaces it whole. */
 const LOCK_FIELD = "__mongodbee_lock__";
 
 /** A guarded write carries the document twice in one statement, which MongoDB
  *  limits to 16 MB. */
 const GUARDED_BYTES_LIMIT = 15 * 1024 * 1024;
+
+/** The most a page holds, whatever its number of documents. */
+const PAGE_BYTES = 16 * 1024 * 1024;
+
+/** A bulk stays below what the driver sends as one command (16 MB), so that
+ *  the server starts it whole or not at all. */
+const BULK_BYTES = 8 * 1024 * 1024;
+const BULK_STATEMENTS = 250;
 
 /** Statements of one bulk run one after the other; those of a page touch
  *  different documents, so several bulks run at once. */
@@ -69,6 +89,10 @@ function exactly(bytes: Uint8Array): Doc {
   });
 }
 
+function keyOf(_id: unknown): string {
+  return m.BSON.EJSON.stringify({ _id }, { relaxed: false });
+}
+
 export function digestOf({ bytes }: Snapshot): string {
   return createHash("sha1").update(bytes).digest("base64");
 }
@@ -81,42 +105,70 @@ function unchangedSince(snapshot: Snapshot): m.Document {
   return { $eq: ["$$ROOT", { $literal: exactly(snapshot.bytes) }] };
 }
 
-/** The error of the write, when it is not the guard refusing it, must not be
- *  read as "changed since": it is thrown. */
-function staleIndexes(error: unknown): number[] {
+type Refusal = { readonly index: number; readonly duplicate?: Error };
+
+/** The statements the guard refused, and those a unique index did. Any other
+ *  error is thrown: it must not be read as "changed since". */
+function refusalsOf(error: unknown): Refusal[] {
   if (!(error instanceof m.MongoBulkWriteError)) throw error;
-  const errors = Array.isArray(error.writeErrors)
-    ? error.writeErrors
-    : [error.writeErrors];
-  const refused = errors.filter(
-    ({ code, errmsg }) =>
-      code === CONVERSION_FAILURE && errmsg?.includes(STALE),
-  );
-  if (
-    errors.length === 0 ||
-    refused.length < errors.length ||
-    error.result.getWriteConcernError()
-  ) {
-    throw errors.find((candidate) => !refused.includes(candidate)) ?? error;
-  }
-  return refused.map(({ index }) => index);
+  const errors = [error.writeErrors].flat();
+  if (errors.length === 0 || error.result.getWriteConcernError()) throw error;
+  return errors.map(({ code, errmsg, index }) => {
+    if (code === CONVERSION_FAILURE && errmsg?.includes(STALE)) {
+      return { index };
+    }
+    if (code === DUPLICATE_KEY) return { index, duplicate: error };
+    throw error;
+  });
 }
 
-/** Runs `work` on slices of `items` at once, waiting for all of them before a
- *  failure is thrown so that no write outlives the migration. */
-async function inParallelSlices<T, R>(
-  items: readonly T[],
-  work: (slice: readonly T[]) => Promise<readonly R[]>,
+interface Sized {
+  readonly bytes: number;
+}
+
+/** `items` in order, cut into bulks. */
+function inBulks<T extends Sized>(items: readonly T[]): T[][] {
+  const bulks: T[][] = [];
+  let bytes = 0;
+  for (const item of items) {
+    const current = bulks.at(-1);
+    if (
+      current === undefined ||
+      current.length === BULK_STATEMENTS ||
+      bytes + item.bytes > BULK_BYTES
+    ) {
+      bulks.push([item]);
+      bytes = item.bytes;
+    } else {
+      current.push(item);
+      bytes += item.bytes;
+    }
+  }
+  return bulks;
+}
+
+/** Runs `work` on every bulk, `lanes` at a time, and starts no other one once
+ *  a bulk has failed; those already running are waited for. */
+async function runBulks<T, R>(
+  bulks: readonly T[],
+  lanes: number,
+  work: (bulk: T) => Promise<readonly R[]>,
 ): Promise<R[]> {
-  const size = Math.ceil(items.length / PARALLEL_BULKS);
-  const slices = Array.from({ length: PARALLEL_BULKS }, (_, i) =>
-    items.slice(i * size, (i + 1) * size),
-  ).filter((slice) => slice.length > 0);
-  const outcomes = await Promise.allSettled(slices.map(work));
-  return outcomes.flatMap((outcome) => {
-    if (outcome.status === "rejected") throw outcome.reason;
-    return outcome.value;
-  });
+  const results: R[] = [];
+  let next = 0;
+  let failure: { readonly error: unknown } | undefined;
+  const lane = async () => {
+    while (next < bulks.length && !failure) {
+      try {
+        results.push(...(await work(bulks[next++])));
+      } catch (error) {
+        failure ??= { error };
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: lanes }, lane));
+  if (failure) throw failure.error;
+  return results;
 }
 
 /** What `replaceOne` treats apart from a pipeline update: a `$` field at the
@@ -191,7 +243,7 @@ export function createUnchangedWrites(db: Db): UnchangedWrites {
     const { _id } = exactly(bytes);
     return {
       id: _id,
-      key: m.BSON.EJSON.stringify({ _id }, { relaxed: false }),
+      key: keyOf(_id),
       bytes,
       document: m.BSON.deserialize(bytes, decodeOptions(collection, {})),
     };
@@ -222,7 +274,7 @@ export function createUnchangedWrites(db: Db): UnchangedWrites {
     const deadline = Date.now() + CONTENTION_BUDGET_MS;
     while (true) {
       try {
-        return await withSession(work);
+        return await withSession(work, ONE_DOCUMENT);
       } catch (error) {
         const code = (error as { code?: unknown } | null)?.code;
         if (code === OPERATION_NOT_SUPPORTED_IN_TRANSACTION) {
@@ -266,14 +318,96 @@ export function createUnchangedWrites(db: Db): UnchangedWrites {
     filter: m.Document,
     limit: number,
   ): Promise<Snapshot[]> {
-    const found = await collection
+    const cursor = collection
       .find(filter, { raw: true })
       .sort({ _id: 1 })
-      .limit(limit)
-      .toArray();
-    return found.map((bytes) =>
-      snapshotOf(collection, bytes as unknown as Uint8Array),
-    );
+      .limit(limit);
+    const page: Snapshot[] = [];
+    let bytes = 0;
+    try {
+      for await (const found of cursor) {
+        const document = found as unknown as Uint8Array;
+        page.push(snapshotOf(collection, document));
+        bytes += document.length;
+        if (bytes >= PAGE_BYTES) break;
+      }
+    } finally {
+      await cursor.close();
+    }
+    return page;
+  }
+
+  /** Whether the order of the writes matters: a value one document gives up
+   *  may be the one the next takes. */
+  async function hasUniqueIndex(collection: Raw): Promise<boolean> {
+    const indexes = await collection.listIndexes().toArray();
+    return indexes.some(({ name, unique }) => unique && name !== "_id_");
+  }
+
+  type Guarded = Replacement & Sized;
+  type Refused = {
+    readonly snapshot: Snapshot;
+    readonly duplicate?: unknown;
+  };
+
+  async function replaceGuarded(
+    collection: Raw,
+    bulk: readonly Guarded[],
+  ): Promise<Refused[]> {
+    const operations = bulk.map(({ snapshot, document }) => ({
+      updateOne: {
+        filter: { _id: snapshot.id } as Doc,
+        update: [
+          {
+            $replaceWith: {
+              $cond: [
+                unchangedSince(snapshot),
+                { $literal: document },
+                // Read from the document, so that it fails when it is
+                // reached and not while the pipeline is parsed.
+                { $toInt: { $concat: [STALE, { $type: "$_id" }] } },
+              ],
+            },
+          },
+        ],
+      },
+    }));
+    try {
+      await collection.bulkWrite(operations, { ordered: false });
+      return [];
+    } catch (error) {
+      return refusalsOf(error).map(({ index, duplicate }) => ({
+        snapshot: bulk[index].snapshot,
+        duplicate,
+      }));
+    }
+  }
+
+  async function replaceAlone(
+    collection: Raw,
+    { snapshot, document }: Replacement,
+  ): Promise<Refused[]> {
+    const lock = locked.get(snapshot.key);
+    if (lock) {
+      lock.written = true;
+      await collection.replaceOne({ _id: snapshot.id } as Doc, document, {
+        session: lock.session,
+      });
+      return [];
+    }
+    try {
+      const written = await writeAlone(collection, snapshot, (session) =>
+        collection.replaceOne({ _id: snapshot.id } as Doc, document, {
+          session,
+        }),
+      );
+      return written ? [] : [{ snapshot }];
+    } catch (error) {
+      if ((error as { code?: unknown } | null)?.code !== DUPLICATE_KEY) {
+        throw error;
+      }
+      return [{ snapshot, duplicate: error }];
+    }
   }
 
   async function replace(
@@ -281,62 +415,59 @@ export function createUnchangedWrites(db: Db): UnchangedWrites {
     replacements: readonly Replacement[],
   ): Promise<Snapshot[]> {
     const collated = await hasCollation(collection);
-    const guarded: Replacement[] = [];
-    const changed: Snapshot[] = [];
-    for (const replacement of replacements) {
-      const { snapshot, document } = replacement;
-      const lock = locked.get(snapshot.key);
-      if (lock) {
-        lock.written = true;
-        await collection.replaceOne({ _id: snapshot.id } as Doc, document, {
-          session: lock.session,
-        });
-        continue;
-      }
-      const size = snapshot.bytes.length + m.BSON.calculateObjectSize(document);
-      if (
-        !collated &&
-        !incomparable.has(snapshot.key) &&
-        size <= GUARDED_BYTES_LIMIT &&
-        !needsReplaceOne(document)
-      ) {
-        guarded.push(replacement);
-        continue;
-      }
-      const written = await writeAlone(collection, snapshot, (session) =>
-        collection.replaceOne({ _id: snapshot.id } as Doc, document, {
-          session,
-        }),
-      );
-      if (!written) changed.push(snapshot);
+    const sized = replacements.map(
+      (replacement): Guarded & { alone: boolean } => {
+        const { snapshot, document } = replacement;
+        const bytes =
+          snapshot.bytes.length + m.BSON.calculateObjectSize(document);
+        return {
+          ...replacement,
+          bytes,
+          alone:
+            collated ||
+            locked.has(snapshot.key) ||
+            incomparable.has(snapshot.key) ||
+            bytes > GUARDED_BYTES_LIMIT ||
+            needsReplaceOne(document),
+        };
+      },
+    );
+    const inOrder =
+      replacements.length > 1 && (await hasUniqueIndex(collection));
+    // In the order of the page, a document written alone ends the bulk before.
+    const bulks = inOrder
+      ? sized
+          .reduce<(typeof sized)[]>((runs, item) => {
+            const run = runs.at(-1);
+            if (run === undefined || item.alone || run[0].alone) {
+              runs.push([item]);
+            } else {
+              run.push(item);
+            }
+            return runs;
+          }, [])
+          .flatMap(inBulks)
+      : [
+          ...inBulks(sized.filter(({ alone }) => !alone)),
+          ...sized.filter(({ alone }) => alone).map((item) => [item]),
+        ];
+    const refused = await runBulks(
+      bulks,
+      inOrder ? 1 : PARALLEL_BULKS,
+      async (bulk) =>
+        bulk[0].alone
+          ? await replaceAlone(collection, bulk[0])
+          : await replaceGuarded(collection, bulk),
+    );
+    // A value may still be held by a document that changed and comes back
+    // later: with one of those, the duplicates are tried again after it.
+    if (refused.length > 0 && refused.every(({ duplicate }) => duplicate)) {
+      throw refused[0].duplicate;
     }
-    const stale = await inParallelSlices(guarded, async (slice) => {
-      const operations = slice.map(({ snapshot, document }) => ({
-        updateOne: {
-          filter: { _id: snapshot.id } as Doc,
-          update: [
-            {
-              $replaceWith: {
-                $cond: [
-                  unchangedSince(snapshot),
-                  { $literal: document },
-                  // Read from the document, so that it fails when it is
-                  // reached and not while the pipeline is parsed.
-                  { $toInt: { $concat: [STALE, { $type: "$_id" }] } },
-                ],
-              },
-            },
-          ],
-        },
-      }));
-      try {
-        await collection.bulkWrite(operations, { ordered: false });
-        return [];
-      } catch (error) {
-        return staleIndexes(error).map((index) => slice[index].snapshot);
-      }
-    });
-    return [...changed, ...stale];
+    const again = new Set(refused.map(({ snapshot }) => snapshot));
+    return replacements
+      .map(({ snapshot }) => snapshot)
+      .filter((snapshot) => again.has(snapshot));
   }
 
   async function remove(
@@ -345,7 +476,7 @@ export function createUnchangedWrites(db: Db): UnchangedWrites {
   ): Promise<Snapshot[]> {
     const collated = await hasCollation(collection);
     const changed: Snapshot[] = [];
-    const guarded: Snapshot[] = [];
+    const guarded: { snapshot: Snapshot; bytes: number }[] = [];
     for (const snapshot of snapshots) {
       const lock = locked.get(snapshot.key);
       if (lock) {
@@ -355,12 +486,13 @@ export function createUnchangedWrites(db: Db): UnchangedWrites {
         });
         continue;
       }
+      const bytes = snapshot.bytes.length;
       if (
         !collated &&
         !incomparable.has(snapshot.key) &&
-        snapshot.bytes.length <= GUARDED_BYTES_LIMIT
+        bytes <= GUARDED_BYTES_LIMIT
       ) {
-        guarded.push(snapshot);
+        guarded.push({ snapshot, bytes });
         continue;
       }
       const removed = await writeAlone(collection, snapshot, (session) =>
@@ -368,24 +500,41 @@ export function createUnchangedWrites(db: Db): UnchangedWrites {
       );
       if (!removed) changed.push(snapshot);
     }
-    const stale = await inParallelSlices(guarded, async (slice) => {
-      const { deletedCount } = await collection.bulkWrite(
-        slice.map((snapshot) => ({
-          deleteOne: {
-            filter: {
-              _id: snapshot.id,
-              $expr: unchangedSince(snapshot),
-            } as Doc,
-          },
-        })),
-        { ordered: false },
-      );
-      if (deletedCount === slice.length) return [];
-      const ids = slice.map(({ id }) => id);
-      const left = await read(collection, { _id: { $in: ids } }, slice.length);
-      const keys = new Set(left.map(({ key }) => key));
-      return slice.filter(({ key }) => keys.has(key));
-    });
+    const stale = await runBulks(
+      inBulks(guarded),
+      PARALLEL_BULKS,
+      async (bulk) => {
+        const { deletedCount } = await collection.bulkWrite(
+          bulk.map(({ snapshot }) => ({
+            deleteOne: {
+              filter: {
+                _id: snapshot.id,
+                $expr: unchangedSince(snapshot),
+              } as Doc,
+            },
+          })),
+          { ordered: false },
+        );
+        if (deletedCount === bulk.length) return [];
+        const left = await collection
+          .find(
+            { _id: { $in: bulk.map(({ snapshot }) => snapshot.id) } } as Doc,
+            {
+              projection: { _id: 1 },
+              raw: true,
+            },
+          )
+          .toArray();
+        const keys = new Set(
+          left.map((found) =>
+            keyOf(exactly(found as unknown as Uint8Array)._id),
+          ),
+        );
+        return bulk
+          .map(({ snapshot }) => snapshot)
+          .filter(({ key }) => keys.has(key));
+      },
+    );
     return [...changed, ...stale];
   }
 

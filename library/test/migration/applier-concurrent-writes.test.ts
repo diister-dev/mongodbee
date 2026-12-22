@@ -1,6 +1,6 @@
 import * as m from "mongodb";
 import { test } from "../+harness.ts";
-import { assertEquals, assertRejects } from "../+assert.ts";
+import { assert, assertEquals, assertRejects } from "../+assert.ts";
 import { TEST_URI, withDatabase } from "../+shared.ts";
 import { type Db, MongoClient } from "../../src/mongodb.ts";
 import { createMongodbApplier } from "../../src/migration/appliers/mongodb.ts";
@@ -39,7 +39,7 @@ function withWriterBefore(
   db: Db,
   collectionName: string,
   method: "bulkWrite" | "replaceOne",
-  write: (calls: number) => Promise<void>,
+  write: (calls: number, operations: unknown) => Promise<void>,
 ): Db {
   let calls = 0;
   return new Proxy(db, {
@@ -54,7 +54,7 @@ function withWriterBefore(
         const original = Reflect.get(collection, method).bind(collection);
         Reflect.set(collection, method, async (...args: unknown[]) => {
           calls++;
-          await write(calls);
+          await write(calls, args[0]);
           return await Reflect.apply(original, collection, args);
         });
         return collection;
@@ -464,3 +464,83 @@ for (const refused of [false, true]) {
     });
   });
 }
+
+const SHIFTED: MigrationRule = {
+  type: "transform_collection",
+  collectionName: "rows",
+  schema: {},
+  up: (doc) => ({ ...doc, pos: Number(doc.pos) - 1 }),
+  down: (doc) => doc,
+};
+
+for (const busy of [false, true]) {
+  test(`transform: values handed from one document to the next pass a unique index${busy ? ", even when one of them changes meanwhile" : ""}`, async (t) => {
+    await withDatabase(t.name, async (db) => {
+      const rows = db.collection<{ _id: number; pos: number; note?: string }>(
+        "rows",
+      );
+      await rows.insertMany(
+        Array.from({ length: 1000 }, (_, i) => ({ _id: i, pos: i + 1 })),
+      );
+      await rows.createIndex({ pos: 1 }, { unique: true });
+      const contended = withWriterBeforeBulkWrite(db, "rows", async (n) => {
+        if (busy && n === 1) {
+          await rows.updateOne({ _id: 100 }, { $set: { note: "kept" } });
+        }
+      });
+      await applier(contended, 1000).applyOperation(SHIFTED);
+      assertEquals(
+        (await rows.find({}).sort({ _id: 1 }).toArray()).every(
+          ({ _id, pos }) => pos === _id,
+        ),
+        true,
+      );
+      assertEquals(await rows.countDocuments({ note: "kept" }), busy ? 1 : 0);
+    });
+  });
+}
+
+test("transform: a page and a bulk are bounded by their size, not only by their number of documents", async (t) => {
+  await withDatabase(t.name, async (db) => {
+    const files = db.collection<{ _id: number; n: number; body: string }>(
+      "files",
+    );
+    for (let i = 0; i < 40; i += 10) {
+      await files.insertMany(
+        Array.from({ length: 10 }, (_, j) => ({
+          _id: i + j,
+          n: 1,
+          body: "x".repeat(1024 * 1024),
+        })),
+      );
+    }
+    let read = 0;
+    const largest = { page: 0, bulk: 0 };
+    const seen = withWriterBefore(
+      db,
+      "files",
+      "bulkWrite",
+      async (_calls, operations) => {
+        largest.bulk = Math.max(
+          largest.bulk,
+          m.BSON.calculateObjectSize({ operations }),
+        );
+        largest.page = Math.max(largest.page, read);
+        read = 0;
+      },
+    );
+    await applier(seen, 1000).applyOperation({
+      type: "transform_collection",
+      collectionName: "files",
+      schema: {},
+      up: (doc) => {
+        read++;
+        return { ...doc, n: 2 };
+      },
+      down: (doc) => doc,
+    });
+    assertEquals(await files.countDocuments({ n: 2 }), 40);
+    assert(largest.page <= 16, `${largest.page} documents in a page`);
+    assert(largest.bulk < 16 * 1024 * 1024, `${largest.bulk} bytes in a bulk`);
+  });
+});

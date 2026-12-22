@@ -8,6 +8,7 @@
  * @module
  */
 
+import { setImmediate } from "node:timers/promises";
 import type { Collection, Document } from "mongodb";
 import type { Db } from "../../mongodb.ts";
 import type {
@@ -79,6 +80,7 @@ import {
   type Snapshot,
 } from "./unchanged-writes.ts";
 import { createLogger } from "../../utils/logger.ts";
+import { keepMigrationLock, recordApplying } from "../migration-lock.ts";
 import { applyComputed } from "../../computed-apply.ts";
 import {
   clearValidatorSuspension,
@@ -91,6 +93,9 @@ import {
 } from "../computed-operation.ts";
 
 const log = createLogger("migration-applier");
+
+/** The longest the transforms of a page hold the event loop. */
+const YIELD_AFTER_MS = 50;
 
 const NOTHING_REFUSED: ReadonlySet<string> = new Set();
 
@@ -1270,7 +1275,14 @@ export function createMongodbApplier(
         lookups,
         fetchLookup,
       );
-      return snapshots.flatMap((snapshot, i) => {
+      const replacements: Replacement[] = [];
+      let since = performance.now();
+      for (const [i, snapshot] of snapshots.entries()) {
+        if (performance.now() - since > YIELD_AFTER_MS) {
+          await setImmediate();
+          await keepMigrationLock(db);
+          since = performance.now();
+        }
         // Read before `up` or `down` runs: a transform may edit the document
         // it is given, its `_id` included.
         const id = String(snapshot.document._id);
@@ -1278,7 +1290,7 @@ export function createMongodbApplier(
           const { found, error } = looked[i];
           if (error) throw error;
           const document = transformer(snapshot.document, found);
-          return [{ snapshot, document }];
+          replacements.push({ snapshot, document });
         } catch (error) {
           if (opts.strictValidation) {
             throw new Error(
@@ -1288,9 +1300,9 @@ export function createMongodbApplier(
             );
           }
           log.warn(`Skipping document ${id} due to transform error:`, error);
-          return [];
         }
-      });
+      }
+      return replacements;
     };
     let lastId: unknown;
     while (true) {
@@ -3264,6 +3276,11 @@ export function createMongodbApplier(
     instance: string,
     operations: readonly MigrationRule[],
   ): Promise<void> {
+    await recordApplying(db, {
+      migration: migration.id,
+      direction: "up",
+      instance,
+    });
     const levels = await enforcedAmong([instance]);
     if (levels.size > 0) {
       await recordValidatorSuspension(db, {
@@ -3337,6 +3354,10 @@ export function createMongodbApplier(
             `Rollback aborted before any changes were made.`,
         );
       }
+    }
+
+    if (operations.length > 0) {
+      await recordApplying(db, { migration: migration.id, direction });
     }
 
     // Determine target schemas based on direction

@@ -79,7 +79,7 @@ async function catchUpMigration(
     );
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    console.log(red(`    ✗ Failed: ${message}`));
+    console.error(red(`    ✗ Failed: ${message}`));
     await record("failed", message);
     throw new Error(`Catch-up failed for ${instance}: ${message}`, {
       cause: error,
