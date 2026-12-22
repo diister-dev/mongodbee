@@ -25,6 +25,7 @@ export interface RequestReadStats {
 const MEMOIZED_ROWS_LIMIT = 100;
 
 interface RequestState extends RequestScope {
+  readonly parent: RequestState | undefined;
   reads: Map<string, Promise<RawRead | undefined>> | undefined;
   stats: RequestReadStats;
 }
@@ -122,10 +123,11 @@ export function requestReadStats(): RequestReadStats | undefined {
 }
 
 export function invalidateReads(): void {
-  const state = requestState.get();
-  if (!state?.reads || state.reads.size === 0) return;
-  state.reads.clear();
-  state.stats.invalidations++;
+  for (let state = requestState.get(); state; state = state.parent) {
+    if (!state.reads || state.reads.size === 0) continue;
+    state.reads.clear();
+    state.stats.invalidations++;
+  }
 }
 
 export function isReadOperation(operationName: string): boolean {
