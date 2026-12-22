@@ -461,6 +461,56 @@ the first one. The schema consistency of the chain's last migration against
 never shrink it below the pending ones. `--docs` and `--retention` tune the
 simulation exactly as they do for `check`.
 
+### One run at a time
+
+`migrate`, `rollback`, `sync` and `baseline` take a lock on the database before
+they read its history, and hold it until they end. A second run waits, then
+reads the history the first one left: started together, several replicas or
+Kubernetes jobs end with one applying the migrations and the others finding
+nothing to do.
+
+- **Waiting**: 5 minutes by default, `--lock-timeout <seconds>` to change it
+  (`0` fails at once; `lock: { waitMs }` for programmatic callers). A run that
+  gives up applies nothing and names who holds the lock: command, host, pid,
+  since when. A migration longer than the wait fails the others: give them a
+  longer timeout, or let the orchestrator restart them.
+- **A run that dies** frees the database by itself, 40 seconds after it was last
+  heard of. There is nothing to delete. The next run says that the previous one
+  stopped without releasing: if it died while applying a migration, that
+  migration runs again from its first operation, so check its data first.
+- **A run that freezes** (a suspended machine, a stopped container) and wakes up
+  after another took over stops before its next write
+  (`MigrationLockLostError`). Updates and deletes also carry the expiry they
+  were sent under, and the server refuses to start one after it. Three things
+  remain: a command the server had already started, if it lasts more than 10
+  seconds past the expiry; an insert, an upsert or a schema command (index,
+  validator, rename, drop) sent in the instant between the check and a freeze;
+  and a primary elected with a clock more than 10 seconds ahead.
+- **Where**: one document in `__dbee_migration_lock__`, whose dates are all the
+  server's. No schema has to declare it, and it stays, empty of any holder,
+  between runs. The account needs nothing more than for the history.
+- **Commands that only read** (`status`, `check`, `history`, `migrate
+  --dry-run`) never take it. `seed` and `extract` do not either: they only write
+  into a database that holds no migration history.
+- **An older MongoDBee ignores the lock**: until every place that runs
+  `migrate` has this version, keep running one at a time.
+
+A program that drives `createMongodbApplier` itself wraps, in one
+`withMigrationLock`, the reading of what is applied and the applying, and works
+on the `Db` it is given:
+
+```typescript
+import { createMongodbApplier, withMigrationLock } from "@diister/mongodbee/migration";
+
+await withMigrationLock(db, "deploy", async (locked) => {
+  if (await alreadyApplied(locked, migration.id)) return;
+  await createMongodbApplier(locked, migration).applyMigration(operations, "up");
+});
+```
+
+`applyMigration` alone takes no lock: its caller decided what to apply before
+calling it, so two of them would only apply it twice in turn.
+
 ### A migration extended after it was applied
 
 The history records the operations each migration ran, in order, with its
@@ -474,8 +524,8 @@ files that received one more, is compared with that record:
   it: roll back down to it first. Each record only lands if the list still
   holds what the run read, so a second `migrate` recording the same
   migration at the same time stops with an error instead of recording twice.
-  Two concurrent `migrate` runs are still not prevented from running the
-  same operations: run one at a time.
+  Two runs at once never get there: see
+  [One run at a time](#one-run-at-a-time).
 - **An operation left in flight**: before each added operation runs, its
   record notes it in flight (`inFlight`: position, signature, label); the
   note is replaced by the recorded step once it has run. A run that stops in

@@ -57,6 +57,11 @@ import {
 } from "../../steps.ts";
 import type { Db } from "../../../mongodb.ts";
 import { catchUpInstances } from "../utils/catch-up.ts";
+import {
+  type MigrationLockOptions,
+  migrationLockOptions,
+  withMigrationLock,
+} from "../../migration-lock.ts";
 import type { MigrationDefinition } from "../../types.ts";
 
 type Extension = {
@@ -354,6 +359,8 @@ export interface MigrateCommandOptions {
    * simulation, 0 to 1. Same rules as `check --retention`.
    */
   retention?: number;
+  /** How long to wait for another run, and how long this one may go silent. */
+  lock?: MigrationLockOptions;
   /** Connection string overriding the configured one (programmatic callers). */
   connectionUri?: string;
   /** Database name overriding the configured one (programmatic callers). */
@@ -487,140 +494,117 @@ export async function migrateCommand(
     console.log(green("  ✓ Schema consistency validated"));
     console.log();
 
-    // A previous run that died with validators off is repaired first, and
-    // said out loud, before anything else touches the database.
-    if (!opts.dryRun) {
-      await repairSuspendedValidators(db, allMigrations);
-    }
-
-    // Get applied migrations
-    const appliedIds = await getAppliedMigrationIds(db);
-    console.log(dim(`Applied migrations: ${appliedIds.length}`));
-
-    await resolveInFlight(
-      db,
-      await appliedMigrationSteps(db, allMigrations),
-      acceptDriftIds(options.recordInFlight ?? cliArgs["record-in-flight"]),
-      acceptDriftIds(options.rerunInFlight ?? cliArgs["rerun-in-flight"]),
-      opts.dryRun,
-    );
-    const appliedSteps = await appliedMigrationSteps(db, allMigrations);
-    const acceptDriftList = acceptDriftIds(
-      options.acceptDrift ?? cliArgs["accept-drift"],
-    );
-    const plan = planSteps(appliedSteps, acceptDriftList);
-    const extensions = plan.extensions;
-    await recordUnrecordedSteps(db, appliedSteps, opts.dryRun);
-    await acceptDrift(db, plan, acceptDriftList, opts.dryRun);
-
-    const appliedStepCount = new Map(
-      extensions.map((extension) => [
-        extension.migration.id,
-        extension.applied,
-      ]),
-    );
-    const pendingIdsBeforeExtensions = new Set(
-      getPendingMigrations(allMigrations, appliedIds).map((m) => m.id),
-    );
-    let pendingMigrations = allMigrations.filter(
-      (m) => pendingIdsBeforeExtensions.has(m.id) || appliedStepCount.has(m.id),
-    );
-
-    // `--target` stops the run part-way through the pending chain. Only ever a
-    // PREFIX of it: applying a migration while an earlier one stays pending
-    // would leave the database in a state that matches no point of the chain,
-    // and nothing downstream could describe where it stands. Validation is
-    // deliberately left untouched, so the deferred migrations are still
-    // simulated before anything is written.
-    let deferredCount = 0;
-    if (opts.target) {
-      const target = resolveMigrationRef(allMigrations, opts.target);
-      const targetIndex = pendingMigrations.findIndex(
-        (m) => m.id === target.id,
-      );
-      if (targetIndex === -1) {
-        throw new Error(
-          `Migration ${target.id} (${target.name}) is not pending, it is already applied. ` +
-            `Nothing to do for --target ${opts.target}.`,
-        );
-      }
-      deferredCount = pendingMigrations.length - (targetIndex + 1);
-      pendingMigrations = pendingMigrations.slice(0, targetIndex + 1);
-    }
-
-    if (pendingMigrations.length === 0) {
-      console.log(green("✓ No pending migrations. Database is up to date."));
-
-      // Even if no pending migrations, check for instances needing catch-up
-      console.log();
-      console.log(
-        bold(blue("🔍 Checking for multi-model instances needing catch-up...")),
-      );
-      const catchUpSummary = await detectInstancesNeedingCatchUp(
-        db,
+    const run = (target: Db) =>
+      applyPendingMigrations(target, {
         allMigrations,
-      );
-
-      if (catchUpSummary.totalInstances > 0) {
-        console.log(
-          yellow(
-            `⚠  Found ${catchUpSummary.totalInstances} instance(s) needing catch-up`,
-          ),
-        );
-        console.log();
-
-        // Display details
-        for (const [modelType, instances] of catchUpSummary.instancesByModel) {
-          console.log(yellow(`  Model type: ${modelType}`));
-          for (const instance of instances) {
-            console.log(yellow(`    • ${instance.collectionName}`));
-            console.log(
-              dim(
-                `      Missing ${instance.missingMigrationIds.length} migration(s)`,
-              ),
-            );
-            if (instance.isOrphaned) {
-              console.log(
-                dim(`      Status: Orphaned (no migration tracking)`),
-              );
-            }
-          }
-        }
-        console.log();
-
-        // Execute catch-up if auto-sync or force
-        if (opts.autoSync || opts.force) {
-          console.log(bold(blue("\n📦 Catching up multi-model instances...")));
-          console.log();
-
-          await catchUpInstances(db, allMigrations, catchUpSummary);
-
-          console.log(green(`✓ All instances caught up successfully`));
-        } else {
-          console.log(
-            yellow(
-              "  Run 'mongodbee migrate --auto-sync' to catch up these instances",
-            ),
-          );
-        }
-      } else {
-        console.log(green("  ✓ All multi-model instances are up to date"));
-      }
-
-      return;
-    }
-
-    console.log(yellow(`⚡ Pending migrations: ${pendingMigrations.length}`));
-    if (deferredCount > 0) {
-      console.log(
-        dim(
-          `  --target ${opts.target}: ${deferredCount} later migration(s) stay pending`,
-        ),
+        cliArgs,
+        opts,
+        options,
+        docsPerCollection,
+        stateRetentionRatio,
+      });
+    if (options.dryRun || opts.dryRun) {
+      await run(db);
+    } else {
+      await withMigrationLock(
+        db,
+        "migrate",
+        run,
+        migrationLockOptions(options),
       );
     }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.error(red(bold("Error:")), message);
+    throw error;
+  } finally {
+    if (client) {
+      await client.close(true);
+    }
+  }
+}
+
+/** Everything `migrate` decides from the database's state, and writes to it. */
+async function applyPendingMigrations(
+  db: Db,
+  context: {
+    readonly allMigrations: MigrationDefinition[];
+    readonly cliArgs: CliArgs;
+    readonly opts: MigrateCommandOptions;
+    readonly options: MigrateCommandOptions;
+    readonly docsPerCollection: number | undefined;
+    readonly stateRetentionRatio: number | undefined;
+  },
+): Promise<void> {
+  const {
+    allMigrations,
+    cliArgs,
+    opts,
+    options,
+    docsPerCollection,
+    stateRetentionRatio,
+  } = context;
+  // A previous run that died with validators off is repaired first, and
+  // said out loud, before anything else touches the database.
+  if (!opts.dryRun) {
+    await repairSuspendedValidators(db, allMigrations);
+  }
+
+  // Get applied migrations
+  const appliedIds = await getAppliedMigrationIds(db);
+  console.log(dim(`Applied migrations: ${appliedIds.length}`));
+
+  await resolveInFlight(
+    db,
+    await appliedMigrationSteps(db, allMigrations),
+    acceptDriftIds(options.recordInFlight ?? cliArgs["record-in-flight"]),
+    acceptDriftIds(options.rerunInFlight ?? cliArgs["rerun-in-flight"]),
+    opts.dryRun,
+  );
+  const appliedSteps = await appliedMigrationSteps(db, allMigrations);
+  const acceptDriftList = acceptDriftIds(
+    options.acceptDrift ?? cliArgs["accept-drift"],
+  );
+  const plan = planSteps(appliedSteps, acceptDriftList);
+  const extensions = plan.extensions;
+  await recordUnrecordedSteps(db, appliedSteps, opts.dryRun);
+  await acceptDrift(db, plan, acceptDriftList, opts.dryRun);
+
+  const appliedStepCount = new Map(
+    extensions.map((extension) => [extension.migration.id, extension.applied]),
+  );
+  const pendingIdsBeforeExtensions = new Set(
+    getPendingMigrations(allMigrations, appliedIds).map((m) => m.id),
+  );
+  let pendingMigrations = allMigrations.filter(
+    (m) => pendingIdsBeforeExtensions.has(m.id) || appliedStepCount.has(m.id),
+  );
+
+  // `--target` stops the run part-way through the pending chain. Only ever a
+  // PREFIX of it: applying a migration while an earlier one stays pending
+  // would leave the database in a state that matches no point of the chain,
+  // and nothing downstream could describe where it stands. Validation is
+  // deliberately left untouched, so the deferred migrations are still
+  // simulated before anything is written.
+  let deferredCount = 0;
+  if (opts.target) {
+    const target = resolveMigrationRef(allMigrations, opts.target);
+    const targetIndex = pendingMigrations.findIndex((m) => m.id === target.id);
+    if (targetIndex === -1) {
+      throw new Error(
+        `Migration ${target.id} (${target.name}) is not pending, it is already applied. ` +
+          `Nothing to do for --target ${opts.target}.`,
+      );
+    }
+    deferredCount = pendingMigrations.length - (targetIndex + 1);
+    pendingMigrations = pendingMigrations.slice(0, targetIndex + 1);
+  }
+
+  if (pendingMigrations.length === 0) {
+    console.log(green("✓ No pending migrations. Database is up to date."));
+
+    // Even if no pending migrations, check for instances needing catch-up
     console.log();
-
-    // STEP 0: Check for multi-model instances needing catch-up
     console.log(
       bold(blue("🔍 Checking for multi-model instances needing catch-up...")),
     );
@@ -632,87 +616,122 @@ export async function migrateCommand(
     if (catchUpSummary.totalInstances > 0) {
       console.log(
         yellow(
-          `\n⚠  Found ${catchUpSummary.totalInstances} instance(s) needing catch-up:`,
+          `⚠  Found ${catchUpSummary.totalInstances} instance(s) needing catch-up`,
         ),
       );
       console.log();
 
       // Display details
       for (const [modelType, instances] of catchUpSummary.instancesByModel) {
-        console.log(yellow(`  Model type: ${bold(modelType)}`));
+        console.log(yellow(`  Model type: ${modelType}`));
         for (const instance of instances) {
           console.log(yellow(`    • ${instance.collectionName}`));
           console.log(
             dim(
-              `      Missing: ${instance.missingMigrationIds.length} migration(s)`,
+              `      Missing ${instance.missingMigrationIds.length} migration(s)`,
             ),
           );
           if (instance.isOrphaned) {
-            console.log(
-              red(
-                `      ⚠ Orphaned (no migration tracking - will receive ALL migrations)`,
-              ),
-            );
+            console.log(dim(`      Status: Orphaned (no migration tracking)`));
           }
         }
       }
-
-      console.log();
-      console.log(
-        dim(
-          `  Total catch-up operations: ${catchUpSummary.totalMissingMigrations}`,
-        ),
-      );
       console.log();
 
-      // Ask for confirmation unless --auto-sync or --force
-      if (!opts.autoSync && !opts.force) {
-        const confirmed = await confirm(
-          "Do you want to catch up these instances before applying new migrations?",
-          { skipFlag: "--auto-sync (or --force)" },
-        );
-
-        if (!confirmed) {
-          console.log(
-            yellow(
-              "Catch-up cancelled. Continuing with pending migrations only...",
-            ),
-          );
-          console.log(
-            dim(
-              "  Warning: Skipped instances may have schema inconsistencies!",
-            ),
-          );
-          console.log();
-        } else {
-          // Apply catch-up
-          console.log(bold(blue("\n📦 Catching up multi-model instances...")));
-          console.log();
-
-          await catchUpInstances(db, allMigrations, catchUpSummary);
-
-          console.log(
-            green(
-              `✓ Caught up ${catchUpSummary.totalInstances} instance(s) successfully`,
-            ),
-          );
-          console.log();
-        }
-      } else {
-        // Auto-sync enabled or force flag - apply catch-up automatically
-        if (opts.autoSync) {
-          console.log(
-            dim("  --auto-sync flag detected, catching up automatically..."),
-          );
-        } else {
-          console.log(
-            dim("  --force flag detected, catching up automatically..."),
-          );
-        }
+      // Execute catch-up if auto-sync or force
+      if (opts.autoSync || opts.force) {
+        console.log(bold(blue("\n📦 Catching up multi-model instances...")));
         console.log();
 
-        // Apply catch-up (same code as in the confirmed block)
-        console.log(bold(blue("📦 Catching up multi-model instances...")));
+        await catchUpInstances(db, allMigrations, catchUpSummary);
+
+        console.log(green(`✓ All instances caught up successfully`));
+      } else {
+        console.log(
+          yellow(
+            "  Run 'mongodbee migrate --auto-sync' to catch up these instances",
+          ),
+        );
+      }
+    } else {
+      console.log(green("  ✓ All multi-model instances are up to date"));
+    }
+
+    return;
+  }
+
+  console.log(yellow(`⚡ Pending migrations: ${pendingMigrations.length}`));
+  if (deferredCount > 0) {
+    console.log(
+      dim(
+        `  --target ${opts.target}: ${deferredCount} later migration(s) stay pending`,
+      ),
+    );
+  }
+  console.log();
+
+  // STEP 0: Check for multi-model instances needing catch-up
+  console.log(
+    bold(blue("🔍 Checking for multi-model instances needing catch-up...")),
+  );
+  const catchUpSummary = await detectInstancesNeedingCatchUp(db, allMigrations);
+
+  if (catchUpSummary.totalInstances > 0) {
+    console.log(
+      yellow(
+        `\n⚠  Found ${catchUpSummary.totalInstances} instance(s) needing catch-up:`,
+      ),
+    );
+    console.log();
+
+    // Display details
+    for (const [modelType, instances] of catchUpSummary.instancesByModel) {
+      console.log(yellow(`  Model type: ${bold(modelType)}`));
+      for (const instance of instances) {
+        console.log(yellow(`    • ${instance.collectionName}`));
+        console.log(
+          dim(
+            `      Missing: ${instance.missingMigrationIds.length} migration(s)`,
+          ),
+        );
+        if (instance.isOrphaned) {
+          console.log(
+            red(
+              `      ⚠ Orphaned (no migration tracking - will receive ALL migrations)`,
+            ),
+          );
+        }
+      }
+    }
+
+    console.log();
+    console.log(
+      dim(
+        `  Total catch-up operations: ${catchUpSummary.totalMissingMigrations}`,
+      ),
+    );
+    console.log();
+
+    // Ask for confirmation unless --auto-sync or --force
+    if (!opts.autoSync && !opts.force) {
+      const confirmed = await confirm(
+        "Do you want to catch up these instances before applying new migrations?",
+        { skipFlag: "--auto-sync (or --force)" },
+      );
+
+      if (!confirmed) {
+        console.log(
+          yellow(
+            "Catch-up cancelled. Continuing with pending migrations only...",
+          ),
+        );
+        console.log(
+          dim("  Warning: Skipped instances may have schema inconsistencies!"),
+        );
+        console.log();
+      } else {
+        // Apply catch-up
+        console.log(bold(blue("\n📦 Catching up multi-model instances...")));
         console.log();
 
         await catchUpInstances(db, allMigrations, catchUpSummary);
@@ -725,320 +744,335 @@ export async function migrateCommand(
         console.log();
       }
     } else {
-      console.log(green("  ✓ All multi-model instances are up to date"));
-      console.log();
-    }
-
-    // STEP 1: Validate ALL pending migrations BEFORE applying any
-    const powerLevel = parseSimulationMode(opts.mode);
-    const requestedLastN = opts.last && opts.last > 0 ? opts.last : undefined;
-
-    // Only the pending migrations are simulated: the applied ones already
-    // passed this same validation when they were applied, and re-simulating
-    // the whole chain to apply its head cost minutes (25 migrations: 135 s
-    // for one pending). The window is seeded from the parent schemas of the
-    // first pending migration (`validateMigrationsWithSimulation`'s windowed
-    // path), and the schema consistency of the chain's LAST migration was
-    // checked above, unconditionally.
-    //
-    // Measured from the EARLIEST pending migration, not from their count:
-    // `getPendingMigrations` filters rather than slices, so a hole in the
-    // history (a migration applied out of order) would leave a pending
-    // migration outside a count-sized window. Deferred migrations (`--target`)
-    // stay inside it: they are pending, and they are still simulated before
-    // anything is written.
-    //
-    // `--last N` can only WIDEN the window (to re-validate applied ones too),
-    // never shrink it below what is about to be applied.
-    const pendingIds = new Set(pendingMigrations.map((m) => m.id));
-    const firstPendingIndex = allMigrations.findIndex((m) =>
-      pendingIds.has(m.id),
-    );
-    const pendingSpan = allMigrations.length - firstPendingIndex;
-    const lastN = Math.max(requestedLastN ?? 0, pendingSpan);
-
-    if (requestedLastN !== undefined && lastN !== requestedLastN) {
-      console.log(
-        dim(
-          `  --last ${requestedLastN} widened to ${lastN}: every pending migration is validated before it is applied`,
-        ),
-      );
-    }
-
-    await validateMigrationsWithSimulation(allMigrations, {
-      verbose: opts.verbose,
-      powerLevel,
-      lastN,
-      docsPerCollection,
-      stateRetentionRatio,
-    });
-
-    // STEP 2: Check for irreversible or lossy migrations
-    const migrationsWithIssues: Array<{
-      migration: (typeof pendingMigrations)[0];
-      irreversible: boolean;
-      lossyTransforms: string[];
-    }> = [];
-
-    for (const migration of pendingMigrations) {
-      const builder = migrationBuilder({
-        schemas: migration.schemas,
-        parentSchemas: migration.parent?.schemas,
-      });
-      const state = migration.migrate(builder);
-
-      const isIrreversible = state.hasProperty("irreversible");
-      const isLossy = state.hasProperty("lossy");
-      const lossyTransforms = isLossy
-        ? state.operations
-            .filter((op) => {
-              if (op.type === "create_collection") return true;
-              if (op.type === "create_multicollection") return true;
-              if (op.type === "create_multimodel_instance") return true;
-              if (op.type === "create_scoped_multicollection") return true;
-              if (op.type === "create_timeseries_collection") return true;
-              if (op.type === "update_indexes") return true;
-              if (op.type === "rename_collection" && op.lossy) return true;
-              if (op.type === "flow" && op.lossy) return true;
-              if (op.type === "flow_to_scope" && op.lossy) return true;
-              if (
-                (op.type === "transform_collection" ||
-                  op.type === "transform_multicollection_type" ||
-                  op.type === "transform_multimodel_instance_type" ||
-                  op.type === "transform_multimodel_instances_type" ||
-                  op.type === "transform_scoped_multicollection_type") &&
-                op.lossy
-              ) {
-                return true;
-              }
-              return false;
-            })
-            .map((op) => {
-              if (op.type === "create_collection") {
-                return `Create collection: ${op.collectionName}`;
-              } else if (op.type === "create_multicollection") {
-                return `Create multi-collection: ${op.collectionName}`;
-              } else if (op.type === "create_multimodel_instance") {
-                return `Create multi-model instance: ${op.collectionName}`;
-              } else if (op.type === "create_scoped_multicollection") {
-                return `Create scoped multi-collection: ${op.collectionName}`;
-              } else if (op.type === "create_timeseries_collection") {
-                return `Create time series collection: ${op.collectionName}`;
-              } else if (op.type === "update_indexes") {
-                return `Update indexes: ${op.collectionName}`;
-              } else if (op.type === "rename_collection") {
-                return `Rename collection: ${op.from} → ${op.to} (drops existing "${op.to}")`;
-              } else if (op.type === "flow") {
-                return `Flow documents into: ${op.into.collection}`;
-              } else if (op.type === "flow_to_scope") {
-                return `Flow documents into scoped collection: ${op.into.collection}`;
-              } else if (op.type === "transform_collection") {
-                return `Transform collection: ${op.collectionName}`;
-              } else if (op.type === "transform_multicollection_type") {
-                return `Transform multi-collection type: ${op.collectionName}.${op.documentType}`;
-              } else if (op.type === "transform_multimodel_instance_type") {
-                return `Transform multi-model instance type: ${op.collectionName}.${op.documentType}`;
-              } else if (op.type === "transform_multimodel_instances_type") {
-                return `Transform multi-model instances type: ${op.modelType}.${op.documentType}`;
-              } else if (op.type === "transform_scoped_multicollection_type") {
-                return `Transform scoped multi-collection type: ${op.collectionName}.${op.documentType}`;
-              } else if (op.type === "seed_scoped_multicollection_type") {
-                return `Seed scoped multi-collection type: ${op.collectionName}.${op.documentType}`;
-              }
-              return "";
-            })
-        : [];
-
-      if (isIrreversible || isLossy) {
-        migrationsWithIssues.push({
-          migration,
-          irreversible: isIrreversible,
-          lossyTransforms,
-        });
-      }
-    }
-
-    // Separate irreversible from lossy
-    const irreversibleMigrations = migrationsWithIssues.filter(
-      (m) => m.irreversible,
-    );
-    const lossyOnlyMigrations = migrationsWithIssues.filter(
-      (m) => !m.irreversible && m.lossyTransforms.length > 0,
-    );
-
-    // Show irreversible warnings and require confirmation
-    if (irreversibleMigrations.length > 0 && !options.force) {
-      console.log(
-        red(
-          "⚠  WARNING: Some migrations are IRREVERSIBLE (cannot be rolled back):",
-        ),
-      );
-      console.log();
-
-      for (const issue of irreversibleMigrations) {
-        console.log(red(`  • ${issue.migration.name}`));
-      }
-
-      console.log();
-
-      const confirmed = await confirm(
-        "Do you want to proceed with these irreversible migrations?",
-      );
-
-      if (!confirmed) {
-        console.log(yellow("Migration cancelled."));
-        console.log(dim("  Tip: Use --force to skip this confirmation"));
-        return;
-      }
-
-      console.log();
-    }
-
-    // Show lossy warnings (informational only, no confirmation needed for migrate)
-    if (lossyOnlyMigrations.length > 0) {
-      console.log(
-        yellow(
-          "ℹ  Note: Some migrations are LOSSY (rollback will result in data loss):",
-        ),
-      );
-      console.log();
-
-      for (const issue of lossyOnlyMigrations) {
-        console.log(yellow(`  ${issue.migration.name}:`));
-        for (const op of issue.lossyTransforms) {
-          console.log(yellow(`    - ${op}`));
-        }
-      }
-
-      console.log();
-    }
-
-    // STEP 3: Apply each pending migration
-    console.log(bold(blue("📝 Applying migrations...")));
-    console.log();
-
-    for (const migration of pendingMigrations) {
-      console.log(
-        bold(`Applying: ${blue(migration.name)} ${dim(`(${migration.id})`)}`),
-      );
-
-      if (options.dryRun) {
-        console.log(dim("  [DRY RUN] Skipping actual execution"));
-        continue;
-      }
-
-      try {
-        const startTime = Date.now();
-
-        // Execute migration on real database
-        const builder = migrationBuilder({ schemas: migration.schemas });
-        const migrator = migration.migrate(builder);
-        const alreadyApplied = appliedStepCount.get(migration.id) ?? 0;
-        const operations = migrator.operations.slice(alreadyApplied);
-
-        if (alreadyApplied > 0) {
-          console.log(
-            yellow(
-              `  Applied earlier with ${alreadyApplied} operation(s); running the ${operations.length} added since: ` +
-                operations.map(operationLabel).join(", "),
-            ),
-          );
-        }
-
-        if (options.verbose) {
-          console.log(dim(`  📦 Operations: ${operations.length}`));
-        }
-
-        console.log(dim("  📝 Executing operations..."));
-
-        // Live progress for long-running operations (transform/flow/...). The
-        // applier emits onProgress events; the reporter draws an in-place line.
-        const progress = createProgressReporter({
-          enabled: options.progress ?? process.stdout.isTTY,
-        });
-
-        // Create applier with migration context
-        const migrationApplier = createMongodbApplier(db, migration, {
-          currentMigrationId: migration.id,
-          onProgress: progress.onProgress,
-        });
-
-        // Apply all operations and synchronize schemas. `finally` closes the
-        // progress line so a success/error log starts on a clean row.
-        try {
-          const addedSteps = stepsOf(operations);
-          let recorded = alreadyApplied;
-          await migrationApplier.applyMigration(
-            operations,
-            "up",
-            alreadyApplied > 0
-              ? {
-                  beforeOperation: async () => {
-                    await markStepInFlight(
-                      db,
-                      migration.id,
-                      recorded,
-                      addedSteps[recorded - alreadyApplied],
-                    );
-                  },
-                  afterOperation: async () => {
-                    await appendAppliedStep(
-                      db,
-                      migration.id,
-                      recorded,
-                      addedSteps[recorded - alreadyApplied],
-                    );
-                    recorded++;
-                  },
-                }
-              : {},
-          );
-        } finally {
-          progress.finish();
-        }
-
-        const duration = Date.now() - startTime;
-
-        // Mark as applied
-        await markMigrationAsApplied(
-          db,
-          migration.id,
-          migration.name,
-          duration,
-          stepsOf(migrator.operations),
-        );
-
+      // Auto-sync enabled or force flag - apply catch-up automatically
+      if (opts.autoSync) {
         console.log(
-          green(`  ✓ Applied successfully ${dim(`(${duration}ms)`)}`),
+          dim("  --auto-sync flag detected, catching up automatically..."),
         );
-      } catch (error) {
-        console.error(error);
-        const errorMessage =
-          error instanceof Error ? error.message : String(error);
-        console.error(red(`  ✗ Failed: ${errorMessage}`));
-
-        // Mark as failed
-        await markMigrationAsFailed(
-          db,
-          migration.id,
-          migration.name,
-          errorMessage,
+      } else {
+        console.log(
+          dim("  --force flag detected, catching up automatically..."),
         );
-
-        throw new Error(`Migration ${migration.name} failed: ${errorMessage}`);
       }
+      console.log();
 
+      // Apply catch-up (same code as in the confirmed block)
+      console.log(bold(blue("📦 Catching up multi-model instances...")));
+      console.log();
+
+      await catchUpInstances(db, allMigrations, catchUpSummary);
+
+      console.log(
+        green(
+          `✓ Caught up ${catchUpSummary.totalInstances} instance(s) successfully`,
+        ),
+      );
       console.log();
     }
+  } else {
+    console.log(green("  ✓ All multi-model instances are up to date"));
+    console.log();
+  }
 
-    console.log(green(bold("✓ All migrations applied successfully!")));
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    console.error(red(bold("Error:")), message);
-    throw error;
-  } finally {
-    if (client) {
-      await client.close(true);
+  // STEP 1: Validate ALL pending migrations BEFORE applying any
+  const powerLevel = parseSimulationMode(opts.mode);
+  const requestedLastN = opts.last && opts.last > 0 ? opts.last : undefined;
+
+  // Only the pending migrations are simulated: the applied ones already
+  // passed this same validation when they were applied, and re-simulating
+  // the whole chain to apply its head cost minutes (25 migrations: 135 s
+  // for one pending). The window is seeded from the parent schemas of the
+  // first pending migration (`validateMigrationsWithSimulation`'s windowed
+  // path), and the schema consistency of the chain's LAST migration was
+  // checked above, unconditionally.
+  //
+  // Measured from the EARLIEST pending migration, not from their count:
+  // `getPendingMigrations` filters rather than slices, so a hole in the
+  // history (a migration applied out of order) would leave a pending
+  // migration outside a count-sized window. Deferred migrations (`--target`)
+  // stay inside it: they are pending, and they are still simulated before
+  // anything is written.
+  //
+  // `--last N` can only WIDEN the window (to re-validate applied ones too),
+  // never shrink it below what is about to be applied.
+  const pendingIds = new Set(pendingMigrations.map((m) => m.id));
+  const firstPendingIndex = allMigrations.findIndex((m) =>
+    pendingIds.has(m.id),
+  );
+  const pendingSpan = allMigrations.length - firstPendingIndex;
+  const lastN = Math.max(requestedLastN ?? 0, pendingSpan);
+
+  if (requestedLastN !== undefined && lastN !== requestedLastN) {
+    console.log(
+      dim(
+        `  --last ${requestedLastN} widened to ${lastN}: every pending migration is validated before it is applied`,
+      ),
+    );
+  }
+
+  await validateMigrationsWithSimulation(allMigrations, {
+    verbose: opts.verbose,
+    powerLevel,
+    lastN,
+    docsPerCollection,
+    stateRetentionRatio,
+  });
+
+  // STEP 2: Check for irreversible or lossy migrations
+  const migrationsWithIssues: Array<{
+    migration: (typeof pendingMigrations)[0];
+    irreversible: boolean;
+    lossyTransforms: string[];
+  }> = [];
+
+  for (const migration of pendingMigrations) {
+    const builder = migrationBuilder({
+      schemas: migration.schemas,
+      parentSchemas: migration.parent?.schemas,
+    });
+    const state = migration.migrate(builder);
+
+    const isIrreversible = state.hasProperty("irreversible");
+    const isLossy = state.hasProperty("lossy");
+    const lossyTransforms = isLossy
+      ? state.operations
+          .filter((op) => {
+            if (op.type === "create_collection") return true;
+            if (op.type === "create_multicollection") return true;
+            if (op.type === "create_multimodel_instance") return true;
+            if (op.type === "create_scoped_multicollection") return true;
+            if (op.type === "create_timeseries_collection") return true;
+            if (op.type === "update_indexes") return true;
+            if (op.type === "rename_collection" && op.lossy) return true;
+            if (op.type === "flow" && op.lossy) return true;
+            if (op.type === "flow_to_scope" && op.lossy) return true;
+            if (
+              (op.type === "transform_collection" ||
+                op.type === "transform_multicollection_type" ||
+                op.type === "transform_multimodel_instance_type" ||
+                op.type === "transform_multimodel_instances_type" ||
+                op.type === "transform_scoped_multicollection_type") &&
+              op.lossy
+            ) {
+              return true;
+            }
+            return false;
+          })
+          .map((op) => {
+            if (op.type === "create_collection") {
+              return `Create collection: ${op.collectionName}`;
+            } else if (op.type === "create_multicollection") {
+              return `Create multi-collection: ${op.collectionName}`;
+            } else if (op.type === "create_multimodel_instance") {
+              return `Create multi-model instance: ${op.collectionName}`;
+            } else if (op.type === "create_scoped_multicollection") {
+              return `Create scoped multi-collection: ${op.collectionName}`;
+            } else if (op.type === "create_timeseries_collection") {
+              return `Create time series collection: ${op.collectionName}`;
+            } else if (op.type === "update_indexes") {
+              return `Update indexes: ${op.collectionName}`;
+            } else if (op.type === "rename_collection") {
+              return `Rename collection: ${op.from} → ${op.to} (drops existing "${op.to}")`;
+            } else if (op.type === "flow") {
+              return `Flow documents into: ${op.into.collection}`;
+            } else if (op.type === "flow_to_scope") {
+              return `Flow documents into scoped collection: ${op.into.collection}`;
+            } else if (op.type === "transform_collection") {
+              return `Transform collection: ${op.collectionName}`;
+            } else if (op.type === "transform_multicollection_type") {
+              return `Transform multi-collection type: ${op.collectionName}.${op.documentType}`;
+            } else if (op.type === "transform_multimodel_instance_type") {
+              return `Transform multi-model instance type: ${op.collectionName}.${op.documentType}`;
+            } else if (op.type === "transform_multimodel_instances_type") {
+              return `Transform multi-model instances type: ${op.modelType}.${op.documentType}`;
+            } else if (op.type === "transform_scoped_multicollection_type") {
+              return `Transform scoped multi-collection type: ${op.collectionName}.${op.documentType}`;
+            } else if (op.type === "seed_scoped_multicollection_type") {
+              return `Seed scoped multi-collection type: ${op.collectionName}.${op.documentType}`;
+            }
+            return "";
+          })
+      : [];
+
+    if (isIrreversible || isLossy) {
+      migrationsWithIssues.push({
+        migration,
+        irreversible: isIrreversible,
+        lossyTransforms,
+      });
     }
   }
+
+  // Separate irreversible from lossy
+  const irreversibleMigrations = migrationsWithIssues.filter(
+    (m) => m.irreversible,
+  );
+  const lossyOnlyMigrations = migrationsWithIssues.filter(
+    (m) => !m.irreversible && m.lossyTransforms.length > 0,
+  );
+
+  // Show irreversible warnings and require confirmation
+  if (irreversibleMigrations.length > 0 && !options.force) {
+    console.log(
+      red(
+        "⚠  WARNING: Some migrations are IRREVERSIBLE (cannot be rolled back):",
+      ),
+    );
+    console.log();
+
+    for (const issue of irreversibleMigrations) {
+      console.log(red(`  • ${issue.migration.name}`));
+    }
+
+    console.log();
+
+    const confirmed = await confirm(
+      "Do you want to proceed with these irreversible migrations?",
+    );
+
+    if (!confirmed) {
+      console.log(yellow("Migration cancelled."));
+      console.log(dim("  Tip: Use --force to skip this confirmation"));
+      return;
+    }
+
+    console.log();
+  }
+
+  // Show lossy warnings (informational only, no confirmation needed for migrate)
+  if (lossyOnlyMigrations.length > 0) {
+    console.log(
+      yellow(
+        "ℹ  Note: Some migrations are LOSSY (rollback will result in data loss):",
+      ),
+    );
+    console.log();
+
+    for (const issue of lossyOnlyMigrations) {
+      console.log(yellow(`  ${issue.migration.name}:`));
+      for (const op of issue.lossyTransforms) {
+        console.log(yellow(`    - ${op}`));
+      }
+    }
+
+    console.log();
+  }
+
+  // STEP 3: Apply each pending migration
+  console.log(bold(blue("📝 Applying migrations...")));
+  console.log();
+
+  for (const migration of pendingMigrations) {
+    console.log(
+      bold(`Applying: ${blue(migration.name)} ${dim(`(${migration.id})`)}`),
+    );
+
+    if (options.dryRun) {
+      console.log(dim("  [DRY RUN] Skipping actual execution"));
+      continue;
+    }
+
+    try {
+      const startTime = Date.now();
+
+      // Execute migration on real database
+      const builder = migrationBuilder({ schemas: migration.schemas });
+      const migrator = migration.migrate(builder);
+      const alreadyApplied = appliedStepCount.get(migration.id) ?? 0;
+      const operations = migrator.operations.slice(alreadyApplied);
+
+      if (alreadyApplied > 0) {
+        console.log(
+          yellow(
+            `  Applied earlier with ${alreadyApplied} operation(s); running the ${operations.length} added since: ` +
+              operations.map(operationLabel).join(", "),
+          ),
+        );
+      }
+
+      if (options.verbose) {
+        console.log(dim(`  📦 Operations: ${operations.length}`));
+      }
+
+      console.log(dim("  📝 Executing operations..."));
+
+      // Live progress for long-running operations (transform/flow/...). The
+      // applier emits onProgress events; the reporter draws an in-place line.
+      const progress = createProgressReporter({
+        enabled: options.progress ?? process.stdout.isTTY,
+      });
+
+      // Create applier with migration context
+      const migrationApplier = createMongodbApplier(db, migration, {
+        currentMigrationId: migration.id,
+        onProgress: progress.onProgress,
+      });
+
+      // Apply all operations and synchronize schemas. `finally` closes the
+      // progress line so a success/error log starts on a clean row.
+      try {
+        const addedSteps = stepsOf(operations);
+        let recorded = alreadyApplied;
+        await migrationApplier.applyMigration(
+          operations,
+          "up",
+          alreadyApplied > 0
+            ? {
+                beforeOperation: async () => {
+                  await markStepInFlight(
+                    db,
+                    migration.id,
+                    recorded,
+                    addedSteps[recorded - alreadyApplied],
+                  );
+                },
+                afterOperation: async () => {
+                  await appendAppliedStep(
+                    db,
+                    migration.id,
+                    recorded,
+                    addedSteps[recorded - alreadyApplied],
+                  );
+                  recorded++;
+                },
+              }
+            : {},
+        );
+      } finally {
+        progress.finish();
+      }
+
+      const duration = Date.now() - startTime;
+
+      // Mark as applied
+      await markMigrationAsApplied(
+        db,
+        migration.id,
+        migration.name,
+        duration,
+        stepsOf(migrator.operations),
+      );
+
+      console.log(green(`  ✓ Applied successfully ${dim(`(${duration}ms)`)}`));
+    } catch (error) {
+      console.error(error);
+      const errorMessage =
+        error instanceof Error ? error.message : String(error);
+      console.error(red(`  ✗ Failed: ${errorMessage}`));
+
+      // Mark as failed
+      await markMigrationAsFailed(
+        db,
+        migration.id,
+        migration.name,
+        errorMessage,
+      );
+
+      throw new Error(`Migration ${migration.name} failed: ${errorMessage}`);
+    }
+
+    console.log();
+  }
+
+  console.log(green(bold("✓ All migrations applied successfully!")));
 }
