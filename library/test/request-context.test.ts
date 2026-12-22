@@ -536,3 +536,27 @@ test("request context: a bulk builder and a drop make the next read reload", asy
     );
   });
 });
+
+test("request context: two clients on databases of the same name never share their reads", async () => {
+  await withCountedDatabase(async (db) => {
+    const people = await collection(db, "people", { name: v.string() });
+    const id = await people.insertOne({ name: "Ada" });
+    const other = new MongoClient(TEST_URI);
+    try {
+      const elsewhere = await collection(other.db(db.databaseName), "people", {
+        name: v.string(),
+      });
+      await withRequestContext(
+        async () => {
+          await people.getById(id);
+          await elsewhere.getById(id);
+          assertEquals(requestReadStats()?.loaded, 2);
+          assertEquals(requestReadStats()?.reused, 0);
+        },
+        { memoizeReads: true },
+      );
+    } finally {
+      await other.close();
+    }
+  });
+});

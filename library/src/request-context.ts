@@ -31,8 +31,20 @@ interface RequestState extends RequestScope {
 }
 
 interface ReadTarget {
+  readonly db: { readonly client: object };
   readonly dbName: string;
   readonly collectionName: string;
+}
+
+const clientNumbers = new WeakMap<object, number>();
+let clientsSeen = 0;
+
+function clientNumber(client: object): number {
+  const known = clientNumbers.get(client);
+  if (known !== undefined) return known;
+  clientsSeen++;
+  clientNumbers.set(client, clientsSeen);
+  return clientsSeen;
 }
 
 const READ_OPERATIONS: ReadonlySet<string> = new Set([
@@ -189,7 +201,7 @@ function readKey(
   args: readonly unknown[],
 ): string | undefined {
   try {
-    return `${target.dbName}.${target.collectionName}\u0000${operation}\u0000${keyPart(
+    return `${clientNumber(target.db.client)}.${target.dbName}.${target.collectionName}\u0000${operation}\u0000${keyPart(
       [currentReadPreference()?.toJSON() ?? null, ...args],
     )}`;
   } catch {
