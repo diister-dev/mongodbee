@@ -41,6 +41,19 @@ function hasErrorLabel(error: unknown, label: string): boolean {
 }
 
 /**
+ * Whether the server itself answered that the probe transaction cannot run.
+ * An unreachable server or a primary election says nothing about transactions.
+ */
+function refusesTransactions(error: unknown): boolean {
+  return (
+    error instanceof m.MongoServerError &&
+    !error.hasErrorLabel("TransientTransactionError") &&
+    !error.hasErrorLabel("UnknownTransactionCommitResult") &&
+    !error.hasErrorLabel("RetryableWriteError")
+  );
+}
+
+/**
  * The transaction options: primary, snapshot reads and majority writes by
  * default. The client's read preference (e.g. `primaryPreferred` in the URI)
  * never leaks into the transaction, where the driver would reject it.
@@ -94,6 +107,7 @@ async function commitWithRetry(
  * @param mongoClient - MongoDB client instance
  * @param mongoDb - MongoDB database instance
  * @returns A promise that resolves to true if transactions are enabled, false otherwise
+ * @throws The probe's error when the server could not be asked; nothing is cached then
  * @internal
  */
 export async function checkTransactionEnabled(
@@ -156,8 +170,9 @@ export async function checkTransactionEnabled(
       await session.commitTransaction();
       transactionSupportCache.set(mongoClient, true);
       return true;
-    } catch (_) {
-      await session.abortTransaction();
+    } catch (probeError) {
+      if (session.inTransaction()) await session.abortTransaction();
+      if (!refusesTransactions(probeError)) throw probeError;
       transactionSupportCache.set(mongoClient, false);
       return false;
     } finally {
@@ -303,7 +318,10 @@ export function createSessionContext(mongoClient: MongoClient): {
       transactionsEnabledPromise = checkTransactionEnabled(
         mongoClient,
         mongoClient.db(),
-      );
+      ).catch((error) => {
+        transactionsEnabledPromise = undefined;
+        throw error;
+      });
     }
 
     const transactionsEnabled = await transactionsEnabledPromise;
