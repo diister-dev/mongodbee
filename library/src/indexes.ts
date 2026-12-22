@@ -255,6 +255,9 @@ export function keyEqual(
   }
 }
 
+/** What MongoDB fills in, for every locale, when an index leaves it out. */
+const DEFAULT_COLLATION_STRENGTH = 3;
+
 /**
  * Normalize collation options for comparison by extracting only significant fields.
  * MongoDB adds many default fields (version, caseLevel, etc.) that we should ignore.
@@ -265,14 +268,15 @@ function normalizeCollation(
   if (!collation || typeof collation !== "object") return undefined;
 
   const obj = collation as Record<string, unknown>;
-  const normalized: Record<string, unknown> = {};
+  // An index built with the simple collation is listed without one.
+  if (obj.locale === undefined || obj.locale === "simple") return undefined;
 
   // Only include significant fields that affect index behavior
   // Ignore MongoDB defaults like version, caseLevel, caseFirst, numericOrdering, etc.
-  if (obj.locale !== undefined) normalized.locale = obj.locale;
-  if (obj.strength !== undefined) normalized.strength = obj.strength;
-
-  return Object.keys(normalized).length > 0 ? normalized : undefined;
+  return {
+    locale: obj.locale,
+    strength: obj.strength ?? DEFAULT_COLLATION_STRENGTH,
+  };
 }
 
 /**

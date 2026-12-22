@@ -85,3 +85,31 @@ test("a field index added beside a composite on the same key leaves the composit
     ]);
   });
 });
+
+for (const collation of [
+  { locale: "fr" },
+  { locale: "simple" },
+  { locale: "fr", strength: 1 },
+]) {
+  test(`an index is not rebuilt at each boot: collation ${JSON.stringify(collation)}`, async (t) => {
+    await withDatabase(t.name, async (db) => {
+      const collection = await db.createCollection("users");
+      const entries = indexed({ unique: true, collation });
+      await FAMILIES.collection(collection, entries);
+      const dropped: string[] = [];
+      await applyCollectionIndexes(
+        {
+          collectionName: collection.collectionName,
+          indexes: (options) => collection.indexes(options),
+          createIndexes: (specs) => collection.createIndexes(specs),
+          dropIndex: (name) => {
+            dropped.push(name);
+            return collection.dropIndex(name);
+          },
+        },
+        v.object(entries),
+      );
+      assertEquals(dropped, []);
+    });
+  });
+}
