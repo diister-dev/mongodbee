@@ -154,12 +154,15 @@ export function withScope(
 function repinScopedDiscriminators(
   transform: DocumentTransformer,
 ): DocumentTransformer {
-  return (doc, found) => ({
-    ...transform(doc, found),
-    _type: doc._type,
-    _scope: doc._scope,
-    _id: doc._id,
-  });
+  return (doc, found) => {
+    const { _id } = doc;
+    return {
+      ...transform(doc, found),
+      _type: doc._type,
+      _scope: doc._scope,
+      _id,
+    };
+  };
 }
 
 /**
@@ -1072,6 +1075,9 @@ export function createMongodbApplier(
 
       if (documents.length === 0) break;
 
+      // Read before `up` or `down` runs: a transform may edit the document it
+      // is given, its `_id` included.
+      const ids = documents.map((doc) => doc._id);
       const looked = await resolveLookups(
         documents as Record<string, unknown>[],
         lookups,
@@ -1085,20 +1091,20 @@ export function createMongodbApplier(
             const transformed = transformer(doc, found);
             return {
               replaceOne: {
-                filter: { _id: doc._id },
+                filter: { _id: ids[i] },
                 replacement: transformed,
               },
             };
           } catch (error) {
             if (opts.strictValidation) {
               throw new Error(
-                `Transform failed for document ${doc._id}: ${
+                `Transform failed for document ${ids[i]}: ${
                   error instanceof Error ? error.message : String(error)
                 }`,
               );
             }
             log.warn(
-              `Skipping document ${doc._id} due to transform error:`,
+              `Skipping document ${ids[i]} due to transform error:`,
               error,
             );
             return null;
@@ -1111,7 +1117,7 @@ export function createMongodbApplier(
       }
 
       reporter?.add(documents.length);
-      lastId = documents[documents.length - 1]._id;
+      lastId = ids[ids.length - 1];
     }
     reporter?.done();
   }

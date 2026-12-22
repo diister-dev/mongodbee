@@ -343,6 +343,52 @@ test("parity transform: a transform that drops _id keeps the document's _id", as
   );
 });
 
+test("parity transform: a transform that deletes _id from the document it is given keeps the stored _id", async () => {
+  const outcome = await assertParity(
+    "transform-delete-id",
+    { collections: { items: { label: v.string() } } },
+    (b) =>
+      b
+        .collection("items")
+        .transform({
+          up: (doc) => {
+            const edited = doc as Doc;
+            edited.label = `new ${String(edited.label)}`;
+            delete edited._id;
+            return edited;
+          },
+          down: (doc) => doc,
+        })
+        .end(),
+    { collections: { items: [{ _id: "item:1", label: "a" }] } },
+  );
+  assertEquals(outcome, {
+    threw: false,
+    physical: { items: [{ _id: "item:1", label: "new a" }] },
+  });
+});
+
+test("parity transform: a transform that rewrites _id in place fails on both sides", async () => {
+  const outcome = await assertParity(
+    "transform-edit-id",
+    { collections: { items: { label: v.string() } } },
+    (b) =>
+      b
+        .collection("items")
+        .transform({
+          up: (doc) => {
+            const edited = doc as Doc;
+            edited._id = `renamed:${String(edited._id)}`;
+            return edited;
+          },
+          down: (doc) => doc,
+        })
+        .end(),
+    { collections: { items: [{ _id: "item:1", label: "a" }] } },
+  );
+  assertEquals(outcome, { threw: true });
+});
+
 test("parity flow: flowing the same documents twice upserts on the target id", async () => {
   await assertParity(
     "flow-twice",

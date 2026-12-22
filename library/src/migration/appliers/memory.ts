@@ -173,16 +173,19 @@ function upsertById(
   }
 }
 
-/** `replaceOne` semantics: a replacement without `_id` keeps the stored one,
- *  and one carrying a different `_id` is refused (it is immutable). */
+/** `replaceOne` semantics: a transform's result without `_id` keeps the stored
+ *  one, and one carrying a different `_id` is refused (it is immutable). The
+ *  stored `_id` is read first: the transform may edit the document itself. */
 function replacement(
-  original: Record<string, unknown>,
-  replaced: Record<string, unknown>,
+  doc: Record<string, unknown>,
+  transform: (doc: Record<string, unknown>) => Record<string, unknown>,
 ): Record<string, unknown> {
-  if (replaced._id === undefined) return { _id: original._id, ...replaced };
-  if (!valuesEqual(replaced._id, original._id)) {
+  const { _id } = doc;
+  const replaced = transform(doc);
+  if (replaced._id === undefined) return { ...replaced, _id };
+  if (!valuesEqual(replaced._id, _id)) {
     throw new Error(
-      `Transform changed the immutable _id of document ${String(original._id)}`,
+      `Transform changed the immutable _id of document ${String(_id)}`,
     );
   }
   return replaced;
@@ -889,7 +892,7 @@ export function createMemoryApplier(migration: MigrationDefinition) {
           );
         }
         collection.content = collection.content.map((doc) =>
-          replacement(doc, operation.up(doc, context)),
+          replacement(doc, (given) => operation.up(given, context)),
         );
         return state;
       },
@@ -904,7 +907,7 @@ export function createMemoryApplier(migration: MigrationDefinition) {
           );
         }
         collection.content = collection.content.map((doc) =>
-          replacement(doc, operation.down(doc, context)),
+          replacement(doc, (given) => operation.down(given, context)),
         );
         return state;
       },
@@ -920,7 +923,7 @@ export function createMemoryApplier(migration: MigrationDefinition) {
         }
         multiCollection.content = multiCollection.content.map((doc) => {
           if (doc._type === operation.documentType) {
-            return replacement(doc, operation.up(doc, context));
+            return replacement(doc, (given) => operation.up(given, context));
           }
           return doc;
         });
@@ -939,7 +942,7 @@ export function createMemoryApplier(migration: MigrationDefinition) {
         }
         multiCollection.content = multiCollection.content.map((doc) => {
           if (doc._type === operation.documentType) {
-            return replacement(doc, operation.down(doc, context));
+            return replacement(doc, (given) => operation.down(given, context));
           }
           return doc;
         });
@@ -956,7 +959,7 @@ export function createMemoryApplier(migration: MigrationDefinition) {
         }
         multiCollection.content = multiCollection.content.map((doc) => {
           if (doc._type === operation.documentType) {
-            return replacement(doc, operation.up(doc, context));
+            return replacement(doc, (given) => operation.up(given, context));
           }
           return doc;
         });
@@ -974,7 +977,7 @@ export function createMemoryApplier(migration: MigrationDefinition) {
         }
         multiCollection.content = multiCollection.content.map((doc) => {
           if (doc._type === operation.documentType) {
-            return replacement(doc, operation.down(doc, context));
+            return replacement(doc, (given) => operation.down(given, context));
           }
           return doc;
         });
@@ -990,7 +993,9 @@ export function createMemoryApplier(migration: MigrationDefinition) {
           if (instance.modelType === modelType) {
             instance.content = instance.content.map((doc) => {
               if (doc._type === operation.documentType) {
-                return replacement(doc, operation.up(doc, context));
+                return replacement(doc, (given) =>
+                  operation.up(given, context),
+                );
               }
               return doc;
             });
@@ -1009,7 +1014,9 @@ export function createMemoryApplier(migration: MigrationDefinition) {
           if (instance.modelType === modelType) {
             instance.content = instance.content.map((doc) => {
               if (doc._type === operation.documentType) {
-                return replacement(doc, operation.down(doc, context));
+                return replacement(doc, (given) =>
+                  operation.down(given, context),
+                );
               }
               return doc;
             });
@@ -1785,6 +1792,7 @@ export function createMemoryApplier(migration: MigrationDefinition) {
         const found = lookupsOf(state, coll.content, operation.lookups, walks);
         coll.content = coll.content.map((doc) => {
           if (walks(doc)) {
+            const { _id } = doc;
             return {
               ...operation.up(
                 doc as Record<string, unknown>,
@@ -1795,7 +1803,7 @@ export function createMemoryApplier(migration: MigrationDefinition) {
               ),
               _type: doc._type,
               _scope: doc._scope,
-              _id: doc._id,
+              _id,
             };
           }
           return doc;
@@ -1823,6 +1831,7 @@ export function createMemoryApplier(migration: MigrationDefinition) {
         const found = lookupsOf(state, coll.content, operation.lookups, walks);
         coll.content = coll.content.map((doc) => {
           if (walks(doc)) {
+            const { _id } = doc;
             return {
               ...operation.down(
                 doc as Record<string, unknown>,
@@ -1833,7 +1842,7 @@ export function createMemoryApplier(migration: MigrationDefinition) {
               ),
               _type: doc._type,
               _scope: doc._scope,
-              _id: doc._id,
+              _id,
             };
           }
           return doc;
