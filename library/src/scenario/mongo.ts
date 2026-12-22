@@ -3,6 +3,7 @@ import { isMetadataDocument } from "./state.ts";
 import { COMPUTED_ROOT } from "../computed-guard.ts";
 import { sanitizeForMongoDB } from "../sanitizer.ts";
 import { createMongodbApplier } from "../migration/appliers/mongodb.ts";
+import { MIGRATION_LOCK_COLLECTION } from "../migration/migration-lock.ts";
 import {
   createEmptyDatabaseState,
   type DatabaseState,
@@ -127,7 +128,11 @@ export interface PopulateDatabaseOptions extends WriteStateOptions {
 
 async function listCollectionNames(db: Db): Promise<Set<string>> {
   const infos = await db.listCollections({}, { nameOnly: true }).toArray();
-  return new Set(infos.map((info) => info.name));
+  return new Set(
+    infos
+      .map((info) => info.name)
+      .filter((name) => name !== MIGRATION_LOCK_COLLECTION),
+  );
 }
 
 export async function populateDatabase(
