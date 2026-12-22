@@ -27,6 +27,7 @@ only, where the validator is in force, on values every test accepted.
 | `minLength(n)`, `length(n)` on a string, `n` ≥ 2 | `anyOf: [{ minLength: n }, { minLength: ⌈n/2⌉, pattern: <a character outside the BMP> }]` | exact without a character outside the BMP, looser with one |
 | `nonEmpty()`, `minLength(1)` on a string | `minLength: 1` | yes |
 | `regex`, and actions built on a regex (`uuid`, `email`, …) | `pattern`; flags `i`, `m`, `s` as an inline group `(?ims:…)`; `u`, `g`, `d` dropped | yes, within the JS/PCRE differences below |
+| `base64()` | `pattern` on its alphabet and padding | looser on a length that is not a multiple of 4 |
 | a regex with the `y` or `v` flag | nothing | looser |
 | any action on `v.date()` | nothing (`bsonType: "date"` only) | looser |
 | `value`, `notValue`, `multipleOf`, `minEntries`, `maxEntries`, `minWords`, `minBytes`, `minGraphemes`, `finite`, `check`, `url`, and the other actions without a regex | nothing | looser |
@@ -50,6 +51,11 @@ PCRE (JavaScript's `\s` matches `\u00a0`), and under `m` PCRE breaks lines on
 or reads otherwise are rewritten: `\u0041` and `\u{1F600}` as `\x{…}`, `[^]` as
 `[\s\S]`, `[]` as `(?!)`. A regex holding half a surrogate pair is left to
 Valibot.
+
+PCRE also gives up where JavaScript does not: a repeated group, as in
+`^\d+(?:,\d+)*$`, refuses a matching string past a few thousand characters
+(about 6 000 for that one). Bound such a field with `maxLength`, or check a long
+one with `v.check`, which stays in Valibot.
 
 ## Actions before a transformation
 
@@ -150,3 +156,7 @@ validator byte for byte.
   one pattern, `\1` pointed at a group of the first regex and MongoDB refused
   `"abbc"` under `regex(/^(a|b)/)` and `regex(/(.)\1/)`; two groups of one name
   failed the collection's creation. Affected: only these pipes.
+- **`base64()` on long strings.** Its pattern gave up past about 16 000
+  characters, so MongoDB refused most encoded files. It now checks the alphabet
+  and the padding, and leaves the length to Valibot. Affected: fields with
+  `base64()`.

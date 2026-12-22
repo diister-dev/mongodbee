@@ -118,3 +118,23 @@ test("two regexes may name a group alike", (t) =>
     ),
     ["a1b", "ab", "1b", "a1"],
   ));
+
+test("base64() accepts a whole file, not only a short string", async (t) => {
+  await withDatabase(t.name, async (db) => {
+    const { stricter, looser } = await compareAcceptance(
+      db,
+      "files",
+      v.pipe(v.string(), v.base64()),
+      [
+        "Zm9v".repeat(500_000),
+        `${"Zm9v".repeat(500_000)}Zg==`,
+        "",
+        "+/z8",
+        "Zg==Zm9v",
+        "Z===",
+        "é",
+      ],
+    );
+    assertEquals({ stricter, looser }, { stricter: [], looser: [] });
+  });
+});

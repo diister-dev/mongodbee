@@ -237,6 +237,13 @@ function allPatterns(patterns: readonly string[]): string {
   return `^${patterns.map((pattern) => `(?=[\\s\\S]*?(?:${pattern}))`).join("")}`;
 }
 
+/**
+ * The alphabet and padding of `v.base64()`, without its group of four: PCRE
+ * gives up on a repeated group past about 16 000 characters, which MongoDB
+ * reports as a refused document. Valibot still checks the length.
+ */
+const BASE64_PATTERN = "^[\\dA-Za-z+/]*={0,2}$";
+
 const GROUP_REFERENCE = /\\[1-9]|\(\?<[^=!]/;
 
 function writePatterns(acc: Record<string, unknown>, patterns: string[]) {
@@ -671,6 +678,9 @@ function constructorToValidator(
       }
       case "integer": {
         return { multipleOf: 1 };
+      }
+      case "base64": {
+        return { pattern: BASE64_PATTERN };
       }
       case "finite":
       case "check":
