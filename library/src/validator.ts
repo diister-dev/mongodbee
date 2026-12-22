@@ -237,6 +237,20 @@ function allPatterns(patterns: readonly string[]): string {
   return `^${patterns.map((pattern) => `(?=[\\s\\S]*?(?:${pattern}))`).join("")}`;
 }
 
+const GROUP_REFERENCE = /\\[1-9]|\(\?<[^=!]/;
+
+function writePatterns(acc: Record<string, unknown>, patterns: string[]) {
+  delete acc.pattern;
+  delete acc.allOf;
+  if (patterns.length === 1) {
+    acc.pattern = patterns[0];
+  } else if (patterns.some((pattern) => GROUP_REFERENCE.test(pattern))) {
+    acc.allOf = patterns.map((pattern) => ({ pattern }));
+  } else {
+    acc.pattern = allPatterns(patterns);
+  }
+}
+
 function buildPipelineResult(pipe: any) {
   const bounds: Partial<Record<BoundSide, Bound>> = {};
   const patterns: string[] = [];
@@ -259,11 +273,13 @@ function buildPipelineResult(pipe: any) {
           writeBound(acc, side, bound);
           continue;
         }
+        if (key == "pattern") {
+          patterns.push(val as string);
+          writePatterns(acc, patterns);
+          continue;
+        }
         if (key in acc) {
-          if (key == "pattern") {
-            patterns.push(val as string);
-            acc[key] = allPatterns(patterns);
-          } else if (key == "enum") {
+          if (key == "enum") {
             // For enum values, we keep them as they are
             acc[key] = val;
           } else if (key == "minLength" || key == "minItems") {
@@ -275,7 +291,6 @@ function buildPipelineResult(pipe: any) {
             acc[key] = val;
           }
         } else {
-          if (key == "pattern") patterns.push(val as string);
           acc[key] = val;
         }
       }

@@ -100,3 +100,21 @@ test("a regex holding half a surrogate pair is left to valibot", async (t) => {
     assertEquals(stricter, []);
   });
 });
+
+test("a group reference keeps pointing at its own regex when several are combined", (t) =>
+  expectExact(
+    t,
+    v.pipe(v.string(), v.regex(/^(a|b)/), v.regex(/(.)\1/), v.regex(/c$/)),
+    ["abbc", "aac", "abc", "cbb", "abb"],
+  ));
+
+test("two regexes may name a group alike", (t) =>
+  expectExact(
+    t,
+    v.pipe(
+      v.string(),
+      v.regex(/^(?<letter>[a-z])/),
+      v.regex(/(?<letter>[a-z])$/),
+    ),
+    ["a1b", "ab", "1b", "a1"],
+  ));

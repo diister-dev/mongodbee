@@ -82,8 +82,9 @@ Bounds on the same side keep the tightest one, with its own exclusivity:
 
 Several regexes become one pattern of lookaheads from the start,
 `^(?=[\s\S]*?(?:a))(?=[\s\S]*?(?:b))`, so each may match anywhere, as each
-Valibot `regex` is tested on its own. A backreference in a regex other than
-the first would point at the wrong group once combined; none is rewritten.
+Valibot `regex` is tested on its own. When one of them refers to a group
+(`\1`) or names one, they become `allOf: [{ pattern: a }, { pattern: b }]`
+instead, since a combined pattern would renumber the groups.
 
 The order of the actions does not change the validator.
 
@@ -145,3 +146,7 @@ validator byte for byte.
   non-ASCII character of a regex literal as a `\u` escape, so `/é/` created its
   collection under Node and failed under Bun; `v.emoji()` failed under both.
   Affected: only the patterns holding one of these forms.
+- **Several regexes, one with a group reference or a named group.** Combined in
+  one pattern, `\1` pointed at a group of the first regex and MongoDB refused
+  `"abbc"` under `regex(/^(a|b)/)` and `regex(/(.)\1/)`; two groups of one name
+  failed the collection's creation. Affected: only these pipes.
