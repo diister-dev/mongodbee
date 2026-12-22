@@ -830,6 +830,10 @@ export function createMongodbApplier(
   /** Every collection the target schemas declare, instances included. */
   let declared: string[] = [];
 
+  /** Collections the operations write into and the target schemas no longer
+   *  (or do not yet) declare: a rename's source, a rolled back creation. */
+  let undeclared: string[] = [];
+
   /**
    * Physical collections `operations` write documents into, or `undefined`
    * when one of them is not known here — every declared collection is then
@@ -939,8 +943,12 @@ export function createMongodbApplier(
     const names = written
       ? declared.filter((name) => written.has(name))
       : declared;
+    const known = new Set(declared);
+    undeclared = await enforcedAmong(
+      [...(written ?? [])].filter((name) => !known.has(name)),
+    );
 
-    if (names.length === 0) return;
+    if (names.length === 0 && undeclared.length === 0) return;
 
     // Recorded BEFORE anything is switched off: if the process dies between
     // here and the restore, the next command finds the record and repairs
@@ -948,10 +956,89 @@ export function createMongodbApplier(
     await recordValidatorSuspension(db, {
       migrationId: migration.id,
       direction,
-      collections: names,
+      collections: [...names, ...undeclared],
     });
 
     await forEachInstance(names, (name) => disableValidator(name));
+    await forEachInstance(undeclared, (name) =>
+      setValidationLevel(name, "off"),
+    );
+  }
+
+  async function restoreUndeclared(): Promise<void> {
+    for (const name of undeclared) {
+      if (await collectionExists(name))
+        await setValidationLevel(name, "strict");
+    }
+  }
+
+  async function setValidationLevel(
+    collectionName: string,
+    validationLevel: "off" | "strict",
+  ): Promise<void> {
+    await db.command({ collMod: collectionName, validationLevel });
+  }
+
+  /** Those of `names` that exist and refuse invalid documents today. */
+  async function enforcedAmong(names: readonly string[]): Promise<string[]> {
+    if (names.length === 0) return [];
+    const infos = await db
+      .listCollections(
+        { name: { $in: [...names] }, type: "collection" },
+        { readPreference: PRIMARY },
+      )
+      .toArray();
+    return infos.flatMap((info) => {
+      const stored = (info as { options?: Record<string, unknown> }).options;
+      return stored?.validator !== undefined && stored.validationLevel !== "off"
+        ? [info.name]
+        : [];
+    });
+  }
+
+  /**
+   * Creating a collection, or marking it as an instance, sets its final
+   * validator. When a later operation of the same migration transforms it, the
+   * documents written until then have the shape before that transform, which
+   * the validator would refuse: it goes off until the end of the migration.
+   */
+  async function suspendIfTransformedLater(
+    done: MigrationRule,
+    remaining: readonly MigrationRule[],
+    direction: "up" | "down",
+  ): Promise<void> {
+    if (
+      done.type !== "create_collection" &&
+      done.type !== "create_multicollection" &&
+      done.type !== "create_scoped_multicollection" &&
+      done.type !== "create_multimodel_instance" &&
+      done.type !== "mark_as_multimodel"
+    ) {
+      return;
+    }
+    const { collectionName } = done;
+    const modelType = "modelType" in done ? done.modelType : undefined;
+    const transformed = remaining.some((operation) => {
+      switch (operation.type) {
+        case "transform_collection":
+        case "transform_multicollection_type":
+        case "transform_scoped_multicollection_type":
+        case "transform_multimodel_instance_type":
+          return operation.collectionName === collectionName;
+        case "transform_multimodel_instances_type":
+          return operation.modelType === modelType;
+        default:
+          return false;
+      }
+    });
+    if (!transformed) return;
+    await recordValidatorSuspension(db, {
+      migrationId: migration.id,
+      direction,
+      collections: [collectionName],
+    });
+    declared.push(collectionName);
+    await disableValidator(collectionName);
   }
 
   /**
@@ -3180,13 +3267,18 @@ export function createMongodbApplier(
       direction === "down" ? [...operations].reverse() : operations;
     let applyError: unknown;
     try {
-      for (const operation of ordered) {
+      for (const [index, operation] of ordered.entries()) {
         await hooks.beforeOperation?.(operation);
         if (direction === "up") {
           await applyOperation(operation);
         } else {
           await reverseOperation(operation);
         }
+        await suspendIfTransformedLater(
+          operation,
+          ordered.slice(index + 1),
+          direction,
+        );
         await hooks.afterOperation?.(operation);
       }
     } catch (err) {
@@ -3196,12 +3288,14 @@ export function createMongodbApplier(
       // on failure. If re-sync itself fails, surface it loudly but don't
       // mask the original error.
       try {
+        // Before the pass below, which may rewrite what a rename left there.
+        await restoreUndeclared();
         await synchronizeValidatorsAndIndexes(targetSchemas);
         // Every validator is back: the run can no longer leave one off. The
         // whole declared set is cleared, not only what this run switched
         // off: the pass above restored every declared collection, so an
         // earlier interrupted run's record of them is settled too.
-        await clearValidatorSuspension(db, declared);
+        await clearValidatorSuspension(db, [...declared, ...undeclared]);
       } catch (syncErr) {
         log.error(
           "CRITICAL: failed to re-enable validators after migration. " +
