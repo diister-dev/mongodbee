@@ -8,6 +8,7 @@
  * @module
  */
 
+import type { Collection, Document } from "mongodb";
 import type { ClientSession, Db } from "../../mongodb.ts";
 import type {
   MigrationDefinition,
@@ -76,7 +77,7 @@ import {
   ensureTimeSeries,
   inspectTimeSeries,
 } from "../../utils/ensure-time-series.ts";
-import { moveDocumentsOfType } from "./move-type.ts";
+import { idKey, moveDocumentsOfType } from "./move-type.ts";
 import { createLogger } from "../../utils/logger.ts";
 import { applyComputed } from "../../computed-apply.ts";
 import {
@@ -1189,6 +1190,42 @@ export function createMongodbApplier(
     }
   }
 
+  /**
+   * Whether every document `filter` matches is one of `copied`. A document
+   * inserted behind the page cursor while a flow ran was never copied, and
+   * emptying the whole source would destroy it.
+   */
+  async function wasCopiedWhole(
+    source: Collection<Document>,
+    filter: Record<string, unknown>,
+    copied: readonly unknown[],
+  ): Promise<boolean> {
+    const known = new Set(copied.map(idKey));
+    let missed = 0;
+    for await (const { _id } of source.find(filter, {
+      projection: { _id: 1 },
+    })) {
+      if (!known.has(idKey(_id))) missed++;
+    }
+    if (missed > 0) {
+      log.warn(
+        `${missed} document(s) were written in ${source.collectionName} while it was being consumed: they were not copied and stay there.`,
+      );
+    }
+    return missed === 0;
+  }
+
+  async function deleteByIds(
+    source: Collection<Document>,
+    ids: readonly unknown[],
+  ): Promise<void> {
+    for (let i = 0; i < ids.length; i += opts.batchSize) {
+      await source.deleteMany({
+        _id: { $in: ids.slice(i, i + opts.batchSize) },
+      } as Record<string, unknown>);
+    }
+  }
+
   async function transformDocuments(
     collectionName: string,
     filter: Record<string, unknown>,
@@ -2212,6 +2249,7 @@ export function createMongodbApplier(
           string,
           unknown
         >;
+        const consumes = operation.sourceDisposition === "consume";
         const reporter = makeReporter(
           operation.type,
           operation.into.collection,
@@ -2220,6 +2258,7 @@ export function createMongodbApplier(
         await ensureCollection(operation.into.collection);
 
         // Batch by _id cursor (stable on a mutating set; see transformDocuments).
+        const copied: unknown[] = [];
         let lastId: unknown = undefined;
         while (true) {
           const pageFilter =
@@ -2257,13 +2296,12 @@ export function createMongodbApplier(
             await target.bulkWrite(bulkOps as any);
           }
           reporter.add(docs.length);
+          if (consumes) copied.push(...docs.map((doc) => doc._id));
           lastId = docs[docs.length - 1]._id;
         }
         reporter.done();
 
-        if (operation.sourceDisposition === "consume") {
-          await source.deleteMany(baseFilter as Record<string, unknown>);
-        }
+        if (consumes) await deleteByIds(source, copied);
       },
       reverse: async (operation) => {
         if (operation.irreversible) {
@@ -2389,6 +2427,7 @@ export function createMongodbApplier(
           undefined,
         );
         const onConflict = operation.onConflict ?? "error";
+        const consumes = operation.sourceDisposition === "consume";
         await ensureCollection(operation.into.collection);
 
         for (const src of sources) {
@@ -2399,10 +2438,8 @@ export function createMongodbApplier(
           const sourceColl = primaryCollection(db, src.coll);
           const baseWhere = (src.where ?? {}) as Record<string, unknown>;
 
-          // Source `_id`s whose target doc actually LANDED (inserted/merged).
-          // Only tracked for `onConflict: "skip"` — the only mode that can
-          // leave a source doc behind — so error/merge keep the whole-source
-          // fast path with no bookkeeping cost.
+          // Source `_id`s whose target doc actually LANDED (inserted/merged):
+          // what a `consume` may delete.
           const landedSourceIds: unknown[] = [];
           let anySkipped = false;
 
@@ -2508,7 +2545,7 @@ export function createMongodbApplier(
               } else {
                 planned.set(c.id, c.outDoc);
               }
-              if (onConflict === "skip") landedSourceIds.push(c.sourceId);
+              if (consumes) landedSourceIds.push(c.sourceId);
             }
 
             // Every write is an idempotent upsert keyed on `_id` — a crashed
@@ -2527,30 +2564,19 @@ export function createMongodbApplier(
             reporter.add(page.length);
           }
 
-          if (operation.sourceDisposition === "consume") {
-            if (onConflict === "skip" && anySkipped) {
-              // Some docs were skipped and never landed — a full drop /
-              // deleteMany(where) would destroy them. Delete ONLY the source
-              // docs that actually landed, leaving skipped docs in the source.
-              for (let i = 0; i < landedSourceIds.length; i += opts.batchSize) {
-                const chunk = landedSourceIds.slice(i, i + opts.batchSize);
-                if (chunk.length > 0) {
-                  await sourceColl.deleteMany({ _id: { $in: chunk } } as Record<
-                    string,
-                    unknown
-                  >);
-                }
-              }
-            } else if (src.ctx.instanceName) {
-              // A whole multi-model instance is consolidated away — drop it
-              // entirely, including the `_information`/`_migrations` bookkeeping
-              // (the read `where` only excludes those from the flow, not the drop).
-              await dropToleratingMissing(src.coll);
-            } else if (src.where) {
-              await sourceColl.deleteMany(src.where as Record<string, unknown>);
-            } else {
-              await dropToleratingMissing(src.coll);
-            }
+          if (!consumes) continue;
+          // Delete ONLY what landed: a skipped document, or one written in the
+          // source meanwhile, exists nowhere else. A source consumed whole goes
+          // entirely, a multi-model instance with its bookkeeping documents.
+          const whole = src.where === undefined || src.ctx.instanceName;
+          if (
+            whole &&
+            !anySkipped &&
+            (await wasCopiedWhole(sourceColl, baseWhere, landedSourceIds))
+          ) {
+            await dropToleratingMissing(src.coll);
+          } else {
+            await deleteByIds(sourceColl, landedSourceIds);
           }
         }
         reporter.done();

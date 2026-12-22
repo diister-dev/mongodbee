@@ -137,3 +137,45 @@ test("renameType of instances: a document whose new _id is taken is refused, not
     );
   });
 });
+
+for (const operation of [
+  {
+    type: "flow",
+    from: { collection: "inbox" },
+    into: { collection: "archive" },
+    map: (doc) => ({ label: doc.label }),
+    sourceDisposition: "consume",
+    irreversible: true,
+  },
+  {
+    type: "flow_to_scope",
+    from: { kind: "collection", name: "inbox" },
+    into: { collection: "archive" },
+    scope: () => "tenant:1",
+    toType: () => "message",
+    sourceDisposition: "consume",
+  },
+] satisfies MigrationRule[]) {
+  test(`${operation.type} consume: a document written in the source behind the cursor is not destroyed`, async (t) => {
+    await withDatabase(t.name, async (db) => {
+      const inbox = db.collection<{ _id: string; label: string }>("inbox");
+      await inbox.insertMany([
+        { _id: "m:2", label: "two" },
+        { _id: "m:3", label: "three" },
+      ]);
+      const contended = withWriterBeforeBulkWrite(db, "archive", async (n) => {
+        if (n === 1) await inbox.insertOne({ _id: "m:1", label: "late" });
+      });
+      await applier(contended, 10).applyOperation(operation);
+      assertEquals(
+        (await db.collection("archive").find({}).toArray())
+          .map((doc) => doc.label)
+          .sort(),
+        ["three", "two"],
+      );
+      assertEquals(await inbox.find({}).toArray(), [
+        { _id: "m:1", label: "late" },
+      ]);
+    });
+  });
+}
