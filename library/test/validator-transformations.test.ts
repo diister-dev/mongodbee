@@ -2,7 +2,7 @@ import * as v from "../src/schema.ts";
 import { toMongoValidator } from "../src/validator.ts";
 import { assertEquals } from "./+assert.ts";
 import { test } from "./+harness.ts";
-import { compareAcceptance } from "./+mongo-acceptance.ts";
+import { compareAcceptance, type FieldSchema } from "./+mongo-acceptance.ts";
 import { withDatabase } from "./+shared.ts";
 
 test("a check before trim describes the input, so the stored trimmed value is not held to it", async (t) => {
@@ -89,4 +89,74 @@ test("a check after a schema that trims still reaches the validator", () => {
   const x = toMongoValidator(v.object({ x: v.pipe(code, v.maxLength(3)) }))
     .$jsonSchema.properties.x;
   assertEquals(x.maxLength, 3);
+});
+
+const RETYPED: Record<string, [FieldSchema, readonly unknown[]]> = {
+  "a string transformed then checked as a date": [
+    v.pipe(
+      v.string(),
+      v.isoTimestamp(),
+      v.transform((iso) => new Date(iso)),
+      v.date(),
+    ),
+    ["2024-01-01T00:00:00.000Z"],
+  ],
+  "toDate on a string": [
+    v.pipe(v.string(), v.toDate()),
+    ["2024-01-01T00:00:00.000Z"],
+  ],
+  "toNumber on a nullable string": [
+    v.pipe(v.nullable(v.string()), v.toNumber(), v.minValue(1)),
+    ["3"],
+  ],
+  "an object turned into another one": [
+    v.pipe(
+      v.object({ first: v.string(), last: v.string() }),
+      v.transform(({ first, last }) => ({ full: `${first} ${last}` })),
+      v.object({ full: v.string() }),
+    ),
+    [{ first: "Ada", last: "Lovelace" }],
+  ],
+  "a nested pipe that changes the type": [
+    v.pipe(v.pipe(v.string(), v.toNumber()), v.integer()),
+    ["3"],
+  ],
+};
+
+for (const [name, [field, probes]] of Object.entries(RETYPED)) {
+  test(`MongoDB stores the output of a pipe that names its new type: ${name}`, async (t) => {
+    await withDatabase(t.name, async (db) => {
+      const { stricter } = await compareAcceptance(db, "values", field, probes);
+      assertEquals(stricter, []);
+      const wrong = await compareAcceptance(db, "wrong", field, [true]);
+      assertEquals(wrong.looser, []);
+    });
+  });
+}
+
+test("a pipe that keeps its type has the validator it always had", () => {
+  const { trimmed, slug, roles } = toMongoValidator(
+    v.object({
+      trimmed: v.pipe(v.string(), v.trim(), v.minLength(1)),
+      slug: v.pipe(
+        v.string(),
+        v.transform((text) => text.replaceAll(" ", "-")),
+        v.string(),
+        v.maxLength(9),
+      ),
+      roles: v.pipe(
+        v.array(v.string()),
+        v.transform((roles) => [...new Set(roles)]),
+        v.array(v.string()),
+      ),
+    }),
+  ).$jsonSchema.properties;
+  const text = { bsonType: "string", description: "must be a string" };
+  assertEquals(trimmed, { minLength: 1, ...text });
+  assertEquals(slug, { maxLength: 9, ...text });
+  assertEquals(roles, {
+    bsonType: "array",
+    items: text,
+    description: "must be an array",
+  });
 });

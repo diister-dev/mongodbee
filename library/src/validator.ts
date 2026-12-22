@@ -6,6 +6,10 @@ const log = createLogger("validator");
 type UnknownSchema = v.BaseSchema<any, any, any>;
 type UnknownValidation = v.BaseValidation<any, any, any>;
 
+interface TranslationContext {
+  lazyStack: Set<v.LazySchema<any>>;
+}
+
 interface Bound {
   value: number;
   exclusive: boolean;
@@ -107,6 +111,87 @@ function actionsCheckingStoredValue(pipe: any[]): any[] {
   return pipe.slice(pipe.findLastIndex(reshapes) + 1);
 }
 
+const TYPE_PRESERVING_TRANSFORMATIONS = new Set([
+  ...VALUE_PRESERVING_TRANSFORMATIONS,
+  "filter_items",
+  "guard",
+  "normalize",
+  "sort_items",
+  "to_camel_case",
+  "to_kebab_case",
+  "to_lower_case",
+  "to_max_value",
+  "to_min_value",
+  "to_pascal_case",
+  "to_snake_case",
+  "to_upper_case",
+  "trim",
+  "trim_end",
+  "trim_start",
+]);
+
+const TRANSFORMATION_OUTPUTS: Record<string, string> = {
+  parse_boolean: "bool",
+  stringify_json: "string",
+  to_boolean: "bool",
+  to_date: "date",
+  to_number: "number",
+  to_string: "string",
+};
+
+function withoutPipe(schema: any): UnknownSchema {
+  return { ...schema, pipe: undefined };
+}
+
+function flatPipe(pipe: any[]): any[] {
+  return pipe.flatMap((item) => (item.pipe ? flatPipe(item.pipe) : [item]));
+}
+
+/**
+ * The validator of what a pipe outputs, when its last change of type names the
+ * result: a schema after a `transform`, or a transformation such as `toDate`.
+ * A `transform` alone says nothing of its output, so it is left out.
+ */
+function retypedOutput(
+  pipe: any[],
+  ctx: TranslationContext,
+): Record<string, any> | undefined {
+  let retyped = false;
+  let output: Record<string, any> | undefined;
+  for (const item of flatPipe(pipe).slice(1)) {
+    if (item.kind == "transformation") {
+      if (TYPE_PRESERVING_TRANSFORMATIONS.has(item.type)) continue;
+      retyped = true;
+      const bsonType = TRANSFORMATION_OUTPUTS[item.type];
+      output = bsonType ? { bsonType } : undefined;
+    } else if (item.kind == "schema" && retyped) {
+      output = constructorToValidator(item, ctx);
+    }
+  }
+  return output;
+}
+
+function plainTypes(validator: Record<string, any>): string[] {
+  if (validator.anyOf) return validator.anyOf.flatMap(plainTypes);
+  const isPlain = Object.keys(validator).every(
+    (key) => key == "bsonType" || key == "description",
+  );
+  return isPlain ? [validator.bsonType].flat() : [];
+}
+
+function covers(
+  input: Record<string, any>,
+  output: Record<string, any>,
+): boolean {
+  return (
+    JSON.stringify(input) === JSON.stringify(output) ||
+    (output.bsonType !== undefined &&
+      [output.bsonType]
+        .flat()
+        .every((bsonType) => plainTypes(input).includes(bsonType)))
+  );
+}
+
 function allPatterns(patterns: readonly string[]): string {
   return `^${patterns.map((pattern) => `(?=[\\s\\S]*?(?:${pattern}))`).join("")}`;
 }
@@ -171,9 +256,17 @@ function bsonTypeOfOptions(options: readonly unknown[]): string | string[] {
 
 function constructorToValidator(
   schema: UnknownSchema | UnknownValidation,
-  ctx: { lazyStack: Set<v.LazySchema<any>> } = { lazyStack: new Set() },
+  ctx: TranslationContext = { lazyStack: new Set() },
 ): Record<string, any> | undefined {
   const { kind, type } = schema;
+
+  if (kind == "schema" && "pipe" in schema && schema.pipe) {
+    const input = constructorToValidator(withoutPipe(schema), ctx);
+    const output = retypedOutput(schema.pipe as any[], ctx);
+    if (input && output && !covers(input, output)) {
+      return { anyOf: [input, output] };
+    }
+  }
 
   if (kind == "schema") {
     switch (type) {

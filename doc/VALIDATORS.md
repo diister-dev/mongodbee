@@ -58,6 +58,15 @@ v.trim())` accepts `"  ab  "` and stores `"ab"`. Only the actions after the
 last transformation reach the validator. `brand`, `flavor` and `readonly` do
 not change the value and do not count as transformations.
 
+A pipe that changes the type of its value accepts the type it starts from and
+the one it ends on, when the pipe names it: `v.pipe(v.string(),
+v.transform((iso) => new Date(iso)), v.date())`, or `v.pipe(v.string(),
+v.toDate())`. The first type stays because a typed update stores a `$set` value
+as given, untransformed. **A `transform` with no schema after it says nothing of
+its output**: `v.pipe(v.string(), v.transform(Number))` keeps the validator of a
+string, and MongoDB refuses the number. End such a pipe with the schema of its
+output (`…, v.number()`).
+
 ## Several actions on one value
 
 Bounds on the same side keep the tightest one, with its own exclusivity:
@@ -120,3 +129,12 @@ validator byte for byte.
   under `picklist(["auto", 0])`. An option listed twice (two enum names for one
   value, two picklists spread together) made MongoDB refuse the collection's
   creation. Affected: only these two forms.
+- **Pipes that change the type of their value.** The validator described the
+  first schema of the pipe only, so MongoDB refused every inserted document of
+  `pipe(string(), toDate())`. Affected: pipes with a transformation followed by
+  a schema of another type, or ending on `toDate`, `toNumber`, `toBoolean`,
+  `toString`, `parseBoolean` or `stringifyJson`.
+- **A check before a nested pipe that transforms.** `pipe(string(),
+  minLength(5), pipe(string(), trim()))` kept `minLength: 5` on the trimmed
+  value. Affected: pipes nesting a transforming pipe after a check; their
+  validator loses that check.
