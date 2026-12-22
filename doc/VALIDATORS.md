@@ -130,9 +130,10 @@ validator byte for byte.
   `nullish(any())` and a union holding `unknown()` produced a validator without
   that branch: MongoDB refused everything but the other branches, `1` under
   `nullable(unknown())` included. `array(unknown())` produced `items: null`,
-  which MongoDB refuses when the collection is created. Such a field is now
-  left to Valibot, and such an array only checked to be one. Affected: only the
-  schemas holding one of these forms.
+  which MongoDB refuses when the collection is created. `strictObject({ payload:
+  unknown() })` did not list `payload`, so every document was refused. Such a
+  field is now left to Valibot, and such an array only checked to be one.
+  Affected: only the schemas holding one of these forms.
 - **Options of mixed types, or listed twice.** A `picklist` or `enum` holding
   strings and numbers took the type of its first option: MongoDB refused `0`
   under `picklist(["auto", 0])`. An option listed twice (two enum names for one

@@ -14,6 +14,15 @@ const FIELDS: Record<string, [FieldSchema, readonly unknown[]]> = {
     v.intersect([v.unknown(), v.unknown()]),
     [1, "a", null],
   ],
+  "strict object with an unknown field": [
+    v.strictObject({ id: v.string(), payload: v.unknown() }),
+    [
+      { id: "a", payload: 1 },
+      { id: "a", payload: null },
+      { id: "a", payload: 1, extra: 1 },
+      { id: "a" },
+    ],
+  ],
   "array of unknown": [v.array(v.unknown()), [[], [1, "a", null], "a"]],
   "non-empty array of any": [
     v.pipe(v.array(v.any()), v.minLength(1)),

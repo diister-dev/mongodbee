@@ -388,6 +388,9 @@ function constructorToValidator(
           const validator = constructorToValidator(value, ctx);
           if (validator) {
             properties[key] = validator;
+          } else if (schema.type === "strict_object") {
+            // additionalProperties: false refuses a field that is not listed.
+            properties[key] = {};
           }
         }
 
