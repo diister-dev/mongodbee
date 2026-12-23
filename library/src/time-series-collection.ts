@@ -13,7 +13,9 @@
 
 import * as v from "./schema.ts";
 import type * as m from "mongodb";
+import { Buffer } from "node:buffer";
 import type { Db } from "./mongodb.ts";
+import { isPlainRecord } from "./guarded-write.ts";
 import { withDatabaseDdlLock } from "./ddl-lock.ts";
 import { applyTimeSeriesIndexes } from "./indexes-applier.ts";
 import {
@@ -49,10 +51,25 @@ import {
 } from "./utils/ensure-time-series.ts";
 import { createLogger } from "./utils/logger.ts";
 import { isRecord } from "./utils/guards.ts";
-import { deepSortObject, dirtyEquivalent } from "./utils/object.ts";
+import { dirtyEquivalent } from "./utils/object.ts";
 import { DocumentValidationError } from "./validation-error.ts";
 
 const log = createLogger("time-series");
+
+/**
+ * `value` with the keys of its objects in the order MongoDB stores them in a
+ * meta: by bytes, at every depth. An object only equals one whose keys are in
+ * the same order. In Maps, because a JavaScript object always puts the keys
+ * that look like integers first, 9 before 10.
+ */
+function asStoredMeta(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(asStoredMeta);
+  if (!isPlainRecord(value)) return value;
+  const keys = Object.keys(value).sort((a, b) =>
+    Buffer.compare(Buffer.from(a), Buffer.from(b)),
+  );
+  return new Map(keys.map((key) => [key, asStoredMeta(value[key])]));
+}
 
 export type TimeSeriesRuntimeOptions = {
   /**
@@ -451,9 +468,12 @@ export async function timeSeriesCollection<
     return Object.fromEntries(
       Object.entries(bound).map(([key, value]) => [
         `${metaField}.${key}`,
-        // MongoDB stores the keys of a meta object sorted, at every depth,
-        // and an object only equals one whose keys are in the same order.
-        deepSortObject(value),
+        asStoredMeta(
+          sanitizeForMongoDB(value, {
+            undefinedBehavior: "remove",
+            deep: true,
+          }),
+        ),
       ]),
     );
   }

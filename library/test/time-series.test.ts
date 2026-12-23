@@ -855,6 +855,47 @@ test({
 });
 
 test({
+  name: "Time series: a view bound to an object sees what it inserted, whatever its keys",
+  ignore: needs8,
+  fn: async (t) => {
+    await withDatabase(t.name, async (db) => {
+      const readings = await timeSeriesCollection(
+        db,
+        "readings",
+        defineTimeSeries({
+          schema: v.object({
+            at: v.date(),
+            meta: v.object({ tags: v.record(v.string(), v.unknown()) }),
+          }),
+          timeField: "at",
+          metaField: "meta",
+        }),
+        AUTO,
+      );
+      const keys = [
+        ["9", "10", "2"],
+        ["b", "10", "B", "é", "_", "9"],
+        ["\u{1F600}", "\uFF5E", "z"],
+        ["given", "absent"],
+      ];
+      for (const [index, names] of keys.entries()) {
+        const flat = Object.fromEntries(
+          names.map((name) => [name, name === "absent" ? undefined : index]),
+        );
+        const view = readings.withMeta({
+          tags: { ...flat, list: [flat], inner: { ...flat, "1": flat } },
+        });
+        await view.insertOne({ at: new Date() });
+        assertEquals(await view.countDocuments(), 1, names.join());
+        assertEquals((await view.find().toArray()).length, 1);
+        assertEquals((await view.aggregate().toArray()).length, 1);
+      }
+      assertEquals(await readings.countDocuments(), keys.length);
+    });
+  },
+});
+
+test({
   name: "Time series: an invalid date is refused, not stored as 1970",
   ignore: needs8,
   fn: async (t) => {
