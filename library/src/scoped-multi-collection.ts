@@ -2126,6 +2126,12 @@ export async function scopedMultiCollection<S extends AnySchema>(
             ...pageBatchSize(limit, customFilter),
           };
 
+          const findRows = (query: Record<string, unknown>) =>
+            collection.find(query, scanOptions).sort(sort as m.Sort);
+          // Rows the server cap still allows; undefined on an uncapped cursor.
+          let unread: number | undefined;
+          let lastRead: StoredDocument | undefined;
+
           let cursor:
             | m.FindCursor<StoredDocument>
             | m.AggregationCursor<StoredDocument>;
@@ -2162,13 +2168,9 @@ export async function scopedMultiCollection<S extends AnySchema>(
             ];
             cursor = collection.aggregate(dataPipeline, pageOptions);
           } else {
-            const findCursor = collection
-              .find(finalQuery, scanOptions)
-              .sort(sort as m.Sort);
-            cursor =
-              serverCap !== undefined
-                ? findCursor.limit(serverCap)
-                : findCursor;
+            const rows = findRows(finalQuery);
+            cursor = serverCap === undefined ? rows : rows.limit(serverCap);
+            unread = serverCap;
           }
 
           // Stream rows: the `limit` is applied in JS so a rejecting
@@ -2180,8 +2182,25 @@ export async function scopedMultiCollection<S extends AnySchema>(
           const data: R[] = [];
           try {
             while (hardLimit-- > 0 && limit > 0) {
+              // The cap counted rows the schema refused: the page goes on after
+              // the last row read.
+              if (unread === 0 && lastRead) {
+                await cursor.close();
+                const following = buildCursorLadderBranches({
+                  sortObj,
+                  anchorDoc: lastRead,
+                  direction: beforeId ? "before" : "after",
+                  nonNullable: NON_NULLABLE_SORT_FIELDS,
+                });
+                cursor = findRows(
+                  composeCursorQuery(baseQuery, following),
+                ).limit(limit);
+                unread = limit;
+              }
               const doc = await cursor.next();
               if (!doc) break;
+              lastRead = doc;
+              if (unread !== undefined) unread--;
               const parsed = v.safeParse(storageSchemas[typeName], doc);
               if (!parsed.success) {
                 skippedInvalid++;

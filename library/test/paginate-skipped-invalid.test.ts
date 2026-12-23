@@ -115,6 +115,89 @@ for (const { kind, name, page } of kinds) {
   });
 }
 
+test("peek: invalid rows leave no page short and hide no page, on every surface, both ways", async (t) => {
+  await withDatabase(t.name, async (db) => {
+    const INVALID = new Set([0, 3, 7, 8, 9, 10, 11, 16, 19]);
+    const LIMIT = 3;
+    const person = { _id: v.string(), name: v.string(), rank: v.number() };
+    const rows = Array.from({ length: 20 }, (_, i) => ({
+      _id: `person:${String(i).padStart(2, "0")}`,
+      name: INVALID.has(i) ? i : `n${i}`,
+      rank: Math.floor(i / 4),
+    }));
+    const fill = (name: string, own: object) =>
+      db.collection(name).insertMany(
+        rows.map((row) => ({ ...row, ...own }) as never),
+        { bypassDocumentValidation: true },
+      );
+    const people = await collection(db, "people", person);
+    const catalog = await multiCollection(db, "catalog", { person });
+    const scoped = await scopedMultiCollection(db, "scoped", {
+      schemaManagement: "auto",
+      scope: v.string(),
+      types: { person },
+    });
+    await fill("people", {});
+    await fill("catalog", { _type: "person" });
+    await fill("scoped", { _type: "person", _scope: "a" });
+    await scoped
+      .scope("b")
+      .insertOne("person", { _id: "person:99", name: "bob", rank: 0 });
+
+    type Options = {
+      limit: number;
+      peek: true;
+      sort: Record<string, 1 | -1>;
+      afterId?: string;
+      beforeId?: string;
+    };
+    const surfaces: [
+      string,
+      (options: Options) => Promise<Page<{ _id: string }>>,
+    ][] = [
+      ["collection", (options) => people.paginate({}, options)],
+      ["multi", (options) => catalog.paginate("person", {}, options)],
+      [
+        "scoped",
+        (options) => scoped.scope("a").paginate("person", {}, options),
+      ],
+    ];
+    const valid = rows.filter((_, i) => !INVALID.has(i));
+    const sorts: Options["sort"][] = [{ _id: 1 }, { rank: -1, _id: 1 }];
+    for (const sort of sorts) {
+      const expected = valid
+        .toSorted((a, b) => ("rank" in sort ? b.rank - a.rank : 0))
+        .map((row) => row._id);
+      for (const [label, page] of surfaces) {
+        for (const [way, order] of [
+          ["afterId", expected],
+          ["beforeId", expected.toReversed()],
+        ] as const) {
+          let anchor = way === "afterId" ? undefined : order[0];
+          let seen = anchor === undefined ? 0 : 1;
+          for (let hasMore = true; hasMore; ) {
+            const current = await page({
+              limit: LIMIT,
+              peek: true,
+              sort,
+              ...(anchor === undefined ? {} : { [way]: anchor }),
+            });
+            const ids = current.data.map((row) => row._id);
+            if (way === "beforeId") ids.reverse();
+            const at = `${label} ${way} ${JSON.stringify(sort)} @${seen}`;
+            assertEquals(ids, order.slice(seen, seen + LIMIT), at);
+            seen += ids.length;
+            assertEquals(current.hasMore, seen < order.length, at);
+            hasMore = current.hasMore === true;
+            anchor = ids.at(-1);
+          }
+          assertEquals(seen, order.length);
+        }
+      }
+    }
+  });
+});
+
 test("paginate: a clean page carries no skippedInvalid and logs nothing", async (t) => {
   await withDatabase(t.name, async (db) => {
     const people = await collection(db, "people", { name: v.string() });
