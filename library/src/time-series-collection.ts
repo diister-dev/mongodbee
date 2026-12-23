@@ -426,21 +426,30 @@ export async function timeSeriesCollection<
     const parsed = v.safeParse(schema, withBoundMeta(doc, bound));
     if (!parsed.success) throw new DocumentValidationError(parsed, doc);
     const output = parsed.output as Record<string, unknown>;
-    const time = output[timeField];
-    if (!(time instanceof Date)) {
+    if (!(output[timeField] instanceof Date)) {
       throw new TimeSeriesDefinitionError(
         `timeSeriesCollection("${collectionName}"): "${timeField}" must be a Date once validated; MongoDB refuses a measurement whose timeField is not a BSON date`,
       );
     }
-    if (Number.isNaN(time.getTime())) {
-      throw new TimeSeriesDefinitionError(
-        `timeSeriesCollection("${collectionName}"): "${timeField}" is an invalid Date, which the driver would store as 1970-01-01; declare it with v.date()`,
-      );
-    }
+    refuseInvalidDates(output, "");
     return sanitizeForMongoDB(output, {
       undefinedBehavior: opts.undefinedBehavior || "remove",
       deep: true,
     }) as m.Document;
+  }
+
+  /** No validator of the server's would see that the date is wrong. */
+  function refuseInvalidDates(value: unknown, path: string): void {
+    if (value instanceof Date) {
+      if (!Number.isNaN(value.getTime())) return;
+      throw new TimeSeriesDefinitionError(
+        `timeSeriesCollection("${collectionName}"): "${path}" is an invalid Date, which the driver would store as 1970-01-01; declare it with v.date()`,
+      );
+    }
+    if (!Array.isArray(value) && !isPlainRecord(value)) return;
+    for (const [key, item] of Object.entries(value)) {
+      refuseInvalidDates(item, path === "" ? key : `${path}.${key}`);
+    }
   }
 
   function withBoundMeta(
@@ -530,6 +539,7 @@ export async function timeSeriesCollection<
       if (value === undefined) fail(`"${key}" is undefined`);
       const parsed = v.safeParse(entry as v.GenericSchema, value);
       if (!parsed.success) throw new DocumentValidationError(parsed, added);
+      refuseInvalidDates(parsed.output, `${metaField}.${key}`);
       if (key in current && !dirtyEquivalent(current[key], parsed.output)) {
         fail(
           `"${key}" is already bound to ${JSON.stringify(current[key])} on this view`,

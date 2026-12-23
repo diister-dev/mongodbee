@@ -904,17 +904,36 @@ test({
         db,
         "readings",
         defineTimeSeries({
-          schema: v.object({ at: v.instance(Date), n: v.number() }),
+          schema: v.object({
+            at: v.instance(Date),
+            meta: v.object({ day: v.instance(Date) }),
+            seen: v.optional(v.array(v.object({ at: v.instance(Date) }))),
+          }),
           timeField: "at",
+          metaField: "meta",
         }),
         AUTO,
       );
-      await assertRejects(
-        () => readings.insertOne({ at: new Date("2026-13-45"), n: 1 }),
+      const invalid = new Date("2026-13-45");
+      const at = new Date(-1);
+      const meta = { day: at };
+      for (const [path, measurement] of [
+        ["at", { at: invalid, meta }],
+        ["meta.day", { at, meta: { day: invalid } }],
+        ["seen.1.at", { at, meta, seen: [{ at }, { at: invalid }] }],
+      ] as const) {
+        await assertRejects(
+          () => readings.insertMany([{ at, meta }, measurement as never]),
+          TimeSeriesDefinitionError,
+          `"${path}" is an invalid Date`,
+        );
+      }
+      assertThrows(
+        () => readings.withMeta({ day: invalid }),
         TimeSeriesDefinitionError,
-        "invalid Date",
+        '"meta.day" is an invalid Date',
       );
-      await readings.insertOne({ at: new Date(-1), n: 2 });
+      await readings.insertOne({ at, meta });
       const [stored] = await readings.find().toArray();
       assertEquals(stored.at, new Date("1969-12-31T23:59:59.999Z"));
       assertEquals(await readings.countDocuments(), 1);
