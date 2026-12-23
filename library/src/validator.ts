@@ -407,7 +407,7 @@ function constructorToValidator(
             let isRequired = true;
             // Not required if optional and no default value
             if (
-              type == "optional" &&
+              (type == "optional" || type == "exact_optional") &&
               !(value as v.OptionalSchema<any, any>).default
             ) {
               isRequired = false;
@@ -534,7 +534,8 @@ function constructorToValidator(
           description: s.message ?? `must be an array`,
         };
       }
-      case "optional": {
+      case "optional":
+      case "exact_optional": {
         const s = schema as v.OptionalSchema<any, any>;
         return constructorToValidator(s.wrapped, ctx);
       }

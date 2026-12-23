@@ -259,7 +259,8 @@ export class SchemaNavigator {
         );
         break;
       }
-      case "optional": {
+      case "optional":
+      case "exact_optional": {
         this.navigateOptionalSchema(
           schema as v.OptionalSchema<UnknownSchema, never>,
           visitor,
@@ -692,6 +693,7 @@ export class SchemaNavigator {
       "map",
       "set",
       "optional",
+      "exact_optional",
       "nullable",
       "nullish",
     ].includes(type);
