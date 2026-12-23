@@ -23,8 +23,6 @@
  * hidden fields, makes the two agree by construction.
  */
 
-import { getNestedValue } from "./dot-notation.ts";
-
 /** Single MongoDB aggregation stage (already-built object form). */
 type AggregationStage = Record<string, unknown>;
 
@@ -76,6 +74,34 @@ export function buildSortMachinery(
 }
 
 /**
+ * The anchor's value at a sort `field`. Throws when the path crosses an
+ * array: `$sort` ranks such a document by one of the array's items, which no
+ * single anchor value stands for. Read as missing, it restarted the walk at
+ * page 1 forever. A position (`"lines.0.price"`) names one item for a query,
+ * but not for an aggregation expression: `positions` says which one compares.
+ */
+function anchorValueAt(
+  anchorDoc: Record<string, unknown>,
+  field: string,
+  positions: boolean,
+): unknown {
+  const segments = field.split(".");
+  let current: unknown = anchorDoc;
+  for (const [index, segment] of segments.entries()) {
+    if (typeof current !== "object" || current === null) return undefined;
+    if (Array.isArray(current) && !(positions && /^\d+$/.test(segment))) {
+      throw new Error(
+        `paginate: cannot anchor a cursor on "${field}", "${segments.slice(0, index).join(".")}" is an ARRAY in the anchor document: ` +
+          "$sort ranks the document by one of its items, so no cursor can agree with the sort. " +
+          "Sort on a field holding one value; a `$lookup` result needs an `$unwind` in `sortPipeline` first",
+      );
+    }
+    current = (current as Record<string, unknown>)[segment];
+  }
+  return current;
+}
+
+/**
  * Build the cursor filter for the sortPipeline path: an `$expr` ladder over
  * the hidden sort keys, anchored on a document that was resolved THROUGH the
  * sort pipeline. Anchor values are normalized `?? null` to mirror
@@ -93,7 +119,7 @@ export function buildExprCursorFilter(
   const { fields, aliases, hiddenSort } = machinery;
   const isForward = direction === "after";
   const anchorValue = (i: number): unknown =>
-    getNestedValue(anchorDoc, fields[i]) ?? null;
+    anchorValueAt(anchorDoc, fields[i], false) ?? null;
 
   const conditions: unknown[] = [];
   for (let i = 0; i < fields.length; i++) {
@@ -578,7 +604,7 @@ export function buildCursorLadderBranches(opts: {
   const pins: Record<string, unknown> = {};
   for (const field of fields) {
     const op = (opts.sortObj[field] === 1) === isForward ? "$gt" : "$lt";
-    const anchorValue = getNestedValue(opts.anchorDoc, field);
+    const anchorValue = anchorValueAt(opts.anchorDoc, field, true);
     const rungs = cursorRungBranches(
       field,
       anchorValue,

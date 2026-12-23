@@ -118,6 +118,63 @@ test("paginate: a mixed-type sort field walks the whole set in $sort order", asy
   });
 });
 
+test("paginate: a sort path that crosses an array fails loud from page 2, instead of serving page 1 forever", async (t) => {
+  await withDatabase(t.name, async (db) => {
+    const orders = await collection(db, "orders", {
+      _id: dbId("order"),
+      buyer: v.string(),
+      lines: v.array(v.object({ price: v.number() })),
+    });
+    for (let i = 0; i < 4; i++) {
+      await orders.insertOne({ buyer: `b${i}`, lines: [{ price: i }] });
+    }
+    const buyers = db.collection<{ _id: string; rank: number }>("buyers");
+    await buyers.insertMany(
+      [0, 1, 2, 3].map((rank) => ({ _id: `b${rank}`, rank })),
+    );
+    const secondPage = async (options: Record<string, unknown>) => {
+      const first = await orders.paginate({}, { limit: 2, ...options });
+      const second = await orders.paginate(
+        {},
+        { limit: 2, ...options, afterId: first.data[1]._id },
+      );
+      return second.data.map(({ buyer }) => buyer);
+    };
+    const joined = [
+      {
+        $lookup: {
+          from: "buyers",
+          localField: "buyer",
+          foreignField: "_id",
+          as: "who",
+        },
+      },
+    ];
+
+    await assertRejects(
+      () => secondPage({ sort: { "lines.price": 1 } }),
+      Error,
+      '"lines" is an ARRAY',
+    );
+    await assertRejects(
+      () => secondPage({ sort: { "who.rank": 1 }, sortPipeline: () => joined }),
+      Error,
+      '"who" is an ARRAY',
+    );
+    assertEquals(await secondPage({ sort: { "lines.0.price": 1 } }), [
+      "b2",
+      "b3",
+    ]);
+    assertEquals(
+      await secondPage({
+        sort: { "who.rank": 1 },
+        sortPipeline: () => [...joined, { $unwind: "$who" }],
+      }),
+      ["b2", "b3"],
+    );
+  });
+});
+
 test("paginate: an array or regex anchor fails loud, not silently wrong", async (t) => {
   await withDatabase(t.name, async (db) => {
     const things = await collection(db, "things", ThingSchema);
