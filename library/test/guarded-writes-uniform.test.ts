@@ -606,6 +606,53 @@ test("a filter naming _type or _scope narrows a write, never widens it", async (
   });
 });
 
+test("a dotted update under an optional or nullable parent is checked against the schema", async (t) => {
+  await withDatabase(t.name, async (db) => {
+    const size = v.object({ n: v.number() });
+    const fields = {
+      plain: size,
+      maybe: v.optional(size),
+      nullish: v.nullish(v.object({ deep: v.nullable(size) })),
+      tags: v.optional(v.array(v.string())),
+    };
+    const box = {
+      plain: { n: 0 },
+      maybe: { n: 0 },
+      nullish: { deep: { n: 0 } },
+      tags: ["a"],
+    };
+    const single = await collection(db, "single", fields);
+    const multi = await multiCollection(db, "multi", { box: fields });
+    const scoped = await scopedMultiCollection(db, "scoped", {
+      schemaManagement: "auto",
+      scope: v.string(),
+      types: { box: fields },
+    });
+    const view = scoped.scope("a");
+    const singleId = await single.insertOne(box);
+    const multiId = await multi.insertOne("box", box);
+    const scopedId = await view.insertOne("box", box);
+    for (const update of [
+      (set: never) => single.updateOne({ _id: singleId }, { $set: set }),
+      (set: never) => multi.updateOne("box", multiId, set),
+      (set: never) => view.updateOne("box", scopedId, set),
+    ]) {
+      for (const [path, good, bad] of [
+        ["plain.n", 1, "x"],
+        ["maybe.n", 1, "x"],
+        ["nullish.deep.n", 1, "x"],
+        ["tags.0", "b", 1],
+      ] as const) {
+        await update({ [path]: good } as never);
+        const refused = await assertRejects(() =>
+          update({ [path]: bad } as never),
+        );
+        assertEquals((refused as Error).name, "ValiError", path);
+      }
+    }
+  });
+});
+
 test("collection: a pipeline update passes as is", async (t) => {
   await withDatabase(t.name, async (db) => {
     const accounts = await collection(db, "accounts", accountFields);

@@ -105,14 +105,19 @@ export function extractSchemaPaths(
 
   while (toProcess.length > 0) {
     const { key, value } = toProcess.pop()!;
+    // The paths under an optional or nullable parent are those of what it wraps.
+    let parent = value;
+    while ("wrapped" in parent) {
+      parent = parent.wrapped as v.BaseSchema<any, any, any>;
+    }
 
     if (
-      value.type === "object" ||
-      value.type === "loose_object" ||
-      value.type === "strict_object"
+      parent.type === "object" ||
+      parent.type === "loose_object" ||
+      parent.type === "strict_object"
     ) {
       // loose/strict objects expose the same .entries shape as object.
-      const objectValue = value as v.ObjectSchema<any, any>;
+      const objectValue = parent as v.ObjectSchema<any, any>;
       for (const k in objectValue.entries) {
         const v = objectValue.entries[k as keyof typeof objectValue];
         toProcess.push({
@@ -120,17 +125,15 @@ export function extractSchemaPaths(
           value: v,
         });
       }
-    } else if (value.type === "array") {
+    } else if (parent.type === "array") {
+      const { item } = parent as v.ArraySchema<any, any>;
       // Support for array using wildcard notation
-      toProcess.push({
-        key: [...key, `$[]`],
-        value: (value as v.ArraySchema<any, any>).item,
-      });
+      toProcess.push({ key: [...key, `$[]`], value: item });
 
       // Support for array using numeric indices
       toProcess.push({
         key: [...key, (v: string) => !isNaN(Number(v))],
-        value: (value as v.ArraySchema<any, any>).item,
+        value: item,
       });
     }
 
