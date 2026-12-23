@@ -855,6 +855,33 @@ test({
 });
 
 test({
+  name: "Time series: an invalid date is refused, not stored as 1970",
+  ignore: needs8,
+  fn: async (t) => {
+    await withDatabase(t.name, async (db) => {
+      const readings = await timeSeriesCollection(
+        db,
+        "readings",
+        defineTimeSeries({
+          schema: v.object({ at: v.instance(Date), n: v.number() }),
+          timeField: "at",
+        }),
+        AUTO,
+      );
+      await assertRejects(
+        () => readings.insertOne({ at: new Date("2026-13-45"), n: 1 }),
+        TimeSeriesDefinitionError,
+        "invalid Date",
+      );
+      await readings.insertOne({ at: new Date(-1), n: 2 });
+      const [stored] = await readings.find().toArray();
+      assertEquals(stored.at, new Date("1969-12-31T23:59:59.999Z"));
+      assertEquals(await readings.countDocuments(), 1);
+    });
+  },
+});
+
+test({
   name: "Time series: option drift is applied when collMod accepts it and refused otherwise",
   ignore: needs8,
   fn: async (t) => {

@@ -409,9 +409,15 @@ export async function timeSeriesCollection<
     const parsed = v.safeParse(schema, withBoundMeta(doc, bound));
     if (!parsed.success) throw new DocumentValidationError(parsed, doc);
     const output = parsed.output as Record<string, unknown>;
-    if (!(output[timeField] instanceof Date)) {
+    const time = output[timeField];
+    if (!(time instanceof Date)) {
       throw new TimeSeriesDefinitionError(
         `timeSeriesCollection("${collectionName}"): "${timeField}" must be a Date once validated; MongoDB refuses a measurement whose timeField is not a BSON date`,
+      );
+    }
+    if (Number.isNaN(time.getTime())) {
+      throw new TimeSeriesDefinitionError(
+        `timeSeriesCollection("${collectionName}"): "${timeField}" is an invalid Date, which the driver would store as 1970-01-01; declare it with v.date()`,
       );
     }
     return sanitizeForMongoDB(output, {
