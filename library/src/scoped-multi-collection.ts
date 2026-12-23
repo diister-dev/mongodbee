@@ -48,7 +48,9 @@ import {
   type GuardedFindOneAndUpdateOptions,
   type GuardedUpdateOptions,
   type TypedUpdateOneOptions,
+  guardedFilter,
   guardedUpdateOps,
+  guardedUpsertFilter,
   type GuardedWriteResult,
   upsertInsertFields,
 } from "./guarded-write.ts";
@@ -1028,7 +1030,10 @@ export async function scopedMultiCollection<S extends AnySchema>(
         );
         if (Object.keys(onInsert).length > 0) ops.$setOnInsert = onInsert;
       }
-      const guard = { ...filter, _type: typeName, _scope: scopeId };
+      const owned = { _type: typeName, _scope: scopeId };
+      const guard = upsert
+        ? guardedUpsertFilter(operation, owned, filter)
+        : guardedFilter(owned, filter);
       return { ops, guard, upsert };
     }
 
@@ -1541,11 +1546,10 @@ export async function scopedMultiCollection<S extends AnySchema>(
           const typeName = type as string;
           const session = sessionContext.getSession();
           const result = await collection.deleteMany(
-            {
-              ...(filter as Record<string, unknown>),
-              _type: typeName,
-              _scope: scopeId,
-            },
+            guardedFilter(
+              { _type: typeName, _scope: scopeId },
+              filter as Record<string, unknown>,
+            ),
             { session },
           );
           if (!result.acknowledged) throw new Error("Delete failed");
@@ -2754,10 +2758,7 @@ function buildScopedStageBuilder<T extends ScopedMultiCollectionTypes>(
   };
   const stage: ScopedStageBuilder<T> = {
     match: (type, filter) => ({
-      $match: {
-        _type: type as string,
-        ...filter,
-      },
+      $match: guardedFilter({ _type: type as string }, filter),
     }),
     unwind: (_type, field) => ({ $unwind: `$${field}` }),
     lookup: (type, localField, foreignField, asOrOptions) =>

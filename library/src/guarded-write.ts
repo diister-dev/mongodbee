@@ -97,6 +97,39 @@ function fieldConditions(
   });
 }
 
+/** `filter` within `guard`. A field both name must meet the two conditions, as
+ *  in the reads: neither replaces the other, which would widen the write. */
+export function guardedFilter(
+  guard: Record<string, unknown>,
+  filter: Record<string, unknown> = {},
+): Record<string, unknown> {
+  return Object.keys(guard).some((key) => key in filter)
+    ? { $and: [guard, filter] }
+    : { ...guard, ...filter };
+}
+
+/** `guardedFilter` for an upsert, whose insert always holds the guard's own
+ *  values: a filter that may ask for others is refused. MongoDB also refuses
+ *  the same equality twice, so the guard's is the only one sent. */
+export function guardedUpsertFilter(
+  operation: string,
+  guard: Record<string, unknown>,
+  filter: Record<string, unknown>,
+): Record<string, unknown> {
+  for (const [key, condition] of fieldConditions(filter, [])) {
+    if (!(key in guard)) continue;
+    const { $eq: value = condition } = isPlainRecord(condition)
+      ? condition
+      : {};
+    if (value !== guard[key]) {
+      throw new Error(
+        `${operation}: an upsert's filter cannot constrain "${key}" to anything else than the value it inserts, which is already part of the filter. Leave "${key}" out`,
+      );
+    }
+  }
+  return { ...filter, ...guard };
+}
+
 /** The pattern of a regex condition, or undefined when it is not one, or one
  *  only the server can read. */
 function patternOf(condition: unknown): RegExp | undefined {

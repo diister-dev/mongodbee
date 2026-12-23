@@ -24,7 +24,9 @@ import {
   type GuardedFindOneAndUpdateOptions,
   type GuardedUpdateOptions,
   type TypedUpdateOneOptions,
+  guardedFilter,
   guardedUpdateOps,
+  guardedUpsertFilter,
   type GuardedWriteResult,
   upsertInsertFields,
 } from "./guarded-write.ts";
@@ -281,10 +283,7 @@ function createMultiStageBuilder<T extends MultiCollectionSchema>(
 ): StageBuilder<T> {
   const stage: StageBuilder<T> = {
     match: (key, filter) => ({
-      $match: {
-        _type: key as string,
-        ...filter,
-      },
+      $match: guardedFilter({ _type: key as string }, filter),
     }),
     unwind: (_key, field) => ({
       $unwind: `$${field}`,
@@ -891,7 +890,11 @@ export async function multiCollection<const T extends MultiCollectionSchema>(
       });
       if (Object.keys(onInsert).length > 0) ops.$setOnInsert = onInsert;
     }
-    return { ops, guard: { ...filter, _type: typeName }, upsert };
+    const owned = { _type: typeName };
+    const guard = upsert
+      ? guardedUpsertFilter(operation, owned, filter)
+      : guardedFilter(owned, filter);
+    return { ops, guard, upsert };
   }
 
   const opts: DriverCollectionOptions & CollectionOptions = {
@@ -1949,13 +1952,10 @@ export async function multiCollection<const T extends MultiCollectionSchema>(
       const run = async () => {
         const session = sessionContext.getSession();
 
-        // Combine the user filter with the type filter
-        const combinedFilter = {
-          ...toStoredFilter(filter),
-          _type: key as string,
-        };
-
-        const result = await collection.deleteMany(combinedFilter, { session });
+        const result = await collection.deleteMany(
+          guardedFilter({ _type: key as string }, toStoredFilter(filter)),
+          { session },
+        );
 
         if (!result.acknowledged) {
           throw new Error("Delete failed");
