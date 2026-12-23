@@ -110,6 +110,7 @@ const NON_NULLABLE_SORT_FIELDS: ReadonlySet<string> = new Set([
 export { dbId, refId } from "./ids.ts";
 
 type CollectionOptions = {
+  /** Refuse a `deleteMany` or `deleteAny` whose filter is empty or only holds undefined values (default: true) */
   safeDelete?: boolean;
   enableWatching?: boolean;
   /** How to handle undefined values in updates: 'remove' | 'ignore' | 'error' */
@@ -904,6 +905,18 @@ export async function multiCollection<const T extends MultiCollectionSchema>(
     },
     ...options,
   };
+
+  // MongoDB reads an undefined value as null: `{ tenantId: undefined }` would
+  // delete every document without a tenantId. Unlike `collection`, a filter on
+  // `_id` alone passes: it names its documents, and `deleteId` throws on a miss.
+  function refuseEmptyDelete(filter: unknown): void {
+    if (
+      opts.safeDelete &&
+      Object.values(toStoredFilter(filter)).every((it) => it === undefined)
+    ) {
+      throw new Error("Filter is empty");
+    }
+  }
 
   async function applyValidator() {
     const modelValidators = createMetadataSchemas();
@@ -1950,6 +1963,7 @@ export async function multiCollection<const T extends MultiCollectionSchema>(
     },
     async deleteMany(key, filter) {
       const run = async () => {
+        refuseEmptyDelete(filter);
         const session = sessionContext.getSession();
 
         const result = await collection.deleteMany(
@@ -1976,6 +1990,7 @@ export async function multiCollection<const T extends MultiCollectionSchema>(
     },
     async deleteAny(filter) {
       const run = async () => {
+        refuseEmptyDelete(filter);
         const session = sessionContext.getSession();
 
         const result = await collection.deleteMany(toStoredFilter(filter), {
