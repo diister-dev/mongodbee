@@ -82,8 +82,9 @@ function isOperatorRecord(value: unknown): value is Record<string, unknown> {
 
 /**
  * The equality conditions of a filter — what MongoDB itself copies into the
- * document an upsert inserts. Top-level `$` operators and the `ignored` keys
- * (the view's own injected fields) are left out.
+ * document an upsert inserts, those under a `$and` included. A regular
+ * expression is a pattern, which it copies nothing from. The other `$`
+ * operators and the `ignored` keys (the view's own injected fields) are left out.
  */
 export function filterEqualities(
   filter: Record<string, unknown>,
@@ -91,7 +92,14 @@ export function filterEqualities(
 ): Record<string, unknown> {
   const equalities: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(filter)) {
+    if (key === "$and" && Array.isArray(value)) {
+      for (const part of value.filter(isPlainRecord)) {
+        Object.assign(equalities, filterEqualities(part, ignored));
+      }
+      continue;
+    }
     if (key.startsWith("$") || ignored.includes(key)) continue;
+    if (value instanceof RegExp) continue;
     if (isOperatorRecord(value)) {
       if ("$eq" in value) equalities[key] = value.$eq;
       continue;
@@ -99,28 +107,6 @@ export function filterEqualities(
     equalities[key] = value;
   }
   return equalities;
-}
-
-/** The equalities under the `$and`s of a filter, which MongoDB copies too. */
-function nestedEqualities(
-  filter: Record<string, unknown>,
-  ignored: readonly string[],
-): Record<string, unknown> {
-  const parts = Array.isArray(filter.$and) ? filter.$and : [];
-  const equalities: Record<string, unknown> = {};
-  for (const part of parts.filter(isPlainRecord)) {
-    Object.assign(
-      equalities,
-      nestedEqualities(part, ignored),
-      filterEqualities(part, ignored),
-    );
-  }
-  return Object.fromEntries(
-    // `{ name: /x/ }` is a pattern, which MongoDB copies nothing from.
-    Object.entries(equalities).filter(
-      ([, value]) => !(value instanceof RegExp),
-    ),
-  );
 }
 
 /** `{ "a.b": 1, c: 2 }` → `{ a: { b: 1 }, c: 2 }`, merging into existing objects. */
@@ -272,7 +258,6 @@ export function upsertInsertFields(input: {
   const ignored = input.ignored ?? [];
   const equalities = filterEqualities(input.filter, ignored);
   const candidate = expandDottedPaths({
-    ...nestedEqualities(input.filter, ignored),
     ...equalities,
     ...input.setOnInsert,
     ...input.values,

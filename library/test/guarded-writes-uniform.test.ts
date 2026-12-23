@@ -11,6 +11,7 @@ import { withDatabase } from "./+shared.ts";
 import { collection } from "../src/collection.ts";
 import { multiCollection } from "../src/multi-collection.ts";
 import { defineModel } from "../src/multi-collection-model.ts";
+import { scopedMultiCollection } from "../src/scoped-multi-collection.ts";
 import { removeField } from "../src/sanitizer.ts";
 import { increment } from "../src/update-operators.ts";
 import * as v from "../src/schema.ts";
@@ -380,6 +381,51 @@ test("upsert: the equalities under a filter's $and land in the inserted document
         [{ ...expected, runs: 2 }],
         "the second upsert finds what the first one inserted",
       );
+    }
+  });
+});
+
+test("upsert: run twice, it leaves one document, wherever its filter holds the equalities and whatever the schema transforms", async (t) => {
+  const plain = v.optional(v.string());
+  const lowered = v.optional(v.pipe(v.string(), v.toLowerCase()));
+  const filters = {
+    topLevel: { email: "A@X" },
+    nested: { $and: [{ email: "A@X" }] },
+    both: { team: "Red", $and: [{ email: "A@X" }] },
+    bothReversed: { $and: [{ team: "Red" }], email: "A@X" },
+  };
+  await withDatabase(t.name, async (db) => {
+    for (const [kind, text] of Object.entries({ plain, lowered })) {
+      for (const [name, filter] of Object.entries(filters)) {
+        const label = `${kind}_${name}`;
+        const fields = { email: text, team: text, hits: v.number() };
+        const people = await collection(db, `c_${label}`, fields);
+        const multi = await multiCollection(db, `m_${label}`, {
+          person: fields,
+        });
+        const scoped = await scopedMultiCollection(db, `s_${label}`, {
+          scope: v.string(),
+          types: { person: fields },
+        });
+        const view = scoped.scope("s");
+        const upsert = { upsert: true };
+        for (let round = 0; round < 2; round++) {
+          await people.updateOne(filter, { $inc: { hits: 1 } }, upsert);
+          const hit = { hits: increment(1) };
+          await multi.updateWhere("person", filter, hit, upsert);
+          await view.findOneAndUpdate("person", filter, hit, upsert);
+        }
+        for (const target of [people, multi, scoped]) {
+          const stored = await target.collection
+            .find({ hits: { $exists: true } } as never)
+            .toArray();
+          assertEquals(
+            stored.map((doc) => (doc as { hits?: number }).hits),
+            [2],
+            label,
+          );
+        }
+      }
     }
   });
 });
