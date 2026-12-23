@@ -556,8 +556,8 @@ function cursorRungBranches(
   // NaN sits at the BOTTOM of the number bracket for `$sort`, but every
   // range comparison against NaN matches nothing (measured: `{$gt: NaN}` is
   // empty, `{$lt: v}` skips NaN). Equality on NaN works, so pins are fine.
-  const anchorIsNaN =
-    typeof anchorValue === "number" && Number.isNaN(anchorValue);
+  // A Decimal128 or a Double is an object, which only its text tells is NaN.
+  const anchorIsNaN = bracket === 0 && String(anchorValue) === "NaN";
   if (op === "$gt") {
     if (bracket === null) return [{ [field]: { $ne: null } }];
     const above = BSON_TYPE_BRACKETS.slice(bracket + 1).flat();

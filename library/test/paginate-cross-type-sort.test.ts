@@ -24,7 +24,7 @@ import { withDatabase } from "./+shared.ts";
 import { collection } from "../src/collection.ts";
 import * as v from "../src/schema.ts";
 import { dbId } from "../src/ids.ts";
-import { Binary, Long, ObjectId, Timestamp } from "mongodb";
+import { Binary, Decimal128, Long, ObjectId, Timestamp } from "mongodb";
 
 const ThingSchema = {
   _id: dbId("thing"),
@@ -40,9 +40,11 @@ const VALUES: unknown[] = [
   null,
   NaN, // $sort ranks it below every number; range operators never match it
   NaN,
+  Decimal128.fromString("NaN"),
   1,
   2.5,
   2.5, // duplicate number (tie-break inside a bracket)
+  Decimal128.fromString("2.50"),
   Long.fromNumber(3),
   "alpha",
   "beta",
