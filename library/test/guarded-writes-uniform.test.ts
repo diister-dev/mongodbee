@@ -12,6 +12,7 @@ import { collection } from "../src/collection.ts";
 import { multiCollection } from "../src/multi-collection.ts";
 import { defineModel } from "../src/multi-collection-model.ts";
 import { removeField } from "../src/sanitizer.ts";
+import { increment } from "../src/update-operators.ts";
 import * as v from "../src/schema.ts";
 
 const inboxModel = defineModel("inbox", {
@@ -327,6 +328,59 @@ test("collection: an upsert validates the document it would insert and fills its
       "free",
       "setOnInsert does not touch an existing document",
     );
+  });
+});
+
+test("upsert: the equalities under a filter's $and land in the inserted document, before the schema's defaults", async (t) => {
+  await withDatabase(t.name, async (db) => {
+    const job = {
+      queue: v.string(),
+      state: v.optional(v.string(), "idle"),
+      runs: v.number(),
+      target: v.object({ kind: v.string(), id: v.string() }),
+    };
+    const filter = {
+      $and: [
+        { queue: "mails" },
+        { $and: [{ state: "busy" }, { runs: { $lt: 5 } }] },
+        { "target.kind": "user" },
+        { "target.id": "u1" },
+      ],
+    };
+    const expected = {
+      queue: "mails",
+      state: "busy",
+      runs: 1,
+      target: { kind: "user", id: "u1" },
+    };
+    const jobs = await collection(db, "jobs", job);
+    const multi = await multiCollection(db, "multi", { job });
+
+    for (let round = 0; round < 2; round++) {
+      await jobs.updateOne(filter, { $inc: { runs: 1 } }, { upsert: true });
+      await multi.updateWhere(
+        "job",
+        filter,
+        { runs: increment(1) },
+        { upsert: true },
+      );
+    }
+
+    for (const stored of [
+      await jobs.find({}).toArray(),
+      await multi.find("job", {}),
+    ]) {
+      assertEquals(
+        stored.map(({ queue, state, runs, target }) => ({
+          queue,
+          state,
+          runs,
+          target,
+        })),
+        [{ ...expected, runs: 2 }],
+        "the second upsert finds what the first one inserted",
+      );
+    }
   });
 });
 

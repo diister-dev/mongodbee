@@ -101,6 +101,28 @@ export function filterEqualities(
   return equalities;
 }
 
+/** The equalities under the `$and`s of a filter, which MongoDB copies too. */
+function nestedEqualities(
+  filter: Record<string, unknown>,
+  ignored: readonly string[],
+): Record<string, unknown> {
+  const parts = Array.isArray(filter.$and) ? filter.$and : [];
+  const equalities: Record<string, unknown> = {};
+  for (const part of parts.filter(isPlainRecord)) {
+    Object.assign(
+      equalities,
+      nestedEqualities(part, ignored),
+      filterEqualities(part, ignored),
+    );
+  }
+  return Object.fromEntries(
+    // `{ name: /x/ }` is a pattern, which MongoDB copies nothing from.
+    Object.entries(equalities).filter(
+      ([, value]) => !(value instanceof RegExp),
+    ),
+  );
+}
+
 /** `{ "a.b": 1, c: 2 }` → `{ a: { b: 1 }, c: 2 }`, merging into existing objects. */
 export function expandDottedPaths(
   flat: Record<string, unknown>,
@@ -250,6 +272,7 @@ export function upsertInsertFields(input: {
   const ignored = input.ignored ?? [];
   const equalities = filterEqualities(input.filter, ignored);
   const candidate = expandDottedPaths({
+    ...nestedEqualities(input.filter, ignored),
     ...equalities,
     ...input.setOnInsert,
     ...input.values,
