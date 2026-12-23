@@ -795,6 +795,66 @@ test({
 });
 
 test({
+  name: "Time series: a view bound to an object or a date sees what it inserted, and nothing else",
+  ignore: needs8,
+  fn: async (t) => {
+    await withDatabase(t.name, async (db) => {
+      const readings = await timeSeriesCollection(
+        db,
+        "readings",
+        defineTimeSeries({
+          schema: v.object({
+            at: v.date(),
+            meta: v.object({
+              place: v.object({
+                room: v.string(),
+                floor: v.object({ wing: v.string(), level: v.number() }),
+              }),
+              day: v.date(),
+            }),
+            n: v.number(),
+          }),
+          timeField: "at",
+          metaField: "meta",
+        }),
+        AUTO,
+      );
+      const at = new Date();
+      const day = new Date("2026-01-01");
+      const place = (room: string) => ({
+        room,
+        floor: { wing: "north", level: 2 },
+      });
+      const here = readings.withMeta({ place: place("a"), day });
+      await here.insertOne({ at, n: 1 });
+      await readings.insertOne({ at, meta: { place: place("b"), day }, n: 2 });
+
+      assertEquals(
+        (await here.find().toArray()).map(({ n }) => n),
+        [1],
+      );
+      assertEquals(await here.countDocuments(), 1);
+      assertEquals((await here.aggregate().toArray()).length, 1);
+
+      await assertRejects(
+        () =>
+          here.insertOne({ at, meta: { day: new Date("2026-02-02") }, n: 3 }),
+        Error,
+        "this view is bound to",
+      );
+      assertThrows(
+        () => here.withMeta({ day: new Date("2026-02-02") }),
+        TimeSeriesDefinitionError,
+        "already bound",
+      );
+
+      assertEquals((await here.deleteMany({ n: { $gte: 0 } })).deletedCount, 1);
+      assertEquals(await readings.countDocuments(), 1);
+    });
+  },
+});
+
+test({
   name: "Time series: option drift is applied when collMod accepts it and refused otherwise",
   ignore: needs8,
   fn: async (t) => {

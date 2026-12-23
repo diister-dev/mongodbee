@@ -30,6 +30,10 @@ export function deepSortObject(obj: any): any {
     return obj.map(deepSortObject);
   }
 
+  // A Date or an ObjectId has no keys: sorted, any two of them were equal.
+  const prototype = Object.getPrototypeOf(obj);
+  if (prototype !== Object.prototype && prototype !== null) return obj;
+
   const sorted: Record<string, any> = {};
   Object.keys(obj)
     .sort()

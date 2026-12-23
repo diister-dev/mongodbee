@@ -49,7 +49,7 @@ import {
 } from "./utils/ensure-time-series.ts";
 import { createLogger } from "./utils/logger.ts";
 import { isRecord } from "./utils/guards.ts";
-import { dirtyEquivalent } from "./utils/object.ts";
+import { deepSortObject, dirtyEquivalent } from "./utils/object.ts";
 import { DocumentValidationError } from "./validation-error.ts";
 
 const log = createLogger("time-series");
@@ -445,7 +445,9 @@ export async function timeSeriesCollection<
     return Object.fromEntries(
       Object.entries(bound).map(([key, value]) => [
         `${metaField}.${key}`,
-        value,
+        // MongoDB stores the keys of a meta object sorted, at every depth,
+        // and an object only equals one whose keys are in the same order.
+        deepSortObject(value),
       ]),
     );
   }
