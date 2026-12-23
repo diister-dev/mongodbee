@@ -23,6 +23,8 @@ import { PRIMARY, primaryCollection } from "../read-preference.ts";
 
 const log = createLogger("registry");
 
+const UNAUTHORIZED = 13;
+
 /**
  * Helper to get session from database client
  * @internal
@@ -330,10 +332,13 @@ export async function discoverMultiCollectionInstances(
         },
         { session },
       )) as MultiCollectionInfo | null;
-    } catch (_error) {
-      // Unreadable collection. For a non-prefix collection it is simply not one
-      // of ours; for a prefix match we can't prove it safe, so fall through to
-      // the suspicious-handling below.
+    } catch (error) {
+      // A view, or a collection this user may not read, fails on every read:
+      // the run neither migrates it nor records it as migrated. For a prefix
+      // match we can't prove it safe, so fall through to the suspicious-handling
+      // below. Any other failure may hide an instance from this read alone.
+      const { code } = error as { code?: unknown };
+      if (collInfo.type !== "view" && code !== UNAUTHORIZED) throw error;
       if (!isPrefixMatch) continue;
     }
 
@@ -708,26 +713,16 @@ export async function multiCollectionInstanceExists(
   collectionName: string,
 ): Promise<boolean> {
   log.debug(`multiCollectionInstanceExists(${collectionName})`);
-  try {
-    const session = getSessionFromDb(db);
-    const collection = primaryCollection(db, collectionName);
-    const info = (await collection.findOne(
-      {
-        _type: MULTI_COLLECTION_INFO_TYPE,
-      },
-      { session },
-    )) as MultiCollectionInfo | null;
-    log.debug(
-      `multiCollectionInstanceExists(${collectionName}): ${info !== null}`,
-    );
-    return info !== null;
-  } catch (error) {
-    log.warn(
-      `multiCollectionInstanceExists(${collectionName}) threw, treating as false:`,
-      error,
-    );
-    return false;
-  }
+  const session = getSessionFromDb(db);
+  const collection = primaryCollection(db, collectionName);
+  const info = await collection.findOne(
+    { _type: MULTI_COLLECTION_INFO_TYPE },
+    { session },
+  );
+  log.debug(
+    `multiCollectionInstanceExists(${collectionName}): ${info !== null}`,
+  );
+  return info !== null;
 }
 
 /**
@@ -842,29 +837,15 @@ export async function shouldInstanceReceiveMigration(
   collectionName: string,
   migrationId: string,
 ): Promise<boolean> {
-  try {
-    const session = getSessionFromDb(db);
-    const collection = primaryCollection(db, collectionName);
-    const migrations = (await collection.findOne(
-      {
-        _type: MULTI_COLLECTION_MIGRATIONS_TYPE,
-      },
-      { session },
-    )) as MultiCollectionMigrations | null;
+  const migrations = await getMultiCollectionMigrations(db, collectionName);
+  // No migrations document, can't receive migration
+  if (!migrations) return false;
 
-    if (!migrations) {
-      // No migrations document, can't receive migration
-      return false;
-    }
-
-    // Instance should receive migration if it was created before or at this migration
-    return !isInstanceCreatedAfterMigration(
-      migrations.fromMigrationId,
-      migrationId,
-    );
-  } catch (_error) {
-    return false;
-  }
+  // Instance should receive migration if it was created before or at this migration
+  return !isInstanceCreatedAfterMigration(
+    migrations.fromMigrationId,
+    migrationId,
+  );
 }
 
 /**
@@ -893,42 +874,30 @@ export async function shouldInstanceReceiveMigrationFromChain(
   collectionName: string,
   currentMigration: MigrationDefinition,
 ): Promise<boolean> {
-  try {
-    const session = getSessionFromDb(db);
-    const collection = primaryCollection(db, collectionName);
-    const migrations = (await collection.findOne(
-      {
-        _type: MULTI_COLLECTION_MIGRATIONS_TYPE,
-      },
-      { session },
-    )) as MultiCollectionMigrations | null;
-
-    if (!migrations) {
-      // No migrations-metadata document on this instance — we can't establish
-      // its creation point, so we don't target it. (Matches the historical
-      // behaviour of shouldInstanceReceiveMigration.)
-      return false;
-    }
-
-    const fromId = migrations.fromMigrationId;
-    if (fromId === "unknown" || fromId === "current") {
-      // Legacy / unmarked instance — apply migration to be safe.
-      return true;
-    }
-
-    // Walk current migration's chain (current → parent → grand-parent → …).
-    // If we find `fromId` anywhere, the instance was created at or before
-    // current → should receive it. Otherwise the instance is on a different
-    // branch or in the future → skip.
-    let m: MigrationDefinition | null = currentMigration;
-    while (m !== null) {
-      if (m.id === fromId) return true;
-      m = m.parent;
-    }
-    return false;
-  } catch (_error) {
+  const migrations = await getMultiCollectionMigrations(db, collectionName);
+  if (!migrations) {
+    // No migrations-metadata document on this instance — we can't establish
+    // its creation point, so we don't target it. (Matches the historical
+    // behaviour of shouldInstanceReceiveMigration.)
     return false;
   }
+
+  const fromId = migrations.fromMigrationId;
+  if (fromId === "unknown" || fromId === "current") {
+    // Legacy / unmarked instance — apply migration to be safe.
+    return true;
+  }
+
+  // Walk current migration's chain (current → parent → grand-parent → …).
+  // If we find `fromId` anywhere, the instance was created at or before
+  // current → should receive it. Otherwise the instance is on a different
+  // branch or in the future → skip.
+  let m: MigrationDefinition | null = currentMigration;
+  while (m !== null) {
+    if (m.id === fromId) return true;
+    m = m.parent;
+  }
+  return false;
 }
 /**
  * Marks an existing collection as a multi-collection instance
