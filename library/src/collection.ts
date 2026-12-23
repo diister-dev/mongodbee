@@ -44,6 +44,7 @@ import {
 import { retryOnWriteConflict } from "./utils/retry.ts";
 import { isSchemaManaged } from "./runtime-config.ts";
 import {
+  assertSortCrossesNoArray,
   assertSortResolvableBeforePipeline,
   buildCursorLadderBranches,
   buildExprCursorFilter,
@@ -1383,6 +1384,7 @@ export async function collection<
           sortStages,
           customPipeline,
         );
+        assertSortCrossesNoArray(Object.keys(sortObj), [schema], sortStages);
         const sortMachinery =
           sortStages.length > 0 ? buildSortMachinery(sortObj) : null;
 

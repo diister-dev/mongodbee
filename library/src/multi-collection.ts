@@ -69,6 +69,7 @@ import { createLogger } from "./utils/logger.ts";
 import { type Page, warnSkippedInvalid } from "./page.ts";
 import { parseStored } from "./validation-error.ts";
 import {
+  assertSortCrossesNoArray,
   assertSortResolvableBeforePipeline,
   buildCursorLadderBranches,
   buildExprCursorFilter,
@@ -1495,6 +1496,12 @@ export async function multiCollection<const T extends MultiCollectionSchema>(
           Object.keys(sortObj),
           sortStages,
           userPipeline,
+        );
+        assertSortCrossesNoArray(
+          Object.keys(sortObj),
+          keys.map((key) => schemaElements[key]),
+          // Without a sortPipeline, this surface sorts after `pipeline`.
+          sortStages.length > 0 ? sortStages : userPipeline,
         );
         const sortMachinery =
           sortStages.length > 0 ? buildSortMachinery(sortObj) : null;

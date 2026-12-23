@@ -23,6 +23,11 @@
  * hidden fields, makes the two agree by construction.
  */
 
+import type * as v from "./schema.ts";
+import { arrayCrossedBy } from "./update-operators.ts";
+
+type AnySchema = v.BaseSchema<unknown, unknown, v.BaseIssue<unknown>>;
+
 /** Single MongoDB aggregation stage (already-built object form). */
 type AggregationStage = Record<string, unknown>;
 
@@ -77,28 +82,78 @@ export function buildSortMachinery(
  * The anchor's value at a sort `field`. Throws when the path crosses an
  * array: `$sort` ranks such a document by one of the array's items, which no
  * single anchor value stands for. Read as missing, it restarted the walk at
- * page 1 forever. A position (`"lines.0.price"`) names one item for a query,
- * but not for an aggregation expression: `positions` says which one compares.
+ * page 1 forever. A position (`"lines.0.price"`) is no better: a query also
+ * reads it as a field named "0" of each item, which is missing.
  */
 function anchorValueAt(
   anchorDoc: Record<string, unknown>,
   field: string,
-  positions: boolean,
 ): unknown {
   const segments = field.split(".");
   let current: unknown = anchorDoc;
   for (const [index, segment] of segments.entries()) {
     if (typeof current !== "object" || current === null) return undefined;
-    if (Array.isArray(current) && !(positions && /^\d+$/.test(segment))) {
-      throw new Error(
-        `paginate: cannot anchor a cursor on "${field}", "${segments.slice(0, index).join(".")}" is an ARRAY in the anchor document: ` +
-          "$sort ranks the document by one of its items, so no cursor can agree with the sort. " +
-          "Sort on a field holding one value; a `$lookup` result needs an `$unwind` in `sortPipeline` first",
+    if (Array.isArray(current)) {
+      throw crossesArray(
+        field,
+        segments.slice(0, index).join("."),
+        "in the anchor document",
       );
     }
     current = (current as Record<string, unknown>)[segment];
   }
   return current;
+}
+
+function crossesArray(field: string, array: string, where: string): Error {
+  return new Error(
+    `paginate: cannot page through a sort on "${field}", "${array}" is an ARRAY ${where}: ` +
+      "$sort ranks a document by one of its items, so no cursor can agree with the sort. " +
+      "Sort on a field holding one value, stored or computed in `sortPipeline`; a `$lookup` result needs an `$unwind` there",
+  );
+}
+
+const KEEPS_FIELDS: ReadonlySet<string> = new Set([
+  "$match",
+  "$lookup",
+  "$addFields",
+  "$set",
+  "$sort",
+  "$limit",
+  "$skip",
+]);
+
+/**
+ * Refuses, from the first page, a sort whose path the schema already shows to
+ * cross an array, instead of on the page after it, which little data never
+ * reaches. `stagesBeforeSort` may turn that array into one value: a path they
+ * may rewrite is left to the anchor's own check.
+ */
+export function assertSortCrossesNoArray(
+  sortFields: readonly string[],
+  schemas: readonly AnySchema[],
+  stagesBeforeSort: AggregationStage[],
+): void {
+  const traceable = stagesBeforeSort.every((stage) =>
+    Object.keys(stage).every((name) => KEEPS_FIELDS.has(name)),
+  );
+  if (!traceable) return;
+  const rewritten = new Set(
+    [...collectIntroducedFields(stagesBeforeSort)].map(rootOf),
+  );
+  for (const field of sortFields) {
+    if (rewritten.has(rootOf(field))) continue;
+    for (const schema of schemas) {
+      const array = arrayCrossedBy(schema, field);
+      if (array !== undefined) {
+        throw crossesArray(field, array, "in the schema");
+      }
+    }
+  }
+}
+
+function rootOf(path: string): string {
+  return path.split(".")[0];
 }
 
 /**
@@ -119,7 +174,7 @@ export function buildExprCursorFilter(
   const { fields, aliases, hiddenSort } = machinery;
   const isForward = direction === "after";
   const anchorValue = (i: number): unknown =>
-    anchorValueAt(anchorDoc, fields[i], false) ?? null;
+    anchorValueAt(anchorDoc, fields[i]) ?? null;
 
   const conditions: unknown[] = [];
   for (let i = 0; i < fields.length; i++) {
@@ -604,7 +659,7 @@ export function buildCursorLadderBranches(opts: {
   const pins: Record<string, unknown> = {};
   for (const field of fields) {
     const op = (opts.sortObj[field] === 1) === isForward ? "$gt" : "$lt";
-    const anchorValue = anchorValueAt(opts.anchorDoc, field, true);
+    const anchorValue = anchorValueAt(opts.anchorDoc, field);
     const rungs = cursorRungBranches(
       field,
       anchorValue,
