@@ -9,10 +9,12 @@
 import * as v from "./schema.ts";
 import { sanitizeForMongoDB } from "./sanitizer.ts";
 import { refuseComputedWrite } from "./computed-guard.ts";
+import { getNestedValue } from "./dot-notation.ts";
 import {
   assertDisjointPaths,
   checkOperators,
   operatorDocuments,
+  overlapping,
   parseAgainst,
   refuseOperators,
   schemasAtPath,
@@ -80,6 +82,71 @@ function isOperatorRecord(value: unknown): value is Record<string, unknown> {
   );
 }
 
+/** The conditions every match meets, by field: top-level or under a `$and`. */
+function fieldConditions(
+  filter: Record<string, unknown>,
+  ignored: readonly string[],
+): [string, unknown][] {
+  return Object.entries(filter).flatMap(([key, value]) => {
+    if (key === "$and" && Array.isArray(value)) {
+      return value
+        .filter(isPlainRecord)
+        .flatMap((part) => fieldConditions(part, ignored));
+    }
+    return key.startsWith("$") || ignored.includes(key) ? [] : [[key, value]];
+  });
+}
+
+/** The pattern of a regex condition, or undefined when it is not one, or one
+ *  only the server can read. */
+function patternOf(condition: unknown): RegExp | undefined {
+  const { $regex: source, $options: options = "" } = isPlainRecord(condition)
+    ? condition
+    : { $regex: condition };
+  try {
+    if (source instanceof RegExp) {
+      // g and y are not sent: they only make `test` depend on earlier calls.
+      const flags = String(options) || source.flags.replace(/[gy]/g, "");
+      return new RegExp(source.source, flags);
+    }
+    return isPlainRecord(condition) && typeof source === "string"
+      ? new RegExp(source, String(options))
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Refuses an upsert whose insert would hold, at a field the filter matches
+ *  against a regex, a schema default that the regex does not match: the next
+ *  run would not find that document, and would insert another. */
+function refuseUnmatchedDefaults(
+  conditions: readonly [string, unknown][],
+  candidate: Record<string, unknown>,
+  inserted: Record<string, unknown>,
+  written: readonly string[],
+): void {
+  for (const [path, condition] of conditions) {
+    const pattern = patternOf(condition);
+    if (
+      !pattern ||
+      getNestedValue(candidate, path) !== undefined ||
+      written.some((other) => overlapping(path, other))
+    ) {
+      continue;
+    }
+    const value = getNestedValue(inserted, path);
+    if (value === undefined) continue;
+    const texts = Array.isArray(value) ? value : [value];
+    if (!texts.some((text) => typeof text === "string" && pattern.test(text))) {
+      throw new Error(
+        `upsert: the filter matches "${path}" against ${pattern}, and the document it would insert holds the schema's default there, which does not match: ` +
+          `the same upsert would insert another one each time. Give "${path}" a value in the update`,
+      );
+    }
+  }
+}
+
 /**
  * The equality conditions of a filter — what MongoDB itself copies into the
  * document an upsert inserts, those under a `$and` included. A regular
@@ -91,14 +158,7 @@ export function filterEqualities(
   ignored: readonly string[] = [],
 ): Record<string, unknown> {
   const equalities: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(filter)) {
-    if (key === "$and" && Array.isArray(value)) {
-      for (const part of value.filter(isPlainRecord)) {
-        Object.assign(equalities, filterEqualities(part, ignored));
-      }
-      continue;
-    }
-    if (key.startsWith("$") || ignored.includes(key)) continue;
+  for (const [key, value] of fieldConditions(filter, ignored)) {
     if (value instanceof RegExp) continue;
     if (isOperatorRecord(value)) {
       if ("$eq" in value) equalities[key] = value.$eq;
@@ -266,6 +326,12 @@ export function upsertInsertFields(input: {
     ...candidate,
     ...input.injected?.(candidate),
   }) as Record<string, unknown>;
+  refuseUnmatchedDefaults(
+    fieldConditions(input.filter, ignored),
+    candidate,
+    parsed,
+    input.written,
+  );
   const alreadyWritten = [
     ...Object.keys(equalities),
     ...input.written,

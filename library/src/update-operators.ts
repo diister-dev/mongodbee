@@ -498,7 +498,8 @@ export function operatorDocuments(
   return ops;
 }
 
-function overlapping(a: string, b: string): boolean {
+/** Whether two dot paths are the same, or one is a parent of the other. */
+export function overlapping(a: string, b: string): boolean {
   return a === b || a.startsWith(`${b}.`) || b.startsWith(`${a}.`);
 }
 

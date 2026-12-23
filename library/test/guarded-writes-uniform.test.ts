@@ -430,6 +430,94 @@ test("upsert: run twice, it leaves one document, wherever its filter holds the e
   });
 });
 
+test("upsert: a regex the schema's default does not match is refused before writing, one it matches or the update answers goes through", async (t) => {
+  await withDatabase(t.name, async (db) => {
+    const job = {
+      state: v.optional(v.string(), "idle"),
+      tags: v.optional(v.array(v.string()), ["new"]),
+      options: v.optional(v.object({ mode: v.string() }), { mode: "slow" }),
+      note: v.optional(v.string()),
+      runs: v.number(),
+    };
+    const jobs = await collection(db, "jobs", job);
+    const multi = await multiCollection(db, "multi", { job });
+    const scoped = await scopedMultiCollection(db, "scoped", {
+      scope: v.string(),
+      types: { job },
+    });
+    const surfaces = [
+      {
+        raw: jobs.collection,
+        run: (filter: object, set: object) =>
+          jobs.updateOne(
+            filter,
+            { $inc: { runs: 1 }, $set: { ...set } },
+            { upsert: true },
+          ),
+      },
+      {
+        raw: multi.collection,
+        run: (filter: object, set: object) =>
+          multi.updateWhere(
+            "job",
+            filter,
+            { runs: increment(1), ...set },
+            { upsert: true },
+          ),
+      },
+      {
+        raw: scoped.collection,
+        run: (filter: object, set: object) =>
+          scoped
+            .scope("s")
+            .findOneAndUpdate(
+              "job",
+              filter,
+              { runs: increment(1), ...set },
+              { upsert: true },
+            ),
+      },
+    ];
+    const written = { runs: { $exists: true } } as never;
+
+    for (const { raw, run } of surfaces) {
+      for (const [field, filter] of [
+        ["state", { state: /^busy/ }],
+        ["state", { $and: [{ runs: 1 }, { $and: [{ state: /^busy/ }] }] }],
+        ["state", { state: { $regex: "^BUSY", $options: "i" } }],
+        ["tags", { tags: /old/ }],
+        ["options.mode", { "options.mode": /fast/ }],
+      ] as const) {
+        await assertRejects(
+          () => run(filter, {}),
+          Error,
+          `Give "${field}" a value in the update`,
+        );
+      }
+      assertEquals(await raw.countDocuments(written), 0);
+
+      for (const [filter, set] of [
+        [{ state: /^IDLE/gi }, {}],
+        [{ $and: [{ state: { $regex: "^IDLE", $options: "i" } }] }, {}],
+        [{ tags: /^new/ }, {}],
+        [{ state: /^busy/ }, { state: "busy" }],
+        [{ "options.mode": /fast/ }, { options: { mode: "fast" } }],
+      ]) {
+        await run(filter, set);
+        await run(filter, set);
+        const stored = await raw.find(written).toArray();
+        assertEquals(
+          stored.map((doc) => (doc as { runs?: number }).runs),
+          [2],
+        );
+        await raw.deleteMany(written);
+      }
+      await run({ note: /x/ }, {});
+      assertEquals(await raw.countDocuments(written), 1);
+    }
+  });
+});
+
 test("collection: a pipeline update passes as is", async (t) => {
   await withDatabase(t.name, async (db) => {
     const accounts = await collection(db, "accounts", accountFields);
