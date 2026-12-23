@@ -16,6 +16,9 @@ import {
   multiCollectionInstanceExists,
   shouldInstanceReceiveMigration,
 } from "../../src/migration/multicollection-registry.ts";
+import { detectInstancesNeedingCatchUp } from "../../src/migration/catch-up.ts";
+import { catchUpInstances } from "../../src/migration/cli/utils/catch-up.ts";
+import { markMigrationAsApplied } from "../../src/migration/state.ts";
 import * as v from "../../src/schema.ts";
 
 const schemas = {
@@ -114,6 +117,33 @@ test("a read error on an instance's history stops the migration, which the next 
 
     await run(db);
     assertEquals(await priceIn(db, "shop:paris"), 20);
+  });
+});
+
+test("a migration is recorded once on each instance: applied, reverted, then caught up", async (t) => {
+  await withDatabase(t.name, async (db) => {
+    await addInstance(db, "shop:paris");
+    await run(db);
+    const applied = [`applied ${created.id}`, `applied ${doubled.id}`];
+    assertEquals(await historyOf(db, "shop:paris"), applied);
+    await run(db, "down");
+    assertEquals(await historyOf(db, "shop:paris"), [
+      ...applied,
+      `reverted ${doubled.id}`,
+    ]);
+
+    await addInstance(db, "shop:lyon");
+    for (const migration of [created, doubled]) {
+      await markMigrationAsApplied(db, migration.id, migration.name);
+    }
+    const chain = [created, doubled];
+    await catchUpInstances(
+      db,
+      chain,
+      await detectInstancesNeedingCatchUp(db, chain),
+    );
+    assertEquals(await priceIn(db, "shop:lyon"), 20);
+    assertEquals(await historyOf(db, "shop:lyon"), applied);
   });
 });
 
