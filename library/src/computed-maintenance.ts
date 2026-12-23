@@ -829,12 +829,15 @@ async function maintainedCall(
         );
       }
       const result = (await original(...callArgs)) as {
+        insertedIds?: Record<number, unknown>;
         upsertedIds?: Record<number, unknown>;
       };
       const upserted = Object.values(result.upsertedIds ?? {});
       const after = await readByIds(context, [
         ...before.map((document) => document._id),
         ...upserted,
+        // A later operation of the same bulk may have changed what it inserted.
+        ...(filtered.length > 0 ? Object.values(result.insertedIds ?? {}) : []),
       ]);
       affected.fromSource(plan.near, before);
       affected.fromSource(plan.near, after);
