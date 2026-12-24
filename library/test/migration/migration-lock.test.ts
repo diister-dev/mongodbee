@@ -228,6 +228,47 @@ test({
 });
 
 test({
+  name: "migration lock: the restart of a run killed between two pages waits for its lock, then says what a second run does to the first page",
+  timeout: 60_000,
+  fn: async () => {
+    await withPending(
+      async ({ db, cwd, items }) => {
+        await db.collection<Item>("items").insertMany(
+          Array.from({ length: 1_000 }, (_, i) => ({
+            _id: `real:later:${i}`,
+            n: 1,
+          })),
+        );
+        const killed = await migrateElsewhere(cwd);
+        await until(() => killed.output().includes("AT WORK"), "the first run");
+        killed.child.kill("SIGKILL");
+        await killed.exited;
+        const halfWay = [10, 1];
+        assertEquals(await items(), halfWay);
+
+        const restarted = await migrateElsewhere(cwd);
+        assertEquals(await restarted.exited, 3);
+        for (const said of [
+          "Waiting for mongodbee migrate",
+          "If it is dead, its lock frees itself within 2 s",
+          `process ${killed.child.pid} on`,
+          "the next run does not refuse",
+          "first put the documents it writes back as they were",
+        ]) {
+          assert(restarted.output().includes(said), restarted.output());
+        }
+        assertEquals(await items(), halfWay);
+
+        await migrateCommand({ cwd, force: true, lock: SHORT });
+        assertEquals(await items(), [100, 10]);
+      },
+      "",
+      `if (doc._id === "real:later:999") { ${elsewhereOnly("block(60_000);")} }`,
+    );
+  },
+});
+
+test({
   name: "migration lock: a run paused past its lease stops at its next write once another has taken over",
   timeout: 60_000,
   fn: async () => {
@@ -444,6 +485,7 @@ test("migration lock: a run waiting for one that fails in the middle of a migrat
     );
     const error = await refused;
     assert(error?.message.includes("from its first operation"));
+    assert(error?.message.includes("the next run does not refuse"));
     assert(!error?.message.includes("is really gone"));
     assertEquals(await items(), [1]);
   });

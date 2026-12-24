@@ -486,9 +486,10 @@ nothing to do.
   make sure the old process is really gone: one that is only frozen can wake up
   and transform the same documents as the new run. Check the documents the
   migration writes, then run the command again: a run started afterwards prints
-  the same warning and applies it. An orchestrator that restarts a failed job
-  starts such a run by itself: where a transform is not safe to run twice, do
-  not let it restart.
+  the same warning and applies it. An orchestrator that restarts a killed job
+  meets both: the first restart waits for the lock (40 seconds), then refuses;
+  the second applies. Allow two restarts where every transform is safe to run
+  twice, none where one is not.
 - **An interruption is forgotten** once its migration is applied, or once a
   `migrate` finds it withdrawn from the chain. That of a rollback is forgotten
   once it succeeds, or by the next `migrate` with nothing pending, which prints

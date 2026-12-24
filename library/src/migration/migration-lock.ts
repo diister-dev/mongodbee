@@ -144,9 +144,18 @@ export class MigrationInterruptedError extends Error {
   readonly migration: string;
 
   constructor(database: string, record: ApplyingRecord, mayBeAlive: boolean) {
+    const { migration, direction, holder } = record;
+    const again = direction === "up" ? "transform" : "undo";
     super(
-      `Database "${database}": ${describeInterrupted(record)}. This run was waiting for it, and applied nothing. ` +
-        `${adviseInterrupted(record, mayBeAlive)} Then run the command again.`,
+      [
+        `Database "${database}": ${describeInterrupted(record)}. This run waited for its lock, then applied nothing: it would start ${migration} from its first operation, and ${again} a second time the documents already done. What to do:`,
+        mayBeAlive &&
+          `- make sure that process ${holder.pid} on ${holder.host} is really gone: one that is only frozen can wake up and go on;`,
+        `- if running ${migration} twice over the same documents is safe, run the command again: the next run does not refuse, and starts it from its first operation;`,
+        "- if it is not (a value multiplied, moved or appended), first put the documents it writes back as they were, from a backup or by hand, then run the command again.",
+      ]
+        .filter(Boolean)
+        .join("\n"),
     );
     this.name = "MigrationInterruptedError";
     this.migration = record.migration;
@@ -775,7 +784,7 @@ export async function withMigrationLock<T>(
       const seen = describe(holder);
       if (seen !== announced) {
         console.log(
-          `Waiting for ${seen} to finish migrating "${db.databaseName}"...`,
+          `Waiting for ${seen} to finish migrating "${db.databaseName}", for ${Math.round(waitMs / 1000)} s at most. If it is dead, its lock frees itself within ${Math.ceil((leaseMs * 4) / 3000)} s...`,
         );
         announced = seen;
       }
