@@ -74,6 +74,8 @@ class Application {
   readonly #padding: Doc;
   /** How long it waits for a document a transaction of the run holds. */
   patience: number | undefined;
+  /** It ends up quiet: a source written faster than it empties never does. */
+  #actions = 300;
   #tokens = 0;
 
   constructor(db: Db, random: Random, { editsCopies, heavy }: Variant) {
@@ -189,7 +191,7 @@ class Application {
   }
 
   async acts(): Promise<void> {
-    while (this.#random() < 0.35) await this.#act();
+    while (this.#random() < 0.35 && this.#actions-- > 0) await this.#act();
   }
 
   async lost(): Promise<string[]> {
