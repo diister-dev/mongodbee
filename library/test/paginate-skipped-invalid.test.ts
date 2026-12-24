@@ -198,7 +198,7 @@ test("peek: invalid rows leave no page short and hide no page, on every surface,
   });
 });
 
-test("paginate: a page replaces its refused rows in one more query, whatever they hold in the sort field", async () => {
+test("paginate: a page replaces its refused rows in a few longer reads, whatever they hold in the sort field", async () => {
   const client = new MongoClient(TEST_URI, { monitorCommands: true });
   const db = client.db(`@TEST_pgrefused@${crypto.randomUUID().slice(0, 8)}`);
   let finds = 0;
@@ -227,7 +227,7 @@ test("paginate: a page replaces its refused rows in one more query, whatever the
       const { result: page } = await capture(() =>
         scoped.scope("a").paginate("row", {}, { limit: 3, peek: true, sort }),
       );
-      assertEquals([page.data.length, page.hasMore, finds], [3, true, 2]);
+      assertEquals([page.data.length, page.hasMore, finds], [3, true, 3]);
     }
   } finally {
     await db.dropDatabase();

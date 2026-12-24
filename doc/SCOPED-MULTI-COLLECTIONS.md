@@ -212,7 +212,7 @@ paginate<K, EN, R>(
   so duplicate sort values keep a stable, cursor-safe order.
 - **`pipeline`** — scope-safe aggregation stages (see
   [the stage builder](#the-scoped-aggregate-stage-builder)) run server-side
-  _before_ pagination — lookups, `addFields`, join-based filters, etc. When a
+  on the rows once sorted — lookups, `addFields`, join-based filters, etc. When a
   pipeline is present, `total` reflects the documents that survive the **whole**
   pipeline, not just the base `scope` + `type` match.
 - **`prepare(doc)`** — async or sync hook to enrich each validated document

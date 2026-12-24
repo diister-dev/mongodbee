@@ -56,7 +56,11 @@ export type PageView = {
   holds: Doc;
   /** The schema of its documents, or one per type; an id then starts with its type. */
   schema: AnySchema | ReadonlyMap<string, AnySchema>;
-  /** An anchor nobody holds restarts the walk, or throws and says where it was sought. */
+  /**
+   * An anchor nobody holds restarts the walk, which callers of the first two
+   * kinds rely on, or throws and says where it was sought. With `sortStages`
+   * it always throws.
+   */
   missingAnchor: "restarts" | { sought: string; safely: string };
   /** Stages the sort needs, run on every matching row. */
   sortStages: AggregationStage[];
@@ -155,23 +159,26 @@ export async function readPage<D, E, R>(
   }
 
   let toFill = peek ? size + 1 : size;
-  const cap = isPlainFind && !keeps ? toFill : undefined;
+  // Bounded, a sort without an index keeps only the page's rows in memory.
+  let bound = isPlainFind && !keeps ? toFill : Number.POSITIVE_INFINITY;
   const batch = pageBatchSize(toFill, keeps);
   const find = (bounds: m.FindOptions) =>
     collection
       .find(matching(cursor), { ...scan, ...bounds })
       .sort(readOrder as m.Sort);
   let rows = isPlainFind
-    ? find({ ...batch, limit: cap })
+    ? find({ ...batch, ...(!keeps && { limit: bound }) })
     : collection.aggregate(stages(cursor, false), { ...scan, ...batch });
   const data: R[] = [];
   let skippedInvalid = 0;
   try {
     for (let reads = 0; reads < MOST_READS && toFill > 0; reads++) {
-      if (reads === cap) {
-        // The cap also counted the rows the schema refused: read on without it.
+      if (reads === bound) {
+        // It counted the rows the schema refused too: read on, ten times further.
         await rows.close();
-        rows = find({ skip: cap });
+        const further = Math.min(bound * 10, MOST_READS);
+        rows = find({ skip: bound, limit: further - bound });
+        bound = further;
       }
       const row = await rows.next();
       if (!row) break;
