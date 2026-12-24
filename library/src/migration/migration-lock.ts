@@ -15,6 +15,11 @@
  * expiry and the moment another run may take over, a grace period lets the
  * commands already started finish.
  *
+ * A transaction lands at its commit, which carries no expiry. It writes to the
+ * lease's document too, so that it and a run taking over exclude each other;
+ * so do the inserts and upserts, which have no place for an expiry. Only the
+ * commands on collections and indexes have neither.
+ *
  * @module
  */
 
@@ -23,6 +28,7 @@ import process from "node:process";
 import * as m from "mongodb";
 import type { Db } from "../mongodb.ts";
 import { PRIMARY } from "../read-preference.ts";
+import { checkTransactionEnabled, getSessionContext } from "../session.ts";
 import { createLogger } from "../utils/logger.ts";
 import { getAppliedMigrationIds } from "./history.ts";
 import { getMultiModelAppliedMigrationIds } from "./multicollection-registry.ts";
@@ -37,7 +43,9 @@ const DEFAULT_WAIT_MS = 5 * 60_000;
 const DEFAULT_LEASE_MS = 30_000;
 const POLL_MS = 500;
 const DUPLICATE_KEY = 11000;
+const MAX_TIME_MS_EXPIRED = 50;
 const CONVERSION_FAILURE = 241;
+const OPERATION_NOT_SUPPORTED_IN_TRANSACTION = 263;
 const FENCED = "mongodbee-lease-over-";
 
 /** A lock write is done once the primary has it. Waiting longer for the write
@@ -49,6 +57,10 @@ const RENEWAL_BUDGET_MS = 120_000;
 
 /** How many times one command may reach the server after its expiry. */
 const MAX_LATE_SENDS = 20;
+
+/** The most documents inserted in one transaction, which the server ends after
+ *  60 s. */
+const LARGEST_TRANSACTION = 10_000;
 
 export interface MigrationLockOptions {
   /** How long to wait for another run to finish. Defaults to 5 minutes. */
@@ -88,6 +100,9 @@ type LockDocument = {
   expiresAt?: Date;
   /** What this run is in the middle of, and what earlier ones left so. */
   applying?: ApplyingRecord[];
+  /** Changed by each transaction of the holder, so that it conflicts with a
+   *  run that takes over. */
+  transactions?: number;
 };
 
 type LockState = LockDocument & { readonly free: boolean };
@@ -105,7 +120,7 @@ export class MigrationLockedError extends Error {
       `Database "${database}" is being migrated by ${describe(holder)}. ` +
         `Waited ${Math.round(waitMs / 1000)} s; nothing was applied. ` +
         "Run the command again once it is done, or wait longer with --lock-timeout <seconds>. " +
-        "If that process is dead, its lock frees itself within a minute: there is nothing to delete.",
+        "If that process is dead, its lock frees itself within two minutes: there is nothing to delete.",
     );
     this.name = "MigrationLockedError";
     this.holder = holder;
@@ -224,6 +239,7 @@ class MigrationLease {
   #lost: MigrationLockLostError | undefined;
   #closed = false;
   readonly #writing = new Set<Promise<unknown>>();
+  #turn: Promise<unknown> = Promise.resolve();
 
   constructor(db: Db, leaseMs: number) {
     // The deployment's own write concern: the lock is as durable as what the
@@ -248,13 +264,19 @@ class MigrationLease {
   ): Promise<LockState> {
     try {
       await within(
-        this.#locks.updateOne(filter, update, { upsert }),
+        // The server gives up first: a write left waiting for a transaction
+        // that holds the lock would land after we have looked.
+        this.#locks.updateOne(filter, update, {
+          upsert,
+          maxTimeMS: CONFIRMATION_MS / 2,
+        }),
         CONFIRMATION_MS,
       );
     } catch (error) {
       const { code } = error as { code?: unknown };
       if (
         code !== DUPLICATE_KEY &&
+        code !== MAX_TIME_MS_EXPIRED &&
         !(error instanceof m.MongoWriteConcernError)
       ) {
         throw error;
@@ -441,6 +463,33 @@ class MigrationLease {
     }
   }
 
+  /**
+   * Writes to the lock in the transaction of `session`. Until that one ends,
+   * nobody else can write there: another run takes the lease either before,
+   * which this write finds out, or after the commit. The expiry cannot do it:
+   * the server compares it when a statement starts, and a commit is not one.
+   */
+  async holdIn(session: m.ClientSession): Promise<void> {
+    if (this.#closed || this.#lost) await this.ensure();
+    const { matchedCount } = await this.#locks.updateOne(
+      { _id: LOCK_ID, owner: this.#owner },
+      { $inc: { transactions: 1 } },
+      { session },
+    );
+    if (matchedCount > 0) return;
+    const { holder } = await this.read();
+    this.#lost = new MigrationLockLostError(this.#locks.dbName, holder);
+    throw this.#lost;
+  }
+
+  /** Runs `transaction` after those given before it: of two open at once, one
+   *  would be refused the lock and start again. */
+  inTurn<T>(transaction: () => Promise<T>): Promise<T> {
+    const turn = this.#turn.then(transaction);
+    this.#turn = turn.catch(() => {});
+    return turn;
+  }
+
   /** Counts `write` among those the release waits for. */
   async track<T>(write: () => Promise<T>): Promise<T> {
     const running = write();
@@ -515,28 +564,11 @@ function appliedNothing(error: unknown): boolean {
   );
 }
 
-/** Makes whoever runs the transaction run it again, under a fresh expiry. */
-class LateInTransactionError extends m.MongoError {
-  constructor(cause: unknown) {
-    super("The transaction outlived the lease it was sent under", {
-      cause: cause as Error,
-    });
-    this.addErrorLabel("TransientTransactionError");
-  }
-}
-
-type Options =
-  | { upsert?: boolean; session?: { inTransaction(): boolean } }
-  | undefined;
-
-const fenced = (filter: unknown, expiresAt: Date, options: Options) =>
-  // MongoDB takes no $expr in the filter of an upsert.
-  options?.upsert
-    ? filter
-    : { $and: [filter ?? {}, { $expr: ifSentBefore(expiresAt, true) }] };
-
-/** Where a write takes its options, for those whose first argument is a filter. */
-const FILTERED_WRITES: Readonly<Record<string, number>> = {
+/** Where a write to documents takes its options. */
+const DOCUMENT_WRITES: Readonly<Record<string, number>> = {
+  insertOne: 1,
+  insertMany: 1,
+  bulkWrite: 1,
   updateOne: 2,
   updateMany: 2,
   replaceOne: 2,
@@ -547,10 +579,7 @@ const FILTERED_WRITES: Readonly<Record<string, number>> = {
   findOneAndDelete: 1,
 };
 
-const OTHER_WRITES: ReadonlySet<string> = new Set([
-  "insertOne",
-  "insertMany",
-  "bulkWrite",
+const SCHEMA_WRITES: ReadonlySet<string> = new Set([
   "drop",
   "rename",
   "createIndex",
@@ -568,33 +597,76 @@ const DATABASE_WRITES: ReadonlySet<string> = new Set([
   "renameCollection",
 ]);
 
-type BulkStatement = { filter?: unknown; update?: unknown } & Options;
-type BulkOperation = Record<string, BulkStatement>;
+type Statement = { filter?: unknown; update?: unknown; upsert?: boolean };
+type BulkOperation = Record<string, Statement>;
 
-function fencedStatement(
-  statement: BulkStatement,
-  expiresAt: Date,
-): BulkStatement {
+/** Whether `statement` can carry the expiry. An insert has nowhere to put it,
+ *  and MongoDB takes no $expr in the filter of an upsert. */
+function takesExpiry(statement: Statement): boolean {
+  return (
+    Array.isArray(statement.update) ||
+    ("filter" in statement && !statement.upsert)
+  );
+}
+
+function fencedStatement(statement: Statement, expiresAt: Date): Statement {
+  if (!takesExpiry(statement)) return statement;
   // A pipeline can check by itself, which leaves the filter to the `_id`
   // index alone: under a condition of ours, each statement is planned.
   if (Array.isArray(statement.update)) {
     const check = { $replaceWith: ifSentBefore(expiresAt, "$$ROOT") };
     return { ...statement, update: [check, ...statement.update] };
   }
-  return "filter" in statement
-    ? { ...statement, filter: fenced(statement.filter, expiresAt, statement) }
-    : statement;
+  const inTime = { $expr: ifSentBefore(expiresAt, true) };
+  return { ...statement, filter: { $and: [statement.filter ?? {}, inTime] } };
 }
 
-function fencedBulk(operations: unknown, expiresAt: Date): unknown {
-  return (operations as BulkOperation[]).map((operation) =>
-    Object.fromEntries(
-      Object.entries(operation).map(([kind, statement]) => [
-        kind,
-        fencedStatement(statement, expiresAt),
-      ]),
-    ),
-  );
+interface DocumentWrite {
+  /** How many documents it may write one by one. */
+  readonly statements: number;
+  readonly takesExpiry: boolean;
+  /** Its arguments, carrying the expiry where they can. */
+  readonly fenced: (expiresAt: Date) => unknown[];
+}
+
+function documentWrite(method: string, args: unknown[]): DocumentWrite {
+  const [first, ...rest] = args;
+  if (method === "insertOne" || method === "insertMany") {
+    const statements = Array.isArray(first) ? first.length : 1;
+    return { statements, takesExpiry: false, fenced: () => args };
+  }
+  if (method === "bulkWrite") {
+    const operations = first as BulkOperation[];
+    return {
+      statements: operations.length,
+      takesExpiry: operations.flatMap(Object.values).every(takesExpiry),
+      fenced: (expiresAt) => [
+        operations.map((operation) =>
+          Object.fromEntries(
+            Object.entries(operation).map(([kind, statement]) => [
+              kind,
+              fencedStatement(statement, expiresAt),
+            ]),
+          ),
+        ),
+        ...rest,
+      ],
+    };
+  }
+  const position = DOCUMENT_WRITES[method];
+  const { upsert } = (args[position] ?? {}) as { upsert?: boolean };
+  const statement: Statement = { filter: first, upsert };
+  if (position === 2) statement.update = args[1];
+  return {
+    statements: 1,
+    takesExpiry: takesExpiry(statement),
+    fenced: (expiresAt) => {
+      const { filter, update } = fencedStatement(statement, expiresAt);
+      return position === 2
+        ? [filter, update, ...args.slice(2)]
+        : [filter, ...rest];
+    },
+  };
 }
 
 type Method = (...args: unknown[]) => unknown;
@@ -620,56 +692,112 @@ function guarding<T extends object>(
 
 /** `db`, whose writes stop as soon as `lease` is lost. */
 function lockedDatabase(db: Db, lease: MigrationLease): Db {
-  const write =
-    (original: Method, prepare: (args: unknown[], until: Date) => unknown[]) =>
+  const sendFenced = async (
+    original: Method,
+    fenced: DocumentWrite["fenced"],
+  ) => {
+    for (let sent = 1; ; sent++) {
+      const until = await lease.ensure();
+      try {
+        return await original(...fenced(until));
+      } catch (error) {
+        if (!isFenced(error)) throw error;
+        if (!appliedNothing(error) || sent === MAX_LATE_SENDS) {
+          throw new Error(
+            `A write reached the server after the lease it was sent under, ${sent} time(s) in a row: the connection is too slow for it`,
+            { cause: error },
+          );
+        }
+        await lease.renew();
+      }
+    }
+  };
+
+  /** Sends what carries no expiry in a transaction that holds the lock. */
+  const sendHolding = async (
+    collection: m.Collection,
+    original: Method,
+    args: unknown[],
+    position: number,
+  ) => {
+    const { writeConcern = collection.writeConcern, ...options } = (args[
+      position
+    ] ?? {}) as m.InsertOneOptions;
+    await lease.ensure();
+    return await lease.inTurn(() =>
+      db.client.withSession((session) =>
+        session.withTransaction(
+          async () => {
+            await lease.holdIn(session);
+            return await original(
+              ...args.slice(0, position),
+              ...Array(Math.max(position - args.length, 0)).fill(undefined),
+              { ...options, session },
+            );
+          },
+          {
+            readPreference: PRIMARY,
+            readConcern: { level: "local" },
+            writeConcern,
+          },
+        ),
+      ),
+    );
+  };
+
+  const writeDocuments =
+    (collection: m.Collection, method: string, original: Method) =>
     (...args: unknown[]) =>
       lease.track(async () => {
-        for (let sent = 1; ; sent++) {
-          const until = await lease.ensure();
+        const position = DOCUMENT_WRITES[method];
+        const { session } = (args[position] ?? {}) as { session?: unknown };
+        if (session instanceof m.ClientSession && session.inTransaction()) {
+          await lease.holdIn(session);
+          return await original(...args);
+        }
+        const write = documentWrite(method, args);
+        // Made from within a transaction it is no part of, which holds the
+        // lock: one of its own would wait for that one, which waits for it.
+        const { getSession } = getSessionContext(db.client);
+        const enclosed = getSession()?.inTransaction() === true;
+        if (
+          !write.takesExpiry &&
+          !enclosed &&
+          write.statements <= LARGEST_TRANSACTION &&
+          (await checkTransactionEnabled(db.client, db))
+        ) {
           try {
-            return await original(...prepare(args, until));
+            return await sendHolding(collection, original, args, position);
           } catch (error) {
-            if (!isFenced(error)) throw error;
-            const last = args.at(-1) as Options;
-            if (last?.session?.inTransaction()) {
-              throw new LateInTransactionError(error);
-            }
-            if (!appliedNothing(error) || sent === MAX_LATE_SENDS) {
-              throw new Error(
-                `A write reached the server after the lease it was sent under, ${sent} time(s) in a row: the connection is too slow for it`,
-                { cause: error },
-              );
-            }
-            await lease.renew();
+            const { code } = (error ?? {}) as { code?: unknown };
+            if (code !== OPERATION_NOT_SUPPORTED_IN_TRANSACTION) throw error;
           }
         }
+        return await sendFenced(original, write.fenced);
       });
-  const asGiven = (args: unknown[]) => args;
 
-  const lockedCollection = (collection: object) =>
+  const writeSchema =
+    (original: Method) =>
+    (...args: unknown[]) =>
+      lease.track(async () => {
+        await lease.ensure();
+        return await original(...args);
+      });
+
+  const lockedCollection = (collection: m.Collection) =>
     guarding(collection, (property, original) => {
-      if (property === "bulkWrite") {
-        return write(original, ([operations, ...rest], until) => [
-          fencedBulk(operations, until),
-          ...rest,
-        ]);
-      }
-      if (OTHER_WRITES.has(property)) return write(original, asGiven);
-      const options = FILTERED_WRITES[property];
-      if (options === undefined) return undefined;
-      return write(original, ([filter, ...rest], until) => [
-        fenced(filter, until, rest[options - 1] as Options),
-        ...rest,
-      ]);
+      if (SCHEMA_WRITES.has(property)) return writeSchema(original);
+      return Object.hasOwn(DOCUMENT_WRITES, property)
+        ? writeDocuments(collection, property, original)
+        : undefined;
     });
 
   return guarding(db, (property, original) => {
     if (property === "collection") {
       return (...args: unknown[]) =>
-        lockedCollection(original(...args) as object);
+        lockedCollection(original(...args) as m.Collection);
     }
-    if (DATABASE_WRITES.has(property)) return write(original, asGiven);
-    return undefined;
+    return DATABASE_WRITES.has(property) ? writeSchema(original) : undefined;
   });
 }
 
@@ -790,6 +918,10 @@ export async function withMigrationLock<T>(
       }
     }
     if (waited() >= waitMs + CONFIRMATION_MS * 2) {
+      // Its lease is over, but a transaction it left open still holds the lock.
+      if (holder) {
+        throw new MigrationLockedError(db.databaseName, holder, waited());
+      }
       throw new Error(
         `The server did not grant the migration lock of "${db.databaseName}" within ${Math.round(waited() / 1000)} s, and names no holder: check that its primary accepts writes`,
       );

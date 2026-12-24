@@ -118,7 +118,10 @@ const SHORT = { leaseMs: LEASE_MS };
 const RUN_ARGS = "Deno" in globalThis ? ["run", "-A", "--no-check"] : [];
 
 /** A `migrate` in a process of its own, with a short lease. */
-async function migrateElsewhere(cwd: string): Promise<{
+async function migrateElsewhere(
+  cwd: string,
+  prelude = "",
+): Promise<{
   readonly child: ChildProcess;
   readonly output: () => string;
   readonly exited: Promise<number | null>;
@@ -126,7 +129,9 @@ async function migrateElsewhere(cwd: string): Promise<{
   const script = `${cwd}/run-${crypto.randomUUID()}.ts`;
   await writeFile(
     script,
-    `import { migrateCommand } from "${SRC}migration/cli/commands/migrate.ts";
+    `import { MongoClient } from "${SRC}mongodb.ts";
+import { migrateCommand } from "${SRC}migration/cli/commands/migrate.ts";
+${prelude}
 await migrateCommand({ cwd: ${JSON.stringify(cwd)}, force: true, lock: { leaseMs: ${LEASE_MS} } }).catch(() => process.exit(3));
 process.exit(0);
 `,
@@ -288,6 +293,136 @@ test({
       ]);
     }, elsewhereOnly(`process.kill(process.pid, "SIGSTOP");`));
   },
+});
+
+/** Freezes the process at its first commit after `globalThis.transformed`. */
+const STOPPED_AT_COMMIT = `const { startSession } = MongoClient.prototype;
+MongoClient.prototype.startSession = function (...args) {
+  const session = startSession.apply(this, args);
+  const commit = session.commitTransaction.bind(session);
+  session.commitTransaction = (...options) => {
+    if (globalThis.transformed) {
+      globalThis.transformed = false;
+      process.stdout.write("AT COMMIT");
+      process.kill(process.pid, "SIGSTOP");
+    }
+    return commit(...options);
+  };
+  return session;
+};`;
+
+test({
+  name: "migration lock: nobody takes over from a run frozen as it commits a document written alone",
+  timeout: 60_000,
+  fn: async () => {
+    await withPending(async ({ db, cwd, items }) => {
+      // Too large for a statement that carries it twice.
+      await db
+        .collection<Item>("items")
+        .updateOne({ _id: "real:0" }, { $set: { body: "x".repeat(8 << 20) } });
+      await db.collection<Item>("items").deleteMany({ _id: { $ne: "real:0" } });
+      const paused = await migrateElsewhere(cwd, STOPPED_AT_COMMIT);
+      await until(() => paused.output().includes("AT COMMIT"), "the commit");
+      await new Promise((resolve) => setTimeout(resolve, LEASE_MS * 1.5));
+      const error = await assertRejects(
+        () =>
+          withMigrationLock(db, "other", async () => {}, {
+            ...SHORT,
+            waitMs: 0,
+          }),
+        MigrationLockedError,
+      );
+      assertEquals(error.holder.pid, paused.child.pid);
+      assertEquals(await items(), [1]);
+      paused.child.kill("SIGCONT");
+      assertEquals(await paused.exited, 0, paused.output());
+      assertEquals(await items(), [10]);
+      await migrateCommand({ cwd, force: true, lock: SHORT });
+      assertEquals(await items(), [10]);
+    }, `globalThis.transformed = true;`);
+  },
+});
+
+const HELD_WRITES: Readonly<
+  Record<string, (items: Collection<Item>) => Promise<unknown>>
+> = {
+  insertOne: (items) => items.insertOne({ _id: "new", n: 1 }),
+  insertMany: (items) => items.insertMany([{ _id: "new", n: 1 }]),
+  replaceOne: (items) =>
+    items.replaceOne({ _id: "new" }, { n: 1 }, { upsert: true }),
+  bulkWrite: (items) =>
+    items.bulkWrite([
+      {
+        replaceOne: {
+          filter: { _id: "new" },
+          replacement: { n: 1 },
+          upsert: true,
+        },
+      },
+    ]),
+};
+
+const TAKEN_OVER = [{ $set: { owner: "another run" } }];
+
+test("migration lock: a run takes over before an insert or an upsert, or after it, never during", async (t) => {
+  await withDatabase(t.name, async (db) => {
+    const items = db.collection<Item>("items");
+    const locks = db.collection(MIGRATION_LOCK_COLLECTION);
+    for (const [method, write] of Object.entries(HELD_WRITES)) {
+      let refusal: unknown;
+      const contended = withCollection(db, "items", (collection) => {
+        const original = Reflect.get(collection, method).bind(collection);
+        Reflect.set(collection, method, async (...args: unknown[]) => {
+          refusal = await locks
+            .updateOne({}, TAKEN_OVER, { maxTimeMS: 200 })
+            .catch(({ code }) => code);
+          return await Reflect.apply(original, collection, args);
+        });
+      });
+      await withMigrationLock(contended, "migrate", (locked) =>
+        write(locked.collection<Item>("items")),
+      );
+      assertEquals(refusal, 50, method);
+      assertEquals(await items.find({}).toArray(), [{ _id: "new", n: 1 }]);
+      await items.deleteMany({});
+
+      await assertRejects(
+        () =>
+          withMigrationLock(db, "migrate", async (locked) => {
+            await locks.updateOne({}, TAKEN_OVER);
+            await write(locked.collection<Item>("items"));
+          }),
+        MigrationLockLostError,
+      );
+      assertEquals(await items.countDocuments(), 0, method);
+      await locks.deleteMany({});
+    }
+  });
+});
+
+test("migration lock: a transaction begun before another run took over does not commit", async (t) => {
+  await withDatabase(t.name, async (db) => {
+    const items = db.collection<Item>("items");
+    await items.insertOne({ _id: "a", n: 1 });
+    await assertRejects(
+      () =>
+        withMigrationLock(db, "migrate", async (locked) => {
+          await db.client.withSession((session) =>
+            session.withTransaction(async () => {
+              await items.findOne({ _id: "a" }, { session });
+              await db
+                .collection(MIGRATION_LOCK_COLLECTION)
+                .updateOne({}, TAKEN_OVER);
+              await locked
+                .collection<Item>("items")
+                .updateOne({ _id: "a" }, { $set: { n: 2 } }, { session });
+            }),
+          );
+        }),
+      MigrationLockLostError,
+    );
+    assertEquals((await items.findOne({ _id: "a" }))?.n, 1);
+  });
 });
 
 test({
@@ -573,6 +708,12 @@ const LATE_WRITES: ((locked: Db) => Promise<unknown>)[] = [
         },
       },
     ]),
+  (locked) =>
+    locked
+      .collection<Item>("items")
+      .updateOne({ _id: "a" }, [{ $set: { n: { $add: ["$n", 1] } } }], {
+        upsert: true,
+      }),
 ];
 
 test("migration lock: a write that reaches the server after its lease is refused, then sent again under a new one", async (t) => {
@@ -587,7 +728,7 @@ test("migration lock: a write that reaches the server after its lease is refused
         leaseMs: 600,
       });
     }
-    assertEquals(await items.find({}).toArray(), [{ _id: "a", n: 4 }]);
+    assertEquals(await items.find({}).toArray(), [{ _id: "a", n: 5 }]);
   });
 });
 
@@ -749,7 +890,12 @@ function slowToSend(
 ): Db {
   let sent = 0;
   return withCollection(db, "items", (collection) => {
-    for (const method of ["updateMany", "deleteMany", "bulkWrite"]) {
+    for (const method of [
+      "updateOne",
+      "updateMany",
+      "deleteMany",
+      "bulkWrite",
+    ]) {
       const original = Reflect.get(collection, method).bind(collection);
       Reflect.set(collection, method, async (...args: unknown[]) => {
         if (sent++ < times) {

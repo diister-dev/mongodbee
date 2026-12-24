@@ -5,6 +5,7 @@ import { TEST_URI, withDatabase } from "../+shared.ts";
 import { type Db, MongoClient } from "../../src/mongodb.ts";
 import { createMongodbApplier } from "../../src/migration/appliers/mongodb.ts";
 import { migrationDefinition } from "../../src/migration/definition.ts";
+import { withMigrationLock } from "../../src/migration/migration-lock.ts";
 import type { MigrationRule } from "../../src/migration/types.ts";
 
 type Doc = Record<string, unknown>;
@@ -481,6 +482,33 @@ test("renameType of instances: works on a standalone server when the type has a 
 function standaloneCommand(): Db["command"] {
   return async () => ({ ok: 1, process: "mongod" });
 }
+
+test({
+  name: "flow consume: under the migration lock, a document written before every attempt is copied while it is locked",
+  timeout: 30_000,
+  fn: async (t) => {
+    await withDatabase(t.name, async (db) => {
+      const prices = db.collection<Price & { edits: number }>("prices");
+      await prices.insertOne({ _id: "p:1", cents: 100, edits: 0 });
+      const contended = withWriterBeforeBulkWrite(db, "prices", async () => {
+        await prices.updateOne({ _id: "p:1" }, { $inc: { edits: 1 } });
+      });
+      await withMigrationLock(contended, "test", (locked) =>
+        applier(locked, 10).applyOperation({
+          type: "flow_to_scope",
+          from: { kind: "collection", name: "prices" },
+          into: { collection: "archive" },
+          scope: () => "tenant:1",
+          toType: () => "price",
+          sourceDisposition: "consume",
+        }),
+      );
+      assertEquals(await prices.countDocuments(), 0);
+      const [moved] = await db.collection("archive").find({}).toArray();
+      assertEquals([moved.cents, moved.edits], [100, 21]);
+    });
+  },
+});
 
 for (const refused of [false, true]) {
   test(`transform: a document written before every attempt is locked, then ${refused ? "left as it was when its transform refuses it" : "transformed"}`, async (t) => {

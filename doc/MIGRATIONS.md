@@ -478,7 +478,8 @@ nothing to do.
   history read under the lock has a migration the simulation did not cover, the
   lock is given back and that one is simulated first.
 - **A run that dies** frees the database by itself, 40 seconds after it was last
-  heard of. There is nothing to delete.
+  heard of, or up to 90 seconds if it died in the instant before a commit: the
+  server ends the transaction it left. There is nothing to delete.
 - **A run that stops in the middle of a migration**, dead, frozen or failed:
   those waiting for it refuse to go on and say which migration was interrupted
   (`MigrationInterruptedError`), because it would start again from its first
@@ -498,11 +499,18 @@ nothing to do.
   process) and that nobody replaced takes its lease back and goes on. If another
   run took over, it stops before its next write (`MigrationLockLostError`).
   Updates and deletes also carry the expiry they were sent under: the server
-  refuses to start one after it, and it is sent again under a new one. Three
-  things remain: a command the server had already started, if it lasts more than
-  10 seconds past the expiry; an insert, an upsert or a schema command (index,
-  validator, rename, drop) sent in the instant between the check and a freeze;
-  and a primary elected with a clock more than 10 seconds ahead.
+  refuses to start one after it, and it is sent again under a new one. Inserts
+  and upserts, which cannot carry it, go in a transaction that also writes to
+  the lock, as every transaction of the run does: a run takes over before it or
+  after its commit, never in between. Three things remain:
+  - a command the server had already started, if it lasts more than 10 seconds
+    past the expiry;
+  - a command on a collection or an index (create, validator, rename, drop) sent
+    in the instant between the check and a freeze. So are the inserts and
+    upserts of a server without transactions, and those of more than 10,000
+    documents at once;
+  - a primary elected with a clock more than 10 seconds ahead, for what carries
+    the expiry.
 - **Where**: one document in `__dbee_migration_lock__`, whose dates are all the
   server's. No schema has to declare it, and it stays, empty of any holder,
   between runs. The account needs nothing more than for the history.
