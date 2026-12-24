@@ -464,6 +464,13 @@ export function createMongodbApplier(
     reporter.done();
   }
 
+  /** The way out when an interrupted run may have renamed `from` already. */
+  async function renamedAlready(from: string, to: string): Promise<string> {
+    return (await collectionExists(to))
+      ? `, but ${to} does. If an interrupted run renamed it, undo that, then run the command again: db.getCollection(${JSON.stringify(to)}).renameCollection(${JSON.stringify(from)})`
+      : "";
+  }
+
   /**
    * Helper to check if a collection exists
    */
@@ -1419,7 +1426,7 @@ export function createMongodbApplier(
         if (!(await collectionExists(operation.from))) {
           if (opts.strictValidation) {
             throw new Error(
-              `Cannot rename: collection ${operation.from} does not exist`,
+              `Cannot rename: collection ${operation.from} does not exist${await renamedAlready(operation.from, operation.to)}`,
             );
           }
           return;
@@ -1432,7 +1439,7 @@ export function createMongodbApplier(
         if (!(await collectionExists(operation.to))) {
           if (opts.strictValidation) {
             throw new Error(
-              `Cannot rename back: collection ${operation.to} does not exist`,
+              `Cannot rename back: collection ${operation.to} does not exist${await renamedAlready(operation.to, operation.from)}`,
             );
           }
           return;

@@ -71,20 +71,7 @@ import { isSchemaManaged } from "./runtime-config.ts";
 import { createLogger } from "./utils/logger.ts";
 import { type Page, warnSkippedInvalid } from "./page.ts";
 import { parseStored } from "./validation-error.ts";
-import {
-  assertSortCrossesNoArray,
-  assertSortResolvableBeforePipeline,
-  buildCursorLadderBranches,
-  buildExprCursorFilter,
-  buildSortMachinery,
-  buildSortPaginateStages,
-  composeCursorQuery,
-  composeCursorStageMatch,
-  countingPipeline,
-  normalizePaginateSort,
-  pageBatchSize,
-  type SortMachinery,
-} from "./paginate-sort.ts";
+import { readPage } from "./paginate.ts";
 import { assertLetDoesNotShadowJoinBinding } from "./stage-builder.ts";
 import {
   createOperationTracer,
@@ -97,15 +84,6 @@ import {
 } from "./telemetry.ts";
 
 const log = createLogger("multi-collection");
-
-// Structural fields that always exist on every stored/derived doc — their
-// cursor rungs stay raw comparisons (no null branch). `_ulid` is derived from
-// `_id` by naturalIdSort, so it always exists too.
-const NON_NULLABLE_SORT_FIELDS: ReadonlySet<string> = new Set([
-  "_id",
-  "_ulid",
-  "_type",
-]);
 
 // Re-export dbId and refId for backwards compatibility
 export { dbId, refId } from "./ids.ts";
@@ -455,14 +433,18 @@ export type MultiPaginateOptions<
   afterId?: string;
   beforeId?: string;
   sort?: m.Sort | m.SortDirection;
-  /** Pipeline stages to execute server-side before pagination (lookups, addFields, etc.) */
+  /**
+   * Server-side stages (lookups, addFields, etc.) that run BEFORE the `$sort`,
+   * on every row past the cursor. With a `sortPipeline` they run after it, on
+   * the page: move what the sort needs there when a display join is slow.
+   */
   pipeline?: (stage: StageBuilder<T>) => AggregationStage[];
   /**
    * Stages that run BEFORE the cursor match and the `$sort`, so `sort`
    * may reference fields they compute (e.g. sort by a `$lookup`ed
-   * document's field). Unlike `pipeline` (which runs after the sort,
-   * lazily over ~`limit` docs), these stages run over the whole filtered
-   * set: keep them lean (join just what the sort needs). Fields they
+   * document's field). These stages run over the whole filtered set: keep
+   * them lean (join just what the sort needs). `pipeline` then runs after
+   * the sort, lazily over ~`limit` docs. Fields they
    * add survive into the returned docs. Sort keys must be scalar
    * (`$first` a lookup result before sorting on it).
    */
@@ -1337,505 +1319,36 @@ export async function multiCollection<const T extends MultiCollectionSchema>(
       },
     ): Promise<Page<R>> {
       const run = async () => {
-        const { skipTotal = false, peek = false } = options || {};
-        const requestedLimit = options?.limit ?? 100;
-        let limit = peek ? requestedLimit + 1 : requestedLimit;
-        let {
-          afterId,
-          beforeId,
-          sort,
-          naturalIdSort,
-          pipeline: pipelineBuilder,
-          sortPipeline: sortPipelineBuilder,
-          prepare,
-          filter: customFilter,
-          format,
-        } = options || {};
-        // Both features rewrite how the sort key is produced; combining them
-        // is untested territory — refuse rather than risk a silent bad order.
-        if (sortPipelineBuilder && naturalIdSort) {
+        const { naturalIdSort, readPreference, ...request } = options ?? {};
+        if (request.sortPipeline && naturalIdSort) {
           throw new Error(
             "paginate: `naturalIdSort` and `sortPipeline` cannot be combined",
           );
         }
-        const session = sessionContext.getSession();
-        const readOptions = readOpts(
-          session,
-          options?.readPreference
-            ? { readPreference: options.readPreference }
-            : undefined,
-        );
-        const scanOptions =
-          options?.hint === undefined
-            ? readOptions
-            : { ...readOptions, hint: options.hint };
-        const countOptions =
-          options?.countHint === undefined
-            ? scanOptions
-            : { ...readOptions, hint: options.countHint };
-
         const keys: K[] = Array.isArray(keyOrKeys) ? keyOrKeys : [keyOrKeys];
-        const parseRow = (row: StoredDocument) => {
-          const type = keys.find((key) => key === row._type);
-          if (type === undefined) return undefined;
-          const parsed = v.safeParse(schemaElements[type], row);
-          return parsed.success
-            ? (parsed.output as ExtractByType<T, K>)
-            : undefined;
-        };
-
-        // Build type checker: single type or $in for multiple types
-        const typeChecker =
-          keys.length === 1
-            ? { _type: keys[0] as string }
-            : { _type: { $in: keys as string[] } };
-
-        // Build the base query with type filter
-        const baseQuery =
-          filter === undefined
-            ? [typeChecker]
-            : [typeChecker, toStoredFilter(filter)];
-        let query: Record<string, unknown> = { $and: baseQuery };
-
-        // Normalize sort + direction-following `_id` tie-break (see
-        // normalizePaginateSort for why the tie-break is not a fixed `1`).
-        const sortObj = normalizePaginateSort(sort);
-
-        // For naturalIdSort, replace _id with _ulid in sort (extracts ULID part after "type:")
-        // This gives chronological ordering across different types.
-        // SINGLE-type naturalIdSort is exactly the `_id` sort: every _id of
-        // one type shares the `${type}:` prefix, and comparing `P+x` with
-        // `P+y` is comparing `x` with `y`, so sorting by the extracted
-        // suffix cannot reorder anything. Skipping the rewrite spares the
-        // computed-field pipeline that $addFields + blocking-sorts the WHOLE
-        // filtered set on every page (measured at 10k docs, page of 25:
-        // 10 000 docsExamined + hasSortStage per page) and lets the walk use
-        // the find path like any `_id` sort.
-        const useNaturalIdSort =
-          Boolean(naturalIdSort) && "_id" in sortObj && keys.length > 1;
-        const effectiveSortObj = useNaturalIdSort
-          ? (Object.fromEntries(
-              Object.entries(sortObj).map(([k, v]) => [
-                k === "_id" ? "_ulid" : k,
-                v,
-              ]),
-            ) as Record<string, 1 | -1>)
-          : sortObj;
-        // `_ulid` is a SUBSTRING of `_id` and not unique across types: two
-        // types can carry the same suffix (custom ids are legal). `$sort`
-        // over the tie is unstable AND the cursor rung `{_ulid: {$gt: v}}`
-        // skips equals entirely — a 5-doc walk with twin suffixes returned 3
-        // (measured). Re-append `_id` (which embeds the type, so it is a
-        // total order) as the final tie-break, following `_ulid`'s direction.
-        if (useNaturalIdSort) {
-          effectiveSortObj._id = effectiveSortObj._ulid;
-        }
-
-        // Update sort to include _id tie-breaker (or _ulid for naturalIdSort)
-        sort = effectiveSortObj;
-
-        // Helper to extract ULID part from an ID (after "type:")
-        const extractUlid = (id: string): string => {
-          const colonIndex = id.indexOf(":");
-          return colonIndex >= 0 ? id.substring(colonIndex + 1) : id;
-        };
-
-        // Resolve the anchor and build the flat cursor DNF branches — see
-        // paginate-sort.ts for the null-boundary and rooted-$or reasoning.
-        // The anchor is enriched with `_ulid` when naturalIdSort rewired the
-        // sort to it, so the generic ladder covers that path too.
-        const buildCursorBranches = async (
-          anchorId: string,
-          direction: "after" | "before",
-        ): Promise<Record<string, unknown>[] | null> => {
-          const anchorDoc = await collection.findOne(
-            { _id: toStringId(anchorId) },
-            readOptions,
-          );
-          if (!anchorDoc) return null;
-          const enrichedAnchorDoc = useNaturalIdSort
-            ? { ...anchorDoc, _ulid: extractUlid(anchorId) }
-            : anchorDoc;
-          return buildCursorLadderBranches({
-            sortObj: effectiveSortObj,
-            anchorDoc: enrichedAnchorDoc as Record<string, unknown>,
-            direction,
-            nonNullable: NON_NULLABLE_SORT_FIELDS,
-          });
-        };
-
-        // Helper to validate ID format matches one of the allowed types
-        const isValidIdForTypes = (
-          id: string,
-          allowedTypes: (keyof T)[],
-        ): boolean => {
-          return allowedTypes.some((type) =>
-            id.startsWith(`${type as string}:`),
-          );
-        };
-
-        const createStageBuilder = () =>
-          createMultiStageBuilder<T>(collectionName);
-
-        // Build cursor - use aggregate if pipeline is provided or naturalIdSort is enabled
-        let cursor:
-          | m.FindCursor<StoredDocument>
-          | m.AggregationCursor<StoredDocument>;
-
-        // Stage to extract ULID part from _id for natural sorting across types
-        const ulidExtractStage: AggregationStage = {
-          $addFields: {
-            _ulid: {
-              $substr: [
-                "$_id",
-                { $add: [{ $indexOfCP: ["$_id", ":"] }, 1] },
-                -1,
-              ],
-            },
-          },
-        };
-
-        // Build user pipelines once — used both for the data fetch
-        // below AND for the counts (so `total` reflects docs
-        // that survive the pipeline's $match stages, not just the
-        // base type filter).
-        const userPipeline = pipelineBuilder
-          ? pipelineBuilder(createStageBuilder())
-          : [];
-        const sortStages = sortPipelineBuilder
-          ? sortPipelineBuilder(createStageBuilder())
-          : [];
-        assertSortResolvableBeforePipeline(
-          Object.keys(sortObj),
-          sortStages,
-          userPipeline,
-        );
-        assertSortCrossesNoArray(
-          Object.keys(sortObj),
-          keys.map((key) => schemaElements[key]),
-          // Without a sortPipeline, this surface sorts after `pipeline`.
-          sortStages.length > 0 ? sortStages : userPipeline,
-        );
-        const sortMachinery =
-          sortStages.length > 0 ? buildSortMachinery(sortObj) : null;
-
-        // Resolve the cursor anchor THROUGH the sort pipeline: the sort key
-        // may only exist after those stages run (e.g. a $lookup'ed field), so
-        // a raw findOne would yield `undefined` anchor values and a cursor
-        // that restarts at page 1. Fail loud on a missing/dropped anchor —
-        // this API is new, no silent page-1 restart to preserve.
-        const resolveSortAnchor = async (
-          anchorId: string,
-          label: "afterId" | "beforeId",
-        ): Promise<Record<string, unknown>> => {
-          const rows = await collection
-            .aggregate(
-              [
-                { $match: { _id: toStringId(anchorId) } },
-                ...sortStages,
-                { $limit: 1 },
-              ],
-              readOptions,
-            )
-            .toArray();
-          if (rows[0]) return rows[0] as Record<string, unknown>;
-          const exists = await collection.findOne(
-            { _id: toStringId(anchorId) },
-            readOptions,
-          );
-          throw new Error(
-            exists
-              ? `paginate: ${label} was dropped by \`sortPipeline\` — cannot ` +
-                  `anchor the page (the anchor must survive the sort pipeline)`
-              : `paginate: ${label} was not found — cannot anchor the page`,
-          );
-        };
-
-        // Add pagination filters. The find path composes the cursor DNF as a
-        // ROOTED $or with the base folded per branch (see composeCursorQuery);
-        // the naturalIdSort path keeps the branches as a staged $match that
-        // runs AFTER `ulidExtractStage` (the cursor references `_ulid`). With
-        // a sortPipeline, the cursor is instead an $expr ladder over the
-        // hidden normalized sort keys (see paginate-sort.ts) — query
-        // operators would silently drop docs whose sort key is missing.
-        // Anchor-not-found is a DIVERGENT contract, deliberately: a ghost
-        // anchor with a valid type prefix silently RESTARTS (page 1 /
-        // last page) like `collection`, while scopedMultiCollection throws
-        // and the sortPipeline path throws on every surface. Pinned by
-        // paginate-anchor-not-found.test — see there before changing this.
-        let cursorBranches: Record<string, unknown>[] | null = null;
-        let exprCursor: AggregationStage | null = null;
-
-        if (afterId) {
-          if (!isValidIdForTypes(afterId, keys)) {
-            const typesStr = keys.map((k) => String(k)).join(", ");
-            throw new Error(`Invalid afterId format for type(s) ${typesStr}`);
-          }
-          if (sortMachinery) {
-            const anchor = await resolveSortAnchor(afterId, "afterId");
-            exprCursor = buildExprCursorFilter(sortMachinery, anchor, "after");
-          } else {
-            cursorBranches = await buildCursorBranches(afterId, "after");
-            if (cursorBranches) {
-              query = composeCursorQuery(baseQuery, cursorBranches);
-            }
-          }
-        } else if (beforeId) {
-          if (!isValidIdForTypes(beforeId, keys)) {
-            const typesStr = keys.map((k) => String(k)).join(", ");
-            throw new Error(`Invalid beforeId format for type(s) ${typesStr}`);
-          }
-          if (sortMachinery) {
-            const anchor = await resolveSortAnchor(beforeId, "beforeId");
-            exprCursor = buildExprCursorFilter(sortMachinery, anchor, "before");
-          } else {
-            cursorBranches = await buildCursorBranches(beforeId, "before");
-            if (cursorBranches) {
-              query = composeCursorQuery(baseQuery, cursorBranches);
-            }
-          }
-          // Reverse the sort for beforeId to get items in reverse order.
-          // MUST reverse the EFFECTIVE sort: with naturalIdSort the walk
-          // sorts on `_ulid`, and reversing the raw `sortObj` used to emit
-          // `{_id: -1}` — backward cross-type pages came back in type-prefix
-          // order instead of ULID order, skipping documents at every twin
-          // boundary (measured on the tie-break verrou's backward walk).
-          const reversedSort: Record<string, 1 | -1> = {};
-          for (const [field, dir] of Object.entries(effectiveSortObj)) {
-            reversedSort[field] = (dir === 1 ? -1 : 1) as 1 | -1;
-          }
-          sort = reversedSort;
-        }
-
-        // Count helper for the sortPipeline path. Counts MUST mirror the data
-        // assembly (base → sortPipeline → normalize → cursor): applying the
-        // $expr cursor to a pipeline that never ran the sort stages would
-        // compare against fields that don't exist and corrupt `position`.
-        const countViaSortPipeline = async (
-          machinery: SortMachinery,
-          cursor: AggregationStage | null,
-        ): Promise<number> => {
-          const rows = await collection
-            .aggregate(
-              buildSortPaginateStages({
-                baseMatch: { $and: baseQuery },
-                sortStages,
-                machinery,
-                cursorFilter: cursor,
-                pipeline: userPipeline,
-                count: true,
-              }),
-              countOptions,
-            )
-            .toArray();
-          return (rows[0]?.total as number | undefined) ?? 0;
-        };
-
-        // Count helper shared by total/position — MUST mirror the data
-        // assembly. In particular with naturalIdSort the cursor references
-        // `_ulid`, which only exists after `ulidExtractStage` ran: matching
-        // it against raw documents always counted 0 and pushed `position`
-        // to `total` on pages ≥ 2.
-        const countMatching = async (
-          branches: Record<string, unknown>[] | null,
-        ): Promise<number> => {
-          if (useNaturalIdSort) {
-            const stages: AggregationStage[] = countingPipeline([
-              { $match: { $and: baseQuery } },
-              ulidExtractStage,
-              ...(branches
-                ? [{ $match: composeCursorStageMatch(branches) }]
-                : []),
-              ...userPipeline,
-            ]);
-            const rows = await collection
-              .aggregate(stages, countOptions)
-              .toArray();
-            return (rows[0]?.total as number | undefined) ?? 0;
-          }
-          if (userPipeline.length > 0) {
-            const stages: AggregationStage[] = countingPipeline([
-              {
-                $match: branches
-                  ? composeCursorQuery(baseQuery, branches)
-                  : { $and: baseQuery },
-              },
-              ...userPipeline,
-            ]);
-            const rows = await collection
-              .aggregate(stages, countOptions)
-              .toArray();
-            return (rows[0]?.total as number | undefined) ?? 0;
-          }
-          return await collection.countDocuments(
-            toStoredFilter(
-              branches
-                ? composeCursorQuery(baseQuery, branches)
-                : { $and: baseQuery },
+        const stage = createMultiStageBuilder<T>(collectionName);
+        return readPage(
+          {
+            log,
+            collection,
+            readOptions: readOpts(
+              sessionContext.getSession(),
+              readPreference && { readPreference },
             ),
-            countOptions,
-          );
-        };
-
-        // Count total + position. When a user pipeline is present,
-        // the count must reflect docs that survive the WHOLE
-        // pipeline (e.g. $lookup-based JOIN filters), not just the
-        // base $match — otherwise the UI shows misleading counts
-        // when a pipeline narrows the result set.
-        let total: number | undefined;
-        let position: number | undefined;
-        if (!skipTotal) {
-          if (sortMachinery) {
-            total = await countViaSortPipeline(sortMachinery, null);
-            if (afterId) {
-              position =
-                total - (await countViaSortPipeline(sortMachinery, exprCursor));
-            } else if (beforeId) {
-              position = -1;
-            } else {
-              position = 0;
-            }
-          } else {
-            total = await countMatching(null);
-            if (afterId) {
-              position = cursorBranches
-                ? total - (await countMatching(cursorBranches))
-                : 1;
-            } else if (beforeId) {
-              position = -1;
-            } else {
-              position = 0;
-            }
-          }
-        }
-
-        const pageOptions = {
-          ...scanOptions,
-          ...pageBatchSize(limit, customFilter),
-        };
-        if (sortMachinery) {
-          // sortPipeline path: the stages the sort depends on run over the
-          // whole filtered set (the sort needs every value); the after-sort
-          // `pipeline` stays lazy over the ~`limit` docs the loop consumes.
-          cursor = collection.aggregate(
-            buildSortPaginateStages({
-              baseMatch: { $and: baseQuery },
-              sortStages,
-              machinery: sortMachinery,
-              cursorFilter: exprCursor,
-              pipeline: userPipeline,
-              reverse: Boolean(beforeId),
-            }),
-            pageOptions,
-          );
-        } else if (pipelineBuilder || useNaturalIdSort) {
-          // For naturalIdSort, we need to add _ulid BEFORE the cursor filter can use it
-          // So we split the query: base type filter first, then add _ulid, then cursor filter
-          const aggregatePipeline: AggregationStage[] = useNaturalIdSort
-            ? [
-                // First: match the base type filter
-                { $match: { $and: baseQuery } },
-                // Add _ulid field before cursor filter needs it
-                ulidExtractStage,
-                // Apply cursor filter if present (afterId/beforeId)
-                ...(cursorBranches
-                  ? [{ $match: composeCursorStageMatch(cursorBranches) }]
-                  : []),
-                ...userPipeline,
-                { $sort: sort as Record<string, 1 | -1> },
-              ]
-            : [
-                { $match: query },
-                ...userPipeline,
-                { $sort: sort as Record<string, 1 | -1> },
-              ];
-          cursor = collection.aggregate(aggregatePipeline, pageOptions);
-        } else {
-          cursor = collection
-            .find(toStoredFilter(query), pageOptions)
-            .sort(sort as m.Sort);
-        }
-
-        let hardLimit = 10_000;
-        let skippedInvalid = 0;
-        const elements: R[] = [];
-
-        try {
-          while (hardLimit-- > 0 && limit > 0) {
-            const doc = await cursor.next();
-            if (!doc) break;
-
-            const output = parseRow(doc);
-            if (output === undefined) {
-              skippedInvalid++;
-              continue;
-            }
-
-            const validatedDoc: ExtractByType<T, K> =
-              pipelineBuilder || sortPipelineBuilder
-                ? { ...doc, ...output }
-                : output;
-
-            const enrichedDoc = prepare
-              ? await prepare(validatedDoc)
-              : (validatedDoc as EN);
-
-            const isValid = (await customFilter?.(enrichedDoc)) ?? true;
-            if (!isValid) continue;
-
-            const finalDoc = format
-              ? await format(enrichedDoc)
-              : (enrichedDoc as unknown as R);
-
-            elements.push(finalDoc);
-            limit--;
-          }
-        } finally {
-          await cursor.close();
-        }
-
-        // If peek was requested, pop the extra row (cursor's natural order, before any beforeId reverse)
-        let hasMore: boolean | undefined;
-        if (peek) {
-          if (elements.length > requestedLimit) {
-            hasMore = true;
-            elements.pop();
-          } else {
-            hasMore = false;
-          }
-        }
-
-        // If paginating backwards (beforeId), reverse to maintain consistent order with forward pagination
-        if (beforeId) {
-          elements.reverse();
-          // Calculate position: count of elements before the first returned
-          // element. Counts run through `countViaSortPipeline`/`countMatching`
-          // so `position` stays consistent with a pipeline-aware `total`.
-          if (!skipTotal) {
-            if (sortMachinery) {
-              // exprCursor is always set here — resolveSortAnchor throws
-              // instead of returning null.
-              const beforeCount = exprCursor
-                ? await countViaSortPipeline(sortMachinery, exprCursor)
-                : 0;
-              position = Math.max(0, beforeCount - elements.length);
-            } else if (cursorBranches) {
-              const beforeCount = await countMatching(cursorBranches);
-              position = Math.max(0, beforeCount - elements.length);
-            } else {
-              position = 0;
-            }
-          }
-        }
-
-        warnSkippedInvalid(log, collectionName, skippedInvalid);
-        return {
-          total,
-          position,
-          data: elements,
-          ...(peek ? { hasMore } : {}),
-          ...(skippedInvalid > 0 && { skippedInvalid }),
-        };
+            holds: { _type: keys.length === 1 ? keys[0] : { $in: keys } },
+            schema: new Map(
+              keys.map((key) => [String(key), schemaElements[key]]),
+            ),
+            missingAnchor: "restarts",
+            sortStages: request.sortPipeline?.(stage) ?? [],
+            pipeline: request.pipeline?.(stage) ?? [],
+            sortsLast: true,
+            // The ids of one type already sort by their ULID, on an index.
+            naturalIds: naturalIdSort && keys.length > 1,
+          },
+          toStoredFilter(filter),
+          request,
+        );
       };
       return traced(
         tele,

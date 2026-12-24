@@ -11,6 +11,11 @@
 
 import { createHash } from "node:crypto";
 import * as m from "mongodb";
+import {
+  DUPLICATE_KEY_CODE,
+  duplicateKeyOf,
+  isDuplicateKeyError,
+} from "../../duplicate-key.ts";
 import type { Db } from "../../mongodb.ts";
 import { PRIMARY } from "../../read-preference.ts";
 import { decodeOptions } from "../../request-context.ts";
@@ -23,6 +28,7 @@ import {
   isRetryableTransactionFailure,
   isWriteConflictError,
 } from "../../utils/retry.ts";
+import { inLockTurn } from "../migration-lock.ts";
 
 type Doc = Record<string, unknown>;
 type Raw = m.Collection<m.Document>;
@@ -62,7 +68,6 @@ const PARALLEL_BULKS = 4;
 
 const STALE = "mongodbee-stale-";
 const CONVERSION_FAILURE = 241;
-const DUPLICATE_KEY = 11000;
 const OPERATION_NOT_SUPPORTED_IN_TRANSACTION = 263;
 
 /** A document as it was read. */
@@ -101,8 +106,23 @@ function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
   return m.BSON.ByteUtils.compare(a, b) === 0;
 }
 
-function unchangedSince(snapshot: Snapshot): m.Document {
-  return { $eq: ["$$ROOT", { $literal: exactly(snapshot.bytes) }] };
+/** `$eq` follows the collection's collation, under which "a" may equal "A"; a
+ *  hash does not, but takes 1.2 for 1.3. Together they miss nothing. */
+function unchangedSince(snapshot: Snapshot, collated: boolean): m.Document {
+  const read = { $literal: exactly(snapshot.bytes) };
+  if (!collated) return { $eq: ["$$ROOT", read] };
+  const hash = (value: string) => ({ $toHashedIndexKey: value });
+  return {
+    $let: {
+      vars: { read },
+      in: {
+        $and: [
+          { $eq: ["$$ROOT", "$$read"] },
+          { $eq: [hash("$$ROOT"), hash("$$read")] },
+        ],
+      },
+    },
+  };
 }
 
 type Refusal = {
@@ -122,7 +142,7 @@ function refusalsOf(error: unknown): Refusal[] {
     if (code === CONVERSION_FAILURE && errmsg?.includes(STALE)) {
       return { index };
     }
-    if (code === DUPLICATE_KEY) {
+    if (code === DUPLICATE_KEY_CODE) {
       return {
         index,
         duplicate: error,
@@ -156,6 +176,19 @@ function inBulks<T extends Sized>(items: readonly T[]): T[][] {
     }
   }
   return bulks;
+}
+
+/** `items` in order, each one written alone apart from the others. */
+function inRuns<T extends { readonly alone: boolean }>(
+  items: readonly T[],
+): T[][] {
+  const runs: T[][] = [];
+  for (const item of items) {
+    const run = runs.at(-1);
+    if (run === undefined || item.alone || run[0].alone) runs.push([item]);
+    else run.push(item);
+  }
+  return runs;
 }
 
 /** Runs `work` on every bulk, `lanes` at a time, and starts no other one once
@@ -255,11 +288,12 @@ const placeOf = (collection: Raw, { key }: Snapshot) =>
 
 export function createUnchangedWrites(db: Db): UnchangedWrites {
   const collations = new Map<string, Promise<boolean>>();
+  /** Collections where a document took a unique value another one gives up. */
+  const handsOver = new Set<string>();
   /** Documents the guard refused though their bytes did not change: they hold
    *  a value that does not survive decoding (the retired `undefined` type). */
   const incomparable = new Set<string>();
 
-  /** `$eq` follows the collection's collation, under which "a" may equal "A". */
   function hasCollation(collection: Raw): Promise<boolean> {
     const name = collection.collectionName;
     const known = collations.get(name);
@@ -278,13 +312,15 @@ export function createUnchangedWrites(db: Db): UnchangedWrites {
   }
 
   function snapshotOf(collection: Raw, bytes: Uint8Array): Snapshot {
-    const { _id } = exactly(bytes);
-    return {
-      id: _id,
-      key: keyOf(_id),
-      bytes,
-      document: m.BSON.deserialize(bytes, decodeOptions(collection, {})),
-    };
+    // From a copy: a decoded binary is a view, which a transform may edit.
+    const document = m.BSON.deserialize(
+      new Uint8Array(bytes),
+      decodeOptions(collection, {}),
+    );
+    // Text is the same whatever the options; a number has lost its type.
+    const { _id } =
+      typeof document._id === "string" ? document : exactly(bytes);
+    return { id: _id, key: keyOf(_id), bytes, document };
   }
 
   const pause = () =>
@@ -312,7 +348,7 @@ export function createUnchangedWrites(db: Db): UnchangedWrites {
     const deadline = Date.now() + CONTENTION_BUDGET_MS;
     while (true) {
       try {
-        return await withSession(work, ONE_DOCUMENT);
+        return await inLockTurn(db, () => withSession(work, ONE_DOCUMENT));
       } catch (error) {
         const code = (error as { code?: unknown } | null)?.code;
         if (code === OPERATION_NOT_SUPPORTED_IN_TRANSACTION) {
@@ -377,46 +413,50 @@ export function createUnchangedWrites(db: Db): UnchangedWrites {
     return page;
   }
 
-  /** Whether the order of the writes matters: a value one document gives up
-   *  may be the one the next takes. */
-  async function hasUniqueIndex(collection: Raw): Promise<boolean> {
-    const indexes = await collection.listIndexes().toArray();
-    return indexes.some(({ name, unique }) => unique && name !== "_id_");
-  }
-
-  type Guarded = Replacement & Sized;
+  type Guarded = Replacement &
+    Sized & {
+      readonly alone: boolean;
+      readonly collated: boolean;
+      readonly missingIsChanged: boolean;
+    };
   type Refused = {
     readonly snapshot: Snapshot;
-    readonly duplicate?: unknown;
+    readonly duplicate?: Error;
   };
+
+  const writtenIf = (condition: m.Document, document: Doc) => [
+    {
+      $replaceWith: {
+        $cond: [
+          condition,
+          { $literal: document },
+          // Read from the document, so that it fails when it is reached and
+          // not while the pipeline is parsed.
+          { $toInt: { $concat: [STALE, { $type: "$_id" }] } },
+        ],
+      },
+    },
+  ];
+
+  function guardedUpdate(item: Guarded) {
+    const { snapshot, document, collated, missingIsChanged } = item;
+    return {
+      filter: { _id: snapshot.id } as Doc,
+      update: writtenIf(unchangedSince(snapshot, collated), document),
+      // A missing document then fails the guard, instead of matching nothing.
+      upsert: missingIsChanged,
+    };
+  }
 
   async function replaceGuarded(
     collection: Raw,
     bulk: readonly Guarded[],
-    missingIsChanged: boolean,
   ): Promise<Refused[]> {
-    const operations = bulk.map(({ snapshot, document }) => ({
-      updateOne: {
-        filter: { _id: snapshot.id } as Doc,
-        // A missing document then fails the guard, instead of matching nothing.
-        upsert: missingIsChanged,
-        update: [
-          {
-            $replaceWith: {
-              $cond: [
-                unchangedSince(snapshot),
-                { $literal: document },
-                // Read from the document, so that it fails when it is
-                // reached and not while the pipeline is parsed.
-                { $toInt: { $concat: [STALE, { $type: "$_id" }] } },
-              ],
-            },
-          },
-        ],
-      },
-    }));
     try {
-      await collection.bulkWrite(operations, { ordered: false });
+      await collection.bulkWrite(
+        bulk.map((item) => ({ updateOne: guardedUpdate(item) })),
+        { ordered: false },
+      );
       return [];
     } catch (error) {
       return refusalsOf(error).map(({ index, duplicate }) => ({
@@ -428,8 +468,7 @@ export function createUnchangedWrites(db: Db): UnchangedWrites {
 
   async function replaceAlone(
     collection: Raw,
-    { snapshot, document }: Replacement,
-    missingIsChanged: boolean,
+    { snapshot, document, missingIsChanged }: Guarded,
   ): Promise<Refused[]> {
     try {
       const written = await writeAlone(
@@ -443,10 +482,74 @@ export function createUnchangedWrites(db: Db): UnchangedWrites {
       );
       return written ? [] : [{ snapshot }];
     } catch (error) {
-      if ((error as { code?: unknown } | null)?.code !== DUPLICATE_KEY) {
-        throw error;
+      if (!isDuplicateKeyError(error)) throw error;
+      return [{ snapshot, duplicate: error as Error }];
+    }
+  }
+
+  /** The document that holds the unique value `item` takes. */
+  async function holderOf(
+    collection: Raw,
+    item: Guarded,
+  ): Promise<Snapshot | undefined> {
+    let refusal: unknown;
+    try {
+      if (item.alone) {
+        const [refused] = await replaceAlone(collection, item);
+        refusal = refused?.duplicate;
+      } else {
+        const { filter, update, upsert } = guardedUpdate(item);
+        await collection.updateOne(filter, update, { upsert });
       }
-      return [{ snapshot, duplicate: error }];
+    } catch (error) {
+      // Only the answer to a statement sent by itself carries the value.
+      refusal = error;
+    }
+    const value = Object.entries(duplicateKeyOf(refusal)?.keyValue ?? {});
+    if (value.length === 0) return undefined;
+    const [holder] = await read(
+      collection,
+      {
+        $and: [
+          { _id: { $ne: item.snapshot.id } },
+          ...value.map(([path, held]) => ({ [path]: { $eq: held } })),
+        ],
+      },
+      1,
+    );
+    return holder;
+  }
+
+  /** What makes the first of `stuck` impossible to write, if it can be told:
+   *  documents that exchange their values, or two that end with the same. */
+  async function whyStuck(
+    collection: Raw,
+    page: readonly Replacement[],
+    stuck: readonly Guarded[],
+  ): Promise<string | undefined> {
+    const waiting = new Map(stuck.map((item) => [item.snapshot.key, item]));
+    const passed: string[] = [];
+    let item = stuck[0];
+    while (true) {
+      const holder = await holderOf(collection, item);
+      if (!holder) return undefined;
+      const id = keyOf(item.snapshot.id);
+      const held = keyOf(holder.id);
+      passed.push(id);
+      const start = passed.indexOf(held);
+      if (start >= 0) {
+        const cycle = passed.slice(start);
+        const some = cycle.slice(0, 5).join(", ");
+        return `These documents exchange unique values, each taking the one of the next, and none can be written first: ${some}${cycle.length > 5 ? `, … (${cycle.length} documents)` : ""}. Give them temporary values in a first transform, or drop the index and create it again after.`;
+      }
+      const next = waiting.get(held);
+      if (next) {
+        item = next;
+        continue;
+      }
+      return page.some(({ snapshot }) => snapshot.key === held)
+        ? `Two documents end with the same unique value: ${[id, held].sort().join(" and ")}.`
+        : `Document ${id} takes the unique value of ${held}, which keeps it or gives it up only later.`;
     }
   }
 
@@ -457,78 +560,104 @@ export function createUnchangedWrites(db: Db): UnchangedWrites {
   ): Promise<Snapshot[]> {
     const missingIsChanged = options?.missing === "changed";
     const collated = await hasCollation(collection);
-    const sized = replacements.map(
-      (replacement): Guarded & { alone: boolean } => {
-        const { snapshot, document } = replacement;
-        const bytes =
-          snapshot.bytes.length + m.BSON.calculateObjectSize(document);
-        return {
-          ...replacement,
-          bytes,
-          alone:
-            collated ||
-            incomparable.has(placeOf(collection, snapshot)) ||
-            bytes > GUARDED_BYTES_LIMIT ||
-            needsReplaceOne(document),
-        };
-      },
-    );
-    const inOrder =
-      replacements.length > 1 && (await hasUniqueIndex(collection));
-    // In the order of the page, a document written alone ends the bulk before.
-    const bulks = inOrder
-      ? sized
-          .reduce<(typeof sized)[]>((runs, item) => {
-            const run = runs.at(-1);
-            if (run === undefined || item.alone || run[0].alone) {
-              runs.push([item]);
-            } else {
-              run.push(item);
-            }
-            return runs;
-          }, [])
-          .flatMap(inBulks)
-      : [
-          ...inBulks(sized.filter(({ alone }) => !alone)),
-          ...sized.filter(({ alone }) => alone).map((item) => [item]),
-        ];
-    const refused = await runBulks(
-      bulks,
-      inOrder ? 1 : PARALLEL_BULKS,
-      async (bulk) =>
+    const changes: Guarded[] = [];
+    for (const { snapshot, document } of replacements) {
+      const written = m.BSON.serialize(document, collection.bsonOptions);
+      const special = needsReplaceOne(document);
+      // Nothing to write. A document changed since it was read holds what it
+      // would if that change had come after this one; one that is gone does not.
+      if (!missingIsChanged && !special && sameBytes(written, snapshot.bytes)) {
+        continue;
+      }
+      const bytes = snapshot.bytes.length + written.length;
+      changes.push({
+        snapshot,
+        document,
+        bytes,
+        collated,
+        missingIsChanged,
+        alone:
+          special ||
+          incomparable.has(placeOf(collection, snapshot)) ||
+          bytes > GUARDED_BYTES_LIMIT,
+      });
+    }
+    const write = (items: readonly Guarded[], lanes: number) =>
+      runBulks(inRuns(items).flatMap(inBulks), lanes, (bulk) =>
         bulk[0].alone
-          ? await replaceAlone(collection, bulk[0], missingIsChanged)
-          : await replaceGuarded(collection, bulk, missingIsChanged),
-    );
+          ? replaceAlone(collection, bulk[0])
+          : replaceGuarded(collection, bulk),
+      );
+    const { collectionName } = collection;
+    const refused = new Map<Snapshot, Refused>();
+    const duplicates = () =>
+      changes.filter(({ snapshot }) => refused.get(snapshot)?.duplicate);
+    const attempt = async (items: readonly Guarded[], lanes: number) => {
+      const again = await write(items, lanes);
+      for (const { snapshot } of items) refused.delete(snapshot);
+      for (const refusal of again) refused.set(refusal.snapshot, refusal);
+    };
+    await attempt(changes, handsOver.has(collectionName) ? 1 : PARALLEL_BULKS);
+    // The value may belong to a document that gives it up in turn. Tried until
+    // none gets through, they all do or fail whatever the order the server saw
+    // them in; one way then the other, a long chain takes a few passes.
+    let stuck = duplicates();
+    for (let backwards = false; stuck.length > 0; backwards = !backwards) {
+      handsOver.add(collectionName);
+      const before = stuck.length;
+      await attempt(backwards ? stuck.toReversed() : stuck, 1);
+      stuck = duplicates();
+      if (stuck.length === before) break;
+    }
     // A value may still be held by a document that changed and comes back
     // later: with one of those, the duplicates are tried again after it.
-    if (refused.length > 0 && refused.every(({ duplicate }) => duplicate)) {
-      throw refused[0].duplicate;
+    if (stuck.length > 0 && stuck.length === refused.size) {
+      const error = refused.get(stuck[0].snapshot)?.duplicate as Error;
+      const why = await whyStuck(collection, replacements, stuck).catch(
+        () => {},
+      );
+      if (why) error.message += `\n${why}`;
+      throw error;
     }
-    const again = new Set(refused.map(({ snapshot }) => snapshot));
     return replacements
       .map(({ snapshot }) => snapshot)
-      .filter((snapshot) => again.has(snapshot));
+      .filter((snapshot) => refused.has(snapshot));
   }
 
+  /** Each document by an upsert that refuses any other than the bare `_id` it
+   *  starts from. Under the migration lock a bulk of inserts is a transaction,
+   *  where one `_id` already held undoes the others. */
   async function insert(
     collection: Raw,
     documents: readonly Doc[],
   ): Promise<unknown[]> {
-    const sized = documents.map((document) => ({
-      document,
-      bytes: m.BSON.calculateObjectSize(document),
-    }));
-    return await runBulks(inBulks(sized), PARALLEL_BULKS, async (bulk) => {
+    const nothing = { $eq: ["$$ROOT", { _id: "$_id" }] };
+    const sized = documents.map((document) => {
+      const bytes = m.BSON.calculateObjectSize(document);
+      const alone = needsReplaceOne(document) || bytes > GUARDED_BYTES_LIMIT;
+      return { document, bytes, alone };
+    });
+    const bulks = inRuns(sized).flatMap(inBulks);
+    return await runBulks(bulks, PARALLEL_BULKS, async (bulk) => {
       try {
         await collection.bulkWrite(
-          bulk.map(({ document }) => ({ insertOne: { document } })),
+          bulk.map(({ document, alone }) =>
+            alone
+              ? { insertOne: { document } }
+              : {
+                  updateOne: {
+                    filter: { _id: document._id } as Doc,
+                    update: writtenIf(nothing, document),
+                    upsert: true,
+                  },
+                },
+          ),
           { ordered: false },
         );
         return [];
       } catch (error) {
-        return refusalsOf(error).map(({ index, onId }) => {
-          if (!onId) throw error;
+        return refusalsOf(error).map(({ index, duplicate, onId }) => {
+          if (duplicate && !onId) throw error;
           return bulk[index].document._id;
         });
       }
@@ -545,7 +674,6 @@ export function createUnchangedWrites(db: Db): UnchangedWrites {
     for (const snapshot of snapshots) {
       const bytes = snapshot.bytes.length;
       if (
-        !collated &&
         !incomparable.has(placeOf(collection, snapshot)) &&
         bytes <= GUARDED_BYTES_LIMIT
       ) {
@@ -566,7 +694,7 @@ export function createUnchangedWrites(db: Db): UnchangedWrites {
             deleteOne: {
               filter: {
                 _id: snapshot.id,
-                $expr: unchangedSince(snapshot),
+                $expr: unchangedSince(snapshot, collated),
               } as Doc,
             },
           })),
@@ -673,7 +801,7 @@ export function createUnchangedWrites(db: Db): UnchangedWrites {
     stale: readonly Snapshot[],
     attempt: Try,
   ): Promise<void> {
-    for (const { id, bytes } of stale) {
+    const settleOne = async ({ id, bytes }: Snapshot) => {
       let previous = bytes;
       const deadline = Date.now() + CONTENTION_BUDGET_MS;
       for (let attempts = 1; ; attempts++) {
@@ -698,6 +826,21 @@ export function createUnchangedWrites(db: Db): UnchangedWrites {
         if (changed.length === 0) break;
         if (Date.now() > deadline) throw stillContended(collection, id);
       }
+    };
+    // Each of them may take a unique value that another one is to give up.
+    let left = stale;
+    while (left.length > 0) {
+      const blocked: { snapshot: Snapshot; error: unknown }[] = [];
+      for (const snapshot of left) {
+        try {
+          await settleOne(snapshot);
+        } catch (error) {
+          if (!isDuplicateKeyError(error)) throw error;
+          blocked.push({ snapshot, error });
+        }
+      }
+      if (blocked.length === left.length) throw blocked[0].error;
+      left = blocked.map(({ snapshot }) => snapshot);
     }
   }
 
@@ -726,11 +869,11 @@ export function createUnchangedWrites(db: Db): UnchangedWrites {
       try {
         await collection.insertOne(after);
       } catch (error) {
-        const duplicate = error as { code?: unknown; keyPattern?: Doc };
+        const { keyPattern } = (error ?? {}) as { keyPattern?: Doc };
         if (
-          duplicate.code !== DUPLICATE_KEY ||
-          duplicate.keyPattern === undefined ||
-          "_id" in duplicate.keyPattern
+          !isDuplicateKeyError(error) ||
+          keyPattern === undefined ||
+          "_id" in keyPattern
         ) {
           throw error;
         }

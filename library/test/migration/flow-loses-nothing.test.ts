@@ -16,6 +16,7 @@ import { withDatabase } from "../+shared.ts";
 import type { Db } from "../../src/mongodb.ts";
 import { createMongodbApplier } from "../../src/migration/appliers/mongodb.ts";
 import { migrationDefinition } from "../../src/migration/definition.ts";
+import { withMigrationLock } from "../../src/migration/migration-lock.ts";
 import { createMultiCollectionInfo } from "../../src/migration/multicollection-registry.ts";
 import type { MigrationRule } from "../../src/migration/types.ts";
 
@@ -250,8 +251,9 @@ const WRITES = new Set([
   "drop",
 ]);
 
-/** Whether the lease does not stop a command that left before it was lost:
- *  MongoDB takes no expiry in an insert, or in an upsert without a pipeline. */
+/** Whether a command that left before the lease was lost may still land, on a
+ *  server without transactions: neither an insert nor an upsert without a
+ *  pipeline takes an expiry. */
 const isUnfenced = (operations: unknown) =>
   Array.isArray(operations) &&
   operations.every(
@@ -503,6 +505,7 @@ async function lostIn(
   }
   const busy = random() < 0.25;
   const from = random() < 0.5 ? "collection" : "instances";
+  const locks = random() < 0.5;
   if (from === "instances") {
     for (const name of SOURCES)
       await createMultiCollectionInfo(db, name, "box");
@@ -513,11 +516,16 @@ async function lostIn(
     await application.write(pick(random, SOURCES), pick(random, IDS));
   }
   const run = async (death?: Death): Promise<void> => {
-    const seen = mortal(db, application, random, busy, death, () => run());
-    const applier = createMongodbApplier(seen, MIGRATION, {
-      batchSize: 1 + Math.floor(random() * 4),
-    });
-    for (const operation of operations) await applier.applyOperation(operation);
+    const apply = async (db: Db) => {
+      const seen = mortal(db, application, random, busy, death, () => run());
+      const applier = createMongodbApplier(seen, MIGRATION, {
+        batchSize: 1 + Math.floor(random() * 4),
+      });
+      for (const operation of operations) {
+        await applier.applyOperation(operation);
+      }
+    };
+    await (locks ? withMigrationLock(db, "test", apply) : apply(db));
   };
   for (let runs = 1; runs <= RUNS_BEFORE_GIVING_UP; runs++) {
     const death: Death | undefined =
@@ -525,7 +533,13 @@ async function lostIn(
         ? undefined
         : {
             step: 1 + Math.floor(random() * (busy ? 150 : 25)),
-            how: pick(random, ["before", "after", "partly", "frozen"]),
+            // Another run waits for the lock of a frozen one.
+            how: pick(random, [
+              "before",
+              "after",
+              "partly",
+              locks ? "before" : "frozen",
+            ]),
           };
     try {
       await run(death);
