@@ -5,11 +5,11 @@ import { collection } from "../src/collection.ts";
 import { multiCollection } from "../src/multi-collection.ts";
 import { scopedMultiCollection } from "../src/scoped-multi-collection.ts";
 import { refId } from "../src/ids.ts";
-import type { Db } from "../src/mongodb.ts";
+import { type Db, MongoClient } from "../src/mongodb.ts";
 import type { Page } from "../src/page.ts";
 import type { StoredDocument } from "../src/stored-document.ts";
 import { type LogRecord, setLogSink } from "../src/utils/logger.ts";
-import { withDatabase } from "./+shared.ts";
+import { TEST_URI, withDatabase } from "./+shared.ts";
 
 const SECRET = "PII_SENTINEL_SKIPPED_7f3a";
 const SCOPE = "exposition:aaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -196,6 +196,43 @@ test("peek: invalid rows leave no page short and hide no page, on every surface,
       }
     }
   });
+});
+
+test("paginate: a page replaces its refused rows in one more query, whatever they hold in the sort field", async () => {
+  const client = new MongoClient(TEST_URI, { monitorCommands: true });
+  const db = client.db(`@TEST_pgrefused@${crypto.randomUUID().slice(0, 8)}`);
+  let finds = 0;
+  client.on("commandStarted", ({ commandName }) => {
+    if (commandName === "find") finds++;
+  });
+  try {
+    const row = { _id: v.string(), rank: v.number() };
+    const scoped = await scopedMultiCollection(db, "scoped", {
+      schemaManagement: "auto",
+      scope: v.string(),
+      types: { row },
+    });
+    const refused = [[1, 2], /a/, { deep: [1] }];
+    await db.collection("scoped").insertMany(
+      Array.from({ length: 300 }, (_, i) => ({
+        _id: `row:${String(i).padStart(3, "0")}`,
+        _type: "row",
+        _scope: "a",
+        rank: i < 295 ? refused[i % 3] : i,
+      })) as never[],
+      { bypassDocumentValidation: true },
+    );
+    for (const sort of ["_id", "rank"]) {
+      finds = 0;
+      const { result: page } = await capture(() =>
+        scoped.scope("a").paginate("row", {}, { limit: 3, peek: true, sort }),
+      );
+      assertEquals([page.data.length, page.hasMore, finds], [3, true, 2]);
+    }
+  } finally {
+    await db.dropDatabase();
+    await client.close();
+  }
 });
 
 test("paginate: a clean page carries no skippedInvalid and logs nothing", async (t) => {

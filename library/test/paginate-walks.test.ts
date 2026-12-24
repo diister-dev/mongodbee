@@ -64,9 +64,6 @@ function expectedError(step: Step, ids: string[]): string | undefined {
   const label = anchor.afterId === undefined ? "beforeId" : "afterId";
   const types = surface.stored === "mixed" ? ["person", "robot"] : ["person"];
   const named = types.some((type) => id.startsWith(`${type}:`));
-  if (!named && surface.stored === "scoped") {
-    return `paginate: invalid ${label} format`;
-  }
   if (!named && surface.name !== "collection") {
     return `Invalid ${label} format for type(s) ${types.join(", ")}`;
   }
@@ -138,8 +135,8 @@ function told({ name, body }: Command): string {
 const sortedFirst = (line: string) =>
   line.replace(/^aggregate (.*?) ?\$sort/, "aggregate $sort $1");
 
-/** Only the scoped view bounds its plain page on the server; it then asks for
- *  the rows that replace the refused ones. */
+/** `readPage` bounds a plain page on the server, then asks once for the rows
+ *  that replace the refused ones; a kind that does not use it yet does not. */
 function withoutPlainPage(lines: string[], step: Step): string[] {
   const plain = !step.plan.pipeline?.length && !step.plan.sortStages.length;
   return plain && !step.error
