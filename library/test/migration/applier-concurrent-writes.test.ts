@@ -5,6 +5,7 @@ import { TEST_URI, withDatabase } from "../+shared.ts";
 import { type Db, MongoClient } from "../../src/mongodb.ts";
 import { createMongodbApplier } from "../../src/migration/appliers/mongodb.ts";
 import { migrationDefinition } from "../../src/migration/definition.ts";
+import { withMigrationLock } from "../../src/migration/migration-lock.ts";
 import type { MigrationRule } from "../../src/migration/types.ts";
 
 type Doc = Record<string, unknown>;
@@ -93,6 +94,61 @@ test("transform: a document written while its page is being transformed keeps th
       { _id: "p:3", euros: 1 },
       { _id: "p:4", euros: 1 },
     ]);
+  });
+});
+
+test("transform: only the documents it changes are written", async (t) => {
+  await withDatabase(t.name, async (db) => {
+    const prices = db.collection<Price>("prices");
+    await prices.insertMany([
+      { _id: "p:0", euros: 1 },
+      { _id: "p:1", cents: 100 },
+    ]);
+    const written: unknown[] = [];
+    const observed = withWriterBefore(
+      db,
+      "prices",
+      "bulkWrite",
+      async (_, operations) => {
+        written.push(
+          ...(operations as { updateOne: { filter: { _id: string } } }[]).map(
+            ({ updateOne }) => updateOne.filter._id,
+          ),
+        );
+      },
+    );
+    await applier(observed, 10).applyOperation({
+      ...CENTS_TO_EUROS,
+      up: (doc) =>
+        "cents" in doc ? { _id: doc._id, euros: Number(doc.cents) / 100 } : doc,
+    } as MigrationRule);
+    assertEquals(written, ["p:1"]);
+    assertEquals(await prices.find({}).sort({ _id: 1 }).toArray(), [
+      { _id: "p:0", euros: 1 },
+      { _id: "p:1", euros: 1 },
+    ]);
+  });
+});
+
+test("transform: a binary edited in place is written", async (t) => {
+  await withDatabase(t.name, async (db) => {
+    const files = db.collection<{ _id: string; hash: m.Binary }>("prices");
+    await files.insertOne({
+      _id: "f:1",
+      hash: new m.Binary(new Uint8Array([1, 2, 3])),
+    });
+    let runs = 0;
+    await applier(db, 10).applyOperation({
+      ...CENTS_TO_EUROS,
+      up: (doc) => {
+        runs++;
+        (doc.hash as m.Binary).buffer.fill(9);
+        return doc;
+      },
+    } as MigrationRule);
+    const stored = await files.findOne({ _id: "f:1" });
+    assertEquals([...(stored?.hash.buffer ?? [])], [9, 9, 9]);
+    assertEquals(runs, 1);
   });
 });
 
@@ -362,7 +418,7 @@ test("transform: a write that only changes case is kept in a case-insensitive co
     );
     await tags.insertOne({ _id: "t:1", name: "vip" });
     let calls = 0;
-    const contended = withWriterBefore(db, "tags", "replaceOne", async () => {
+    const contended = withWriterBeforeBulkWrite(db, "tags", async () => {
       if (calls++ === 0) {
         await tags.updateOne({ _id: "t:1" }, { $set: { name: "VIP" } });
       }
@@ -427,6 +483,33 @@ function standaloneCommand(): Db["command"] {
   return async () => ({ ok: 1, process: "mongod" });
 }
 
+test({
+  name: "flow consume: under the migration lock, a document written before every attempt is copied while it is locked",
+  timeout: 30_000,
+  fn: async (t) => {
+    await withDatabase(t.name, async (db) => {
+      const prices = db.collection<Price & { edits: number }>("prices");
+      await prices.insertOne({ _id: "p:1", cents: 100, edits: 0 });
+      const contended = withWriterBeforeBulkWrite(db, "prices", async () => {
+        await prices.updateOne({ _id: "p:1" }, { $inc: { edits: 1 } });
+      });
+      await withMigrationLock(contended, "test", (locked) =>
+        applier(locked, 10).applyOperation({
+          type: "flow_to_scope",
+          from: { kind: "collection", name: "prices" },
+          into: { collection: "archive" },
+          scope: () => "tenant:1",
+          toType: () => "price",
+          sourceDisposition: "consume",
+        }),
+      );
+      assertEquals(await prices.countDocuments(), 0);
+      const [moved] = await db.collection("archive").find({}).toArray();
+      assertEquals([moved.cents, moved.edits], [100, 21]);
+    });
+  },
+});
+
 for (const refused of [false, true]) {
   test(`transform: a document written before every attempt is locked, then ${refused ? "left as it was when its transform refuses it" : "transformed"}`, async (t) => {
     await withDatabase(t.name, async (db) => {
@@ -465,7 +548,7 @@ for (const refused of [false, true]) {
   });
 }
 
-const SHIFTED: MigrationRule = {
+const SHIFTED: Extract<MigrationRule, { type: "transform_collection" }> = {
   type: "transform_collection",
   collectionName: "rows",
   schema: {},
@@ -499,6 +582,180 @@ for (const busy of [false, true]) {
     });
   });
 }
+
+/** 1,000 rows at pos = _id, moved by `to` as one page whose bulks reach the
+ *  server in a random order, with `meanwhile` before the first. */
+async function movePositions(
+  db: Db,
+  to: (pos: number) => number,
+  meanwhile: () => Promise<void> = async () => {},
+): Promise<number[]> {
+  const rows = db.collection<{ _id: number; pos: number }>("rows");
+  await rows.deleteMany({});
+  await rows.insertMany(
+    Array.from({ length: 1000 }, (_, i) => ({ _id: i, pos: i })),
+  );
+  await rows.createIndex({ pos: 1 }, { unique: true });
+  const delayed = withWriterBeforeBulkWrite(db, "rows", async (n) => {
+    if (n === 1) await meanwhile();
+    await new Promise((resolve) => setTimeout(resolve, Math.random() * 15));
+  });
+  await applier(delayed, 1000).applyOperation({
+    ...SHIFTED,
+    up: (doc) => ({ ...doc, pos: to(Number(doc.pos)) }),
+  });
+  const moved = await rows.find({}).sort({ _id: 1 }).toArray();
+  return moved.map(({ pos }) => pos);
+}
+
+const CHAIN = new Map([
+  [240, 241],
+  [241, 300],
+  [300, -1],
+]);
+
+for (const [name, to] of [
+  ["three documents of two bulks", (pos: number) => CHAIN.get(pos) ?? pos],
+  ["all the documents of a page", (pos: number) => pos + 1],
+] as const) {
+  test({
+    name: `transform: unique values handed from ${name} to the one before pass, whatever order the server sees them in`,
+    timeout: 60_000,
+    fn: async (t) => {
+      await withDatabase(t.name, async (db) => {
+        const expected = Array.from({ length: 1000 }, (_, i) => to(i));
+        for (let round = 0; round < 4; round++) {
+          assertEquals(await movePositions(db, to), expected);
+        }
+      });
+    },
+  });
+}
+
+test({
+  name: "transform: under the migration lock, documents written one by one do not refuse each other",
+  timeout: 60_000,
+  fn: async (t) => {
+    await withDatabase(t.name, async (db) => {
+      const stamps = db.collection<{ _id: number; n: number }>("stamps");
+      await stamps.insertMany(
+        Array.from({ length: 200 }, (_, i) => ({ _id: i, n: 1 })),
+      );
+      const client = new MongoClient(TEST_URI, { monitorCommands: true });
+      const failures: string[] = [];
+      client.on("commandFailed", ({ commandName }) => {
+        failures.push(commandName);
+      });
+      try {
+        await withMigrationLock(client.db(db.databaseName), "test", (locked) =>
+          applier(locked, 100).applyOperation({
+            ...SHIFTED,
+            collectionName: "stamps",
+            // The server fills an empty timestamp in, but not in a pipeline.
+            up: (doc) => ({ ...doc, n: 2, at: new m.Timestamp(0n) }),
+          }),
+        );
+      } finally {
+        await client.close();
+      }
+      assertEquals(await stamps.countDocuments({ n: 2 }), 200);
+      assertEquals(failures, []);
+    });
+  },
+});
+
+test("transform: a unique value held by a document that changes meanwhile is waited for, however long the chain", async (t) => {
+  await withDatabase(t.name, async (db) => {
+    const positions = await movePositions(
+      db,
+      (pos) => CHAIN.get(pos) ?? pos,
+      async () => {
+        await db
+          .collection<{ _id: number }>("rows")
+          .updateOne({ _id: 300 }, { $set: { note: "kept" } });
+      },
+    );
+    assertEquals(
+      [positions[240], positions[241], positions[300]],
+      [241, 300, -1],
+    );
+  });
+});
+
+for (const [name, to, said] of [
+  [
+    "documents that exchange unique values",
+    new Map([
+      [10, 700],
+      [400, 10],
+      [700, 400],
+    ]),
+    'each taking the one of the next, and none can be written first: {"_id":{"$numberInt":"10"}}, {"_id":{"$numberInt":"700"}}, {"_id":{"$numberInt":"400"}}.',
+  ],
+  [
+    "two documents that end with the same unique value",
+    new Map([
+      [10, -5],
+      [900, -5],
+    ]),
+    'Two documents end with the same unique value: {"_id":{"$numberInt":"10"}} and {"_id":{"$numberInt":"900"}}.',
+  ],
+  [
+    "a document that waits for one whose unique value is taken",
+    new Map([
+      [10, 900],
+      [900, 500],
+    ]),
+    'Two documents end with the same unique value: {"_id":{"$numberInt":"500"}} and {"_id":{"$numberInt":"900"}}.',
+  ],
+] as const) {
+  test(`transform: ${name} are refused, and named`, async (t) => {
+    await withDatabase(t.name, async (db) => {
+      for (let round = 0; round < 5; round++) {
+        const error = await assertRejects(
+          () => movePositions(db, (pos) => to.get(pos as never) ?? pos),
+          Error,
+          "E11000 duplicate key",
+        );
+        assert(error.message.includes(said), error.message);
+      }
+    });
+  });
+}
+
+test("transform: what is stored is compared as the client's options store it", async (t) => {
+  await withDatabase(t.name, async (db) => {
+    const client = new MongoClient(TEST_URI, {
+      ignoreUndefined: true,
+      serializeFunctions: true,
+    });
+    try {
+      const notes = db.collection<Doc & { _id: number }>("notes");
+      await notes.insertMany([
+        { _id: 1, a: null },
+        { _id: 2, a: { b: null, c: 1 } },
+        { _id: 3 },
+      ]);
+      await applier(client.db(db.databaseName), 10).applyOperation({
+        ...SHIFTED,
+        collectionName: "notes",
+        up: ({ _id, a }) => {
+          if (_id === 1) return { _id, a: undefined };
+          if (_id === 2) return { _id, a: { ...(a as Doc), b: undefined } };
+          return { _id, a: () => 1 };
+        },
+      });
+      const [first, second, third] = await notes
+        .find({})
+        .sort({ _id: 1 })
+        .toArray();
+      assertEquals([first, second], [{ _id: 1 }, { _id: 2, a: { c: 1 } }]);
+      assert(third.a instanceof m.Code);
+    } finally {
+      await client.close();
+    }
+  });
+});
 
 test("transform: a page and a bulk are bounded by their size, not only by their number of documents", async (t) => {
   await withDatabase(t.name, async (db) => {
