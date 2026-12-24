@@ -417,7 +417,7 @@ test("transform: a write that only changes case is kept in a case-insensitive co
     );
     await tags.insertOne({ _id: "t:1", name: "vip" });
     let calls = 0;
-    const contended = withWriterBefore(db, "tags", "replaceOne", async () => {
+    const contended = withWriterBeforeBulkWrite(db, "tags", async () => {
       if (calls++ === 0) {
         await tags.updateOne({ _id: "t:1" }, { $set: { name: "VIP" } });
       }

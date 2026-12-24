@@ -105,8 +105,23 @@ function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
   return m.BSON.ByteUtils.compare(a, b) === 0;
 }
 
-function unchangedSince(snapshot: Snapshot): m.Document {
-  return { $eq: ["$$ROOT", { $literal: exactly(snapshot.bytes) }] };
+/** `$eq` follows the collection's collation, under which "a" may equal "A"; a
+ *  hash does not, but takes 1.2 for 1.3. Together they miss nothing. */
+function unchangedSince(snapshot: Snapshot, collated: boolean): m.Document {
+  const read = { $literal: exactly(snapshot.bytes) };
+  if (!collated) return { $eq: ["$$ROOT", read] };
+  const hash = (value: string) => ({ $toHashedIndexKey: value });
+  return {
+    $let: {
+      vars: { read },
+      in: {
+        $and: [
+          { $eq: ["$$ROOT", "$$read"] },
+          { $eq: [hash("$$ROOT"), hash("$$read")] },
+        ],
+      },
+    },
+  };
 }
 
 type Refusal = { readonly index: number; readonly duplicate?: Error };
@@ -240,7 +255,6 @@ export function createUnchangedWrites(db: Db): UnchangedWrites {
     { readonly session: m.ClientSession; written: boolean }
   >();
 
-  /** `$eq` follows the collection's collation, under which "a" may equal "A". */
   function hasCollation(collection: Raw): Promise<boolean> {
     const name = collection.collectionName;
     const known = collations.get(name);
@@ -358,20 +372,21 @@ export function createUnchangedWrites(db: Db): UnchangedWrites {
     return page;
   }
 
-  type Guarded = Replacement & Sized & { readonly alone: boolean };
+  type Guarded = Replacement &
+    Sized & { readonly alone: boolean; readonly collated: boolean };
   type Refused = {
     readonly snapshot: Snapshot;
     readonly duplicate?: Error;
   };
 
-  function guardedUpdate({ snapshot, document }: Replacement) {
+  function guardedUpdate({ snapshot, document, collated }: Guarded) {
     return {
       filter: { _id: snapshot.id } as Doc,
       update: [
         {
           $replaceWith: {
             $cond: [
-              unchangedSince(snapshot),
+              unchangedSince(snapshot, collated),
               { $literal: document },
               // Read from the document, so that it fails when it is
               // reached and not while the pipeline is parsed.
@@ -509,9 +524,9 @@ export function createUnchangedWrites(db: Db): UnchangedWrites {
         snapshot,
         document,
         bytes,
+        collated,
         alone:
           special ||
-          collated ||
           locked.has(snapshot.key) ||
           incomparable.has(snapshot.key) ||
           bytes > GUARDED_BYTES_LIMIT,
@@ -576,11 +591,7 @@ export function createUnchangedWrites(db: Db): UnchangedWrites {
         continue;
       }
       const bytes = snapshot.bytes.length;
-      if (
-        !collated &&
-        !incomparable.has(snapshot.key) &&
-        bytes <= GUARDED_BYTES_LIMIT
-      ) {
+      if (!incomparable.has(snapshot.key) && bytes <= GUARDED_BYTES_LIMIT) {
         guarded.push({ snapshot, bytes });
         continue;
       }
@@ -598,7 +609,7 @@ export function createUnchangedWrites(db: Db): UnchangedWrites {
             deleteOne: {
               filter: {
                 _id: snapshot.id,
-                $expr: unchangedSince(snapshot),
+                $expr: unchangedSince(snapshot, collated),
               } as Doc,
             },
           })),
