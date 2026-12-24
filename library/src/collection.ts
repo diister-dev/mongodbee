@@ -44,19 +44,7 @@ import {
 } from "./type-definition.ts";
 import { retryOnWriteConflict } from "./utils/retry.ts";
 import { isSchemaManaged } from "./runtime-config.ts";
-import {
-  assertSortCrossesNoArray,
-  assertSortResolvableBeforePipeline,
-  buildCursorLadderBranches,
-  buildExprCursorFilter,
-  buildSortMachinery,
-  buildSortPaginateStages,
-  composeCursorQuery,
-  countingPipeline,
-  normalizePaginateSort,
-  pageBatchSize,
-  type SortMachinery,
-} from "./paginate-sort.ts";
+import { readPage } from "./paginate.ts";
 import {
   createOperationTracer,
   filterKeys,
@@ -71,15 +59,12 @@ import type { Db } from "./mongodb.ts";
 import type * as m from "mongodb";
 import type { StoredDocument } from "./stored-document.ts";
 import { DocumentValidationError } from "./validation-error.ts";
-import { type Page, warnSkippedInvalid } from "./page.ts";
+import type { Page } from "./page.ts";
 
 import type { AggregationStage } from "./types.ts";
 import { createLogger } from "./utils/logger.ts";
 
 const log = createLogger("collection");
-
-// `_id` always exists — its cursor rungs stay raw comparisons (no null branch).
-const NON_NULLABLE_SORT_FIELDS: ReadonlySet<string> = new Set(["_id"]);
 
 /**
  * Stage builder for simple collections (not multi-collection)
@@ -136,6 +121,42 @@ type SimpleStageBuilder = {
   /** Skip documents */
   skip: (skip: number) => AggregationStage;
 };
+
+function simpleStageBuilder(collectionName: string): SimpleStageBuilder {
+  const externalLookup: SimpleStageBuilder["externalLookup"] = (
+    from,
+    localField,
+    foreignField,
+    asOrOptions,
+  ) => {
+    const options =
+      typeof asOrOptions === "string" ? { as: asOrOptions } : asOrOptions;
+    return {
+      $lookup: {
+        from,
+        localField,
+        foreignField,
+        as: options?.as ?? localField,
+        ...(options?.let && { let: options.let }),
+        ...(options?.pipeline && { pipeline: options.pipeline }),
+      },
+    };
+  };
+  return {
+    match: ($match) => ({ $match }),
+    unwind: (field) => ({
+      $unwind: field.startsWith("$") ? field : `$${field}`,
+    }),
+    lookup: (...join) => externalLookup(collectionName, ...join),
+    externalLookup,
+    project: ($project) => ({ $project }),
+    addFields: ($addFields) => ({ $addFields }),
+    group: ($group) => ({ $group }),
+    sort: ($sort) => ({ $sort }),
+    limit: ($limit) => ({ $limit }),
+    skip: ($skip) => ({ $skip }),
+  };
+}
 
 type CollectionOptions = {
   safeDelete?: boolean;
@@ -1235,514 +1256,26 @@ export async function collection<
       },
     ): Promise<Page<R>> {
       const run = async () => {
-        const { skipTotal = false, peek = false } = options || {};
-        const requestedLimit = options?.limit ?? 100;
-        let limit = peek ? requestedLimit + 1 : requestedLimit;
-        let {
-          afterId,
-          beforeId,
-          sort,
-          prepare,
-          filter: customFilter,
-          format,
-          pipeline: pipelineBuilder,
-          sortPipeline: sortPipelineBuilder,
-        } = options || {};
-        if (afterId) beforeId = undefined;
-        const session = sessionContext.getSession();
-        const readOptions = readOpts(
-          session,
-          options?.readPreference
-            ? { readPreference: options.readPreference }
-            : undefined,
-        );
-        const scanOptions =
-          options?.hint === undefined
-            ? readOptions
-            : { ...readOptions, hint: options.hint };
-        const countOptions =
-          options?.countHint === undefined
-            ? scanOptions
-            : { ...readOptions, hint: options.countHint };
-        const baseQuery: m.Filter<TInput> = { ...filter };
-        let query: m.Filter<TInput> = { ...filter };
-
-        // Normalize sort + direction-following `_id` tie-break (see
-        // normalizePaginateSort for why the tie-break is not a fixed `1`).
-        const sortObj = normalizePaginateSort(sort);
-        sort = sortObj;
-
-        // Resolve the anchor and build the flat cursor DNF branches — see
-        // paginate-sort.ts for the null-boundary and rooted-$or reasoning.
-        const buildCursorBranches = async (
-          anchorId: string | m.ObjectId,
-          direction: "after" | "before",
-        ): Promise<Record<string, unknown>[] | null> => {
-          const anchorDoc = await collection.findOne(
-            { _id: anchorId } as m.Filter<TInput>,
-            readOptions,
-          );
-          if (!anchorDoc) return null;
-          return buildCursorLadderBranches({
-            sortObj,
-            anchorDoc: anchorDoc as Record<string, unknown>,
-            direction,
-            nonNullable: NON_NULLABLE_SORT_FIELDS,
-          });
-        };
-
-        // Stage builder for simple collections
-        const stageBuilder: SimpleStageBuilder = {
-          match: (matchFilter: Record<string, unknown>) => ({
-            $match: matchFilter,
-          }),
-          unwind: (field: string) => ({
-            $unwind: field.startsWith("$") ? field : `$${field}`,
-          }),
-          lookup: (localField, foreignField, asOrOptions) => {
-            const baseAs =
-              typeof asOrOptions === "string"
-                ? asOrOptions
-                : (asOrOptions?.as ?? localField);
-            if (
-              typeof asOrOptions === "object" &&
-              (asOrOptions.pipeline || asOrOptions.let)
-            ) {
-              return {
-                $lookup: {
-                  from: collectionName,
-                  localField,
-                  foreignField,
-                  as: baseAs,
-                  ...(asOrOptions.let ? { let: asOrOptions.let } : {}),
-                  ...(asOrOptions.pipeline
-                    ? { pipeline: asOrOptions.pipeline }
-                    : {}),
-                },
-              };
-            }
-            return {
-              $lookup: {
-                from: collectionName,
-                localField,
-                foreignField,
-                as: baseAs,
+        const stage = simpleStageBuilder(collectionName);
+        return readPage(
+          {
+            log,
+            collection,
+            readOptions: readOpts(
+              sessionContext.getSession(),
+              options?.readPreference && {
+                readPreference: options.readPreference,
               },
-            };
+            ),
+            holds: {},
+            schema,
+            missingAnchor: "restarts",
+            sortStages: options?.sortPipeline?.(stage) ?? [],
+            pipeline: options?.pipeline?.(stage) ?? [],
           },
-          externalLookup: (
-            fromCollection,
-            localField,
-            foreignField,
-            asOrOptions,
-          ) => {
-            const baseAs =
-              typeof asOrOptions === "string"
-                ? asOrOptions
-                : (asOrOptions?.as ?? localField);
-            if (
-              typeof asOrOptions === "object" &&
-              (asOrOptions.pipeline || asOrOptions.let)
-            ) {
-              return {
-                $lookup: {
-                  from: fromCollection,
-                  localField,
-                  foreignField,
-                  as: baseAs,
-                  ...(asOrOptions.let ? { let: asOrOptions.let } : {}),
-                  ...(asOrOptions.pipeline
-                    ? { pipeline: asOrOptions.pipeline }
-                    : {}),
-                },
-              };
-            }
-            return {
-              $lookup: {
-                from: fromCollection,
-                localField,
-                foreignField,
-                as: baseAs,
-              },
-            };
-          },
-          project: (projection) => ({ $project: projection }),
-          addFields: (fields) => ({ $addFields: fields }),
-          group: (grouping) => ({ $group: grouping }),
-          sort: (sortSpec) => ({ $sort: sortSpec }),
-          limit: (limitVal) => ({ $limit: limitVal }),
-          skip: (skipVal) => ({ $skip: skipVal }),
-        };
-
-        // Build aggregation pipeline if provided
-        const customPipeline = pipelineBuilder
-          ? pipelineBuilder(stageBuilder)
-          : [];
-        const sortStages = sortPipelineBuilder
-          ? sortPipelineBuilder(stageBuilder)
-          : [];
-        assertSortResolvableBeforePipeline(
-          Object.keys(sortObj),
-          sortStages,
-          customPipeline,
+          { ...filter },
+          options,
         );
-        assertSortCrossesNoArray(Object.keys(sortObj), [schema], sortStages);
-        const sortMachinery =
-          sortStages.length > 0 ? buildSortMachinery(sortObj) : null;
-
-        // Resolve the cursor anchor THROUGH the sort pipeline: the sort key
-        // may only exist after those stages run (e.g. a $lookup'ed field), so
-        // a raw findOne would yield `undefined` anchor values and a cursor
-        // that restarts at page 1. Fail loud on a missing/dropped anchor —
-        // this API is new, no silent page-1 restart to preserve.
-        const resolveSortAnchor = async (
-          anchorId: string | m.ObjectId,
-          label: "afterId" | "beforeId",
-        ): Promise<Record<string, unknown>> => {
-          const rows = await collection
-            .aggregate(
-              [{ $match: { _id: anchorId } }, ...sortStages, { $limit: 1 }],
-              readOptions,
-            )
-            .toArray();
-          if (rows[0]) return rows[0] as Record<string, unknown>;
-          const exists = await collection.findOne(
-            { _id: anchorId } as m.Filter<TInput>,
-            readOptions,
-          );
-          throw new Error(
-            exists
-              ? `paginate: ${label} was dropped by \`sortPipeline\` — cannot ` +
-                  `anchor the page (the anchor must survive the sort pipeline)`
-              : `paginate: ${label} was not found — cannot anchor the page`,
-          );
-        };
-
-        // Add pagination filters. With a sortPipeline, the cursor is an $expr
-        // ladder over the hidden normalized sort keys (see paginate-sort.ts) —
-        // query operators would silently drop docs whose sort key is missing.
-        // Otherwise the cursor DNF is composed as a ROOTED $or with the user
-        // filter folded per branch (see composeCursorQuery) — the composed
-        // query REPLACES `query`, never merges into it: a spread once let the
-        // cursor's $or silently overwrite a user filter's own $or.
-        // Anchor-not-found is a DIVERGENT contract, deliberately: here (and
-        // on multiCollection) a ghost anchor silently RESTARTS — afterId
-        // yields page 1 with position 1, beforeId yields the LAST page with
-        // position 0 — because the pinned consumer relies on the restart.
-        // scopedMultiCollection throws instead, and the sortPipeline path
-        // throws on every surface. Pinned by paginate-anchor-not-found.test.
-        let exprCursor: AggregationStage | null = null;
-        let cursorBranches: Record<string, unknown>[] | null = null;
-        if (afterId) {
-          if (sortMachinery) {
-            const anchor = await resolveSortAnchor(afterId, "afterId");
-            exprCursor = buildExprCursorFilter(sortMachinery, anchor, "after");
-          } else {
-            cursorBranches = await buildCursorBranches(afterId, "after");
-            if (cursorBranches) {
-              query = composeCursorQuery(
-                [baseQuery as Record<string, unknown>],
-                cursorBranches,
-              ) as m.Filter<TInput>;
-            }
-          }
-        } else if (beforeId) {
-          if (sortMachinery) {
-            const anchor = await resolveSortAnchor(beforeId, "beforeId");
-            exprCursor = buildExprCursorFilter(sortMachinery, anchor, "before");
-          } else {
-            cursorBranches = await buildCursorBranches(beforeId, "before");
-            if (cursorBranches) {
-              query = composeCursorQuery(
-                [baseQuery as Record<string, unknown>],
-                cursorBranches,
-              ) as m.Filter<TInput>;
-            }
-          }
-          // Reverse the sort for beforeId to get items in reverse order
-          const reversedSort: Record<string, 1 | -1> = {};
-          for (const [field, dir] of Object.entries(sortObj)) {
-            reversedSort[field] = (dir === 1 ? -1 : 1) as 1 | -1;
-          }
-          sort = reversedSort;
-        }
-
-        // Count helper for the sortPipeline path. Counts MUST mirror the data
-        // assembly (base → sortPipeline → normalize → cursor): applying the
-        // $expr cursor to a pipeline that never ran the sort stages would
-        // compare against fields that don't exist and corrupt `position`.
-        const countViaSortPipeline = async (
-          machinery: SortMachinery,
-          cursor: AggregationStage | null,
-        ): Promise<number> => {
-          const rows = await collection
-            .aggregate(
-              buildSortPaginateStages({
-                baseMatch: baseQuery as Record<string, unknown>,
-                sortStages,
-                machinery,
-                cursorFilter: cursor,
-                pipeline: customPipeline,
-                count: true,
-              }),
-              countOptions,
-            )
-            .toArray();
-          return (rows[0]?.total as number | undefined) ?? 0;
-        };
-
-        // Count total + position. When a custom pipeline is present, the
-        // count must reflect docs that pass through the WHOLE pipeline
-        // (e.g. $lookup-based JOIN filters), not just the base $match —
-        // otherwise the UI shows misleading "2 / 15" when only 2 docs
-        // survive the pipeline. We run a sibling aggregation that mirrors
-        // the data pipeline up to the matching stages and appends $count.
-        let total: number | undefined;
-        let position: number | undefined;
-        if (!skipTotal) {
-          if (sortMachinery) {
-            total = await countViaSortPipeline(sortMachinery, null);
-            if (afterId) {
-              position =
-                total - (await countViaSortPipeline(sortMachinery, exprCursor));
-            } else if (beforeId) {
-              position = -1;
-            } else {
-              position = 0;
-            }
-          } else if (customPipeline.length > 0) {
-            const countPipeline: m.Document[] = countingPipeline([
-              { $match: baseQuery },
-              ...customPipeline,
-            ]);
-            const totalResult = await collection
-              .aggregate(countPipeline, countOptions)
-              .toArray();
-            total = (totalResult[0]?.total as number | undefined) ?? 0;
-
-            if (afterId) {
-              if (cursorBranches) {
-                const afterPipeline: m.Document[] = countingPipeline([
-                  {
-                    $match: composeCursorQuery(
-                      [baseQuery as Record<string, unknown>],
-                      cursorBranches,
-                    ),
-                  },
-                  ...customPipeline,
-                ]);
-                const afterResult = await collection
-                  .aggregate(afterPipeline, countOptions)
-                  .toArray();
-                const afterCount =
-                  (afterResult[0]?.total as number | undefined) ?? 0;
-                position = total - afterCount;
-              } else {
-                position = 1;
-              }
-            } else if (beforeId) {
-              position = -1; // computed post-fetch (same marker as the find-path)
-            } else {
-              position = 0;
-            }
-          } else {
-            // Find-style fast path: countDocuments is cheaper than aggregate.
-            total = await collection.countDocuments(baseQuery, countOptions);
-
-            if (afterId) {
-              if (cursorBranches) {
-                const afterCount = await collection.countDocuments(
-                  composeCursorQuery(
-                    [baseQuery as Record<string, unknown>],
-                    cursorBranches,
-                  ) as m.Filter<TInput>,
-                  countOptions,
-                );
-                position = total - afterCount;
-              } else {
-                position = 1;
-              }
-            } else if (beforeId) {
-              position = -1;
-            } else {
-              position = 0;
-            }
-          }
-        }
-
-        let hardLimit = 10_000;
-        let skippedInvalid = 0;
-        const elements: R[] = [];
-        const pageBatch = pageBatchSize(limit, customFilter);
-
-        // Use aggregation pipeline when custom pipeline is provided
-        if (sortMachinery || customPipeline.length > 0) {
-          const aggregationPipeline: m.Document[] = sortMachinery
-            ? // sortPipeline path: the stages the sort depends on run over the
-              // whole filtered set (the sort needs every value); the after-sort
-              // `pipeline` stays lazy over the ~`limit` docs the loop consumes.
-              buildSortPaginateStages({
-                baseMatch: baseQuery as Record<string, unknown>,
-                sortStages,
-                machinery: sortMachinery,
-                cursorFilter: exprCursor,
-                pipeline: customPipeline,
-                reverse: Boolean(beforeId),
-              })
-            : [{ $match: query }, { $sort: sort }, ...customPipeline];
-
-          const cursor = collection.aggregate(aggregationPipeline, {
-            ...scanOptions,
-            ...pageBatch,
-          });
-
-          try {
-            while (hardLimit-- > 0 && limit > 0) {
-              const doc = (await cursor.next()) as WithId<TOutput> | null;
-              if (!doc) break;
-
-              // Validate document with schema (only original fields, not lookup fields)
-              const validation = v.safeParse(schema, doc);
-              if (!validation.success) {
-                skippedInvalid++;
-                continue;
-              }
-
-              // Merge original doc (with lookup fields) with validated output
-              const validatedDoc = {
-                ...doc,
-                ...validation.output,
-              } as WithId<TOutput>;
-
-              // Step 1: Prepare - enrich document with external data
-              const enrichedDoc = prepare
-                ? await prepare(validatedDoc)
-                : (validatedDoc as unknown as E);
-
-              // Step 2: Filter - apply custom filtering logic
-              const isValid = (await customFilter?.(enrichedDoc)) ?? true;
-              if (!isValid) continue;
-
-              // Step 3: Format - transform document to final output format
-              const finalDoc = format
-                ? await format(enrichedDoc)
-                : (enrichedDoc as unknown as R);
-
-              elements.push(finalDoc);
-              limit--;
-            }
-          } finally {
-            await cursor.close();
-          }
-        } else {
-          // Use simple find for non-pipeline queries
-          const cursor = collection
-            .find(query, { ...scanOptions, ...pageBatch })
-            .sort(sort as m.Sort);
-
-          try {
-            while (hardLimit-- > 0 && limit > 0) {
-              const doc = (await cursor.next()) as WithId<TOutput> | null;
-              if (!doc) break;
-
-              // Validate document with schema
-              const validation = v.safeParse(schema, doc);
-              if (!validation.success) {
-                skippedInvalid++;
-                continue;
-              }
-
-              const validatedDoc = validation.output as WithId<TOutput>;
-
-              // Step 1: Prepare - enrich document with external data
-              const enrichedDoc = prepare
-                ? await prepare(validatedDoc)
-                : (validatedDoc as unknown as E);
-
-              // Step 2: Filter - apply custom filtering logic
-              const isValid = (await customFilter?.(enrichedDoc)) ?? true;
-              if (!isValid) continue;
-
-              // Step 3: Format - transform document to final output format
-              const finalDoc = format
-                ? await format(enrichedDoc)
-                : (enrichedDoc as unknown as R);
-
-              elements.push(finalDoc);
-              limit--;
-            }
-          } finally {
-            await cursor.close();
-          }
-        }
-
-        // If peek was requested, pop the extra row (fetched in cursor's natural order, before any beforeId reverse)
-        let hasMore: boolean | undefined;
-        if (peek) {
-          if (elements.length > requestedLimit) {
-            hasMore = true;
-            elements.pop();
-          } else {
-            hasMore = false;
-          }
-        }
-
-        // If paginating backwards (beforeId), reverse to maintain consistent order with forward pagination
-        if (beforeId) {
-          elements.reverse();
-          // Calculate position: count of elements before the first returned element
-          // After reverse, elements[0] is the earliest in the sorted order
-          // Position = total elements before anchor - elements returned
-          if (!skipTotal) {
-            if (sortMachinery) {
-              // exprCursor is always set here — resolveSortAnchor throws
-              // instead of returning null.
-              const beforeCount = exprCursor
-                ? await countViaSortPipeline(sortMachinery, exprCursor)
-                : 0;
-              position = Math.max(0, beforeCount - elements.length);
-            } else if (cursorBranches) {
-              // Counted through the SAME shape as `total`: with a filtering
-              // `pipeline`, a bare countDocuments would count dropped docs
-              // too and `position` would overshoot (multi and scoped already
-              // count through the pipeline).
-              const beforeQuery = composeCursorQuery(
-                [baseQuery as Record<string, unknown>],
-                cursorBranches,
-              );
-              let beforeCount: number;
-              if (customPipeline.length > 0) {
-                const rows = await collection
-                  .aggregate(
-                    countingPipeline([
-                      { $match: beforeQuery },
-                      ...customPipeline,
-                    ]),
-                    countOptions,
-                  )
-                  .toArray();
-                beforeCount = (rows[0]?.total as number | undefined) ?? 0;
-              } else {
-                beforeCount = await collection.countDocuments(
-                  beforeQuery as m.Filter<TInput>,
-                  countOptions,
-                );
-              }
-              position = Math.max(0, beforeCount - elements.length);
-            } else {
-              position = 0;
-            }
-          }
-        }
-
-        warnSkippedInvalid(log, collectionName, skippedInvalid);
-        return {
-          total,
-          position,
-          data: elements,
-          ...(peek ? { hasMore } : {}),
-          ...(skippedInvalid > 0 && { skippedInvalid }),
-        };
       };
       return traced(
         tele,

@@ -200,13 +200,13 @@ test("paginate: the same walks give the server's order, the same flags, errors a
       return;
     }
     // A pipeline of no stage is still an aggregate on the multi-collection.
-    if (plan.pipeline?.length === 0) return;
+    if (surface.name !== "scoped" && plan.pipeline?.length === 0) return;
     const reference = ofCollection.get(key);
     if (reference === undefined) return;
     const compared =
       surface.name === "scoped"
-        ? [lines, reference].map((each) => withoutPlainPage(each, step))
-        : [lines, reference];
+        ? [lines, reference]
+        : [lines, reference].map((each) => withoutPlainPage(each, step));
     assertEquals(compared[0], compared[1], at);
     seen.compared++;
   });
