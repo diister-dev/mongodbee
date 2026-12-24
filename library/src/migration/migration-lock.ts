@@ -465,19 +465,26 @@ class MigrationLease {
   }
 }
 
+/** `value`, or an error when the server starts the command after `expiresAt`. */
+const unlessLate = (value: unknown, expiresAt: Date): m.Document => ({
+  $cond: [
+    { $lt: ["$$NOW", expiresAt] },
+    value,
+    // Read from the document, so that it is not computed beforehand.
+    { $toInt: { $concat: [FENCED, { $type: "$_id" }] } },
+  ],
+});
+
 /** Refuses, with an error, a command the server starts after `expiresAt`. */
-function sentBefore(expiresAt: Date): m.Document {
-  return {
-    $expr: {
-      $cond: [
-        { $lt: ["$$NOW", expiresAt] },
-        true,
-        // Read from the document, so that it is not computed beforehand.
-        { $toInt: { $concat: [FENCED, { $type: "$_id" }] } },
-      ],
-    },
-  };
-}
+const sentBefore = (expiresAt: Date): m.Document => ({
+  $expr: unlessLate(true, expiresAt),
+});
+
+/** The same for an upsert, whose filter takes no $expr but whose update may be
+ *  a pipeline: it leaves the document as it is. */
+const fencingStage = (expiresAt: Date): m.Document => ({
+  $replaceWith: unlessLate("$$ROOT", expiresAt),
+});
 
 function isFenced(error: unknown): boolean {
   if (error instanceof m.MongoBulkWriteError) {
@@ -559,17 +566,25 @@ const DATABASE_WRITES: ReadonlySet<string> = new Set([
   "renameCollection",
 ]);
 
-type BulkOperation = Record<string, { filter?: unknown } & Options>;
+type BulkOperation = Record<
+  string,
+  { filter?: unknown; update?: unknown } & Options
+>;
 
 function fencedBulk(operations: unknown, expiresAt: Date): unknown {
   return (operations as BulkOperation[]).map((operation) =>
     Object.fromEntries(
-      Object.entries(operation).map(([kind, body]) => [
-        kind,
-        "filter" in body
-          ? { ...body, filter: fenced(body.filter, expiresAt, body) }
-          : body,
-      ]),
+      Object.entries(operation).map(([kind, body]) => {
+        if (!("filter" in body)) return [kind, body];
+        if (body.upsert && Array.isArray(body.update)) {
+          const update = [fencingStage(expiresAt), ...body.update];
+          return [kind, { ...body, update }];
+        }
+        return [
+          kind,
+          { ...body, filter: fenced(body.filter, expiresAt, body) },
+        ];
+      }),
     ),
   );
 }
