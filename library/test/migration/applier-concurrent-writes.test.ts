@@ -38,8 +38,12 @@ function withWriterBeforeBulkWrite(
 function withWriterBefore(
   db: Db,
   collectionName: string,
-  method: "bulkWrite" | "replaceOne",
-  write: (calls: number, operations: unknown) => Promise<void>,
+  method: "bulkWrite" | "replaceOne" | "deleteOne",
+  write: (
+    calls: number,
+    operations: unknown,
+    options: unknown,
+  ) => Promise<void>,
 ): Db {
   let calls = 0;
   return new Proxy(db, {
@@ -54,7 +58,7 @@ function withWriterBefore(
         const original = Reflect.get(collection, method).bind(collection);
         Reflect.set(collection, method, async (...args: unknown[]) => {
           calls++;
-          await write(calls, args[0]);
+          await write(calls, args[0], args[1]);
           return await Reflect.apply(original, collection, args);
         });
         return collection;
@@ -354,6 +358,67 @@ for (const onConflict of ["error", "skip"] as const) {
       );
     });
   });
+}
+
+for (const [target, options, padding] of [
+  ["plain", {}, 0],
+  ["collated", { collation: { locale: "en", strength: 2 } }, 0],
+  ["heavy", {}, 8_500_000],
+] as const) {
+  for (const stage of ["delete", "commit", "committed"] as const) {
+    test({
+      name: `flow consume, ${target} target: a busy document whose transaction fails (${stage}) is copied as it is before it goes`,
+      timeout: 60_000,
+      fn: async () => {
+        await withDatabase(`undone ${target} ${stage}`, async (db) => {
+          await db.createCollection("archive", options);
+          const inbox = db.collection<{ _id: string }>("inbox");
+          const pad = "x".repeat(padding);
+          let version = 1;
+          await inbox.insertOne({ _id: "m:1", version, pad } as never);
+          const write = async () => {
+            await inbox.updateOne(
+              { _id: "m:1" },
+              { $set: { version: ++version } },
+            );
+          };
+          let failures = 0;
+          const unreliable = withWriterBefore(
+            withWriterBeforeBulkWrite(db, "inbox", write),
+            "inbox",
+            "deleteOne",
+            async (_calls, _filter, options) => {
+              const { session } = options as { session: m.ClientSession };
+              if (failures++ > 0) return;
+              const lost = new m.MongoNetworkError("connection closed");
+              lost.addErrorLabel("TransientTransactionError");
+              if (stage === "delete") throw lost;
+              const commit = session.commitTransaction.bind(session);
+              session.commitTransaction = async () => {
+                session.commitTransaction = commit;
+                if (stage === "committed") await commit();
+                else await session.abortTransaction();
+                throw lost;
+              };
+            },
+          );
+          await applier(unreliable, 1).applyOperation({
+            type: "flow",
+            from: { collection: "inbox" },
+            into: { collection: "archive" },
+            map: ({ version }) => ({ version, pad }),
+            sourceDisposition: "consume",
+            irreversible: true,
+          });
+          assert(failures > 0);
+          assertEquals(await inbox.countDocuments({}), 0);
+          assertEquals(await db.collection("archive").distinct("version"), [
+            version,
+          ]);
+        });
+      },
+    });
+  }
 }
 
 const INBOX_TO_ARCHIVE = {

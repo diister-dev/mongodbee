@@ -1343,8 +1343,13 @@ export function createMongodbApplier(
         collection,
         await transformAll(page),
       );
-      await writes.settle(collection, filter, changed, async (fresh) =>
-        writes.replace(collection, await transformAll([fresh])),
+      await writes.settle(
+        collection,
+        filter,
+        changed,
+        async (fresh, { replace }) => ({
+          changed: await replace(collection, await transformAll([fresh])),
+        }),
       );
       reporter?.add(page.length);
       lastId = page[page.length - 1].id;

@@ -19,7 +19,9 @@ import { idText } from "../utils/seed-id.ts";
 import { type Arrival, decide, type OnHeld } from "./flow-decision.ts";
 import { MOVE_MAX_PASSES } from "./move-type.ts";
 import {
+  type Attempt,
   digestOf,
+  type GuardedWrites,
   type Snapshot,
   type UnchangedWrites,
 } from "./unchanged-writes.ts";
@@ -42,6 +44,44 @@ interface Landing {
   readonly id: unknown;
   /** Digest of what it wrote; none when the copy was there already. */
   readonly written: string | undefined;
+}
+
+/** Changes to what a run remembers, kept apart until what they describe is
+ *  written for good: a transaction may still undo it. */
+class Draft<V> {
+  readonly #changes = new Map<string, V | undefined>();
+  readonly #remembered: Map<string, V>;
+
+  constructor(remembered: Map<string, V>) {
+    this.#remembered = remembered;
+  }
+
+  get(key: string): V | undefined {
+    return this.#changes.has(key)
+      ? this.#changes.get(key)
+      : this.#remembered.get(key);
+  }
+
+  set(key: string, value: V | undefined): void {
+    this.#changes.set(key, value);
+  }
+
+  adopt(): void {
+    for (const [key, value] of this.#changes) {
+      if (value === undefined) this.#remembered.delete(key);
+      else this.#remembered.set(key, value);
+    }
+  }
+}
+
+/** What a run knows of the documents of a source, by their key. */
+interface Memory {
+  /** What was last copied of each, as a digest of the source. */
+  readonly copied: Draft<string>;
+  readonly landings: Draft<Landing>;
+  readonly owners: Draft<Landing>;
+  /** Those that must stay in the source. */
+  readonly kept: Draft<true>;
 }
 
 export interface FlowOptions {
@@ -102,24 +142,28 @@ export function createFlow({
   };
   /** Whose copy each target document is, by the text of its `_id`. */
   const owners = new Map<string, Landing>();
-  const isMine = (there: Snapshot | undefined, landing: Landing | undefined) =>
+  const isMine = (
+    { owners }: Memory,
+    there: Snapshot | undefined,
+    landing: Landing | undefined,
+  ) =>
     there !== undefined &&
     landing?.written !== undefined &&
     owners.get(idText(landing.id)) === landing &&
     digestOf(there) === landing.written;
 
-  async function held(ids: readonly unknown[]) {
+  async function held(writes: GuardedWrites, ids: readonly unknown[]) {
     const read = await writes.read(target, { _id: { $in: ids } }, ids.length);
     return new Map(read.map((there) => [idText(there.id), there]));
   }
 
-  /** Writes `arrivals`, by the key of their source document, and returns the
-   *  keys of those that must stay in the source. */
+  /** Writes `arrivals`, by the key of their source document. */
   async function land(
     arrivals: ReadonlyMap<string, Content>,
-    landings: Map<string, Landing>,
-  ): Promise<string[]> {
-    const stay: string[] = [];
+    writes: GuardedWrites,
+    memory: Memory,
+  ): Promise<void> {
+    const { landings, owners, kept } = memory;
     const left: Landing[] = [];
     let pending = Map.groupBy(arrivals, ([, { document }]) =>
       idText(document._id),
@@ -132,6 +176,7 @@ export function createFlow({
         );
       }
       const there = await held(
+        writes,
         [...pending.values()].map(([[, { document }]]) => document._id),
       );
       const plans = [...pending].map(([id, group]) => {
@@ -141,11 +186,11 @@ export function createFlow({
           group.map(
             ([key, content]): Arrival<Content> => ({
               content,
-              own: isMine(now, landings.get(key)),
+              own: isMine(memory, now, landings.get(key)),
             }),
           ),
           // What this run wrote is no copy an earlier one left.
-          consumes && !owners.has(id) ? rule : { ...rule, isCopy: () => false },
+          consumes && !owners.get(id) ? rule : { ...rule, isCopy: () => false },
         );
         if ("conflict" in decision) {
           throw new FlowConflictError(group[decision.conflict][1].document);
@@ -178,7 +223,7 @@ export function createFlow({
       for (const { id, group, write, stay: staying } of plans) {
         if (refused.has(id)) continue;
         for (const [i, [key, { document }]] of group.entries()) {
-          if (staying.includes(i)) stay.push(key);
+          if (staying.includes(i)) kept.set(key, true);
           if (!consumes || onHeld === "merge") continue;
           const earlier = landings.get(key);
           if (earlier && idText(earlier.id) !== id) left.push(earlier);
@@ -193,28 +238,42 @@ export function createFlow({
       }
       pending = new Map([...pending].filter(([id]) => refused.has(id)));
     }
-    if (left.length > 0) await removeCopies(left);
-    return stay;
+    if (left.length > 0) await removeCopies(left, writes, memory);
   }
 
   /** A document changed while it was consumed may now have another target
    *  `_id`: its earlier copy must not stay beside the new one. */
-  async function removeCopies(copies: readonly Landing[]): Promise<void> {
-    const there = await held(copies.map(({ id }) => id));
+  async function removeCopies(
+    copies: readonly Landing[],
+    writes: GuardedWrites,
+    memory: Memory,
+  ): Promise<void> {
+    const there = await held(
+      writes,
+      copies.map(({ id }) => id),
+    );
     await writes.remove(
       target,
       copies.flatMap((copy) => {
         const now = there.get(idText(copy.id));
-        return now && isMine(now, copy) ? [now] : [];
+        return now && isMine(memory, now, copy) ? [now] : [];
       }),
     );
   }
 
   async function copy({ source, filter, shape }: FlowSource) {
-    /** What was last copied of each document, as a digest of the source. */
     const copied = new Map<string, string>();
     const landings = new Map<string, Landing>();
-    const kept = new Set<string>();
+    const kept = new Map<string, true>();
+    const recall = (): Memory => ({
+      copied: new Draft(copied),
+      landings: new Draft(landings),
+      owners: new Draft(owners),
+      kept: new Draft(kept),
+    });
+    const remember = (memory: Memory) => {
+      for (const draft of Object.values(memory)) draft.adopt();
+    };
 
     const pages = async (each: (page: Snapshot[]) => Promise<void>) => {
       let lastId: unknown;
@@ -229,34 +288,43 @@ export function createFlow({
         await each(page);
       }
     };
-    const take = async (snapshots: readonly Snapshot[]) => {
+    const take = async (
+      snapshots: readonly Snapshot[],
+      writes: GuardedWrites,
+      memory: Memory,
+    ) => {
       const arrivals = new Map(
         snapshots.map(({ key, id, document }) => [
           key,
           contentOf(shape(document, id)),
         ]),
       );
-      for (const key of await land(arrivals, landings)) kept.add(key);
+      await land(arrivals, writes, memory);
       if (!consumes) return;
-      for (const read of snapshots) copied.set(read.key, digestOf(read));
+      for (const read of snapshots) memory.copied.set(read.key, digestOf(read));
     };
-    /** Deletes each document only while it holds what was copied from it, and
-     *  returns the others. */
-    const remove = async (snapshots: readonly Snapshot[]) => {
-      const changed = snapshots.filter(
-        (read) => copied.get(read.key) !== digestOf(read),
+    /** Deletes each document only while it holds what was copied from it. */
+    const remove = async (
+      snapshots: readonly Snapshot[],
+      writes: GuardedWrites,
+    ): Promise<Attempt> => {
+      const memory = recall();
+      const uncopied = snapshots.filter(
+        (read) => memory.copied.get(read.key) !== digestOf(read),
       );
-      if (changed.length > 0) await take(changed);
-      const leaving = snapshots.filter(({ key }) => !kept.has(key));
-      const refused = await writes.remove(source, leaving);
+      if (uncopied.length > 0) await take(uncopied, writes, memory);
+      const leaving = snapshots.filter(({ key }) => !memory.kept.get(key));
+      const changed = await writes.remove(source, leaving);
       // Written again under the same `_id`, it is copied again: its first copy
       // may be gone from the target by then.
-      for (const { key } of leaving) copied.delete(key);
-      return refused;
+      for (const { key } of leaving) memory.copied.set(key, undefined);
+      return { changed, onceWritten: () => remember(memory) };
     };
 
     await pages(async (page) => {
-      await take(page);
+      const memory = recall();
+      await take(page, writes, memory);
+      remember(memory);
       progress(page.length);
     });
 
@@ -267,9 +335,10 @@ export function createFlow({
           const candidates = page.filter(({ key }) => !kept.has(key));
           if (candidates.length === 0) return;
           found = true;
-          const changed = await remove(candidates);
-          await writes.settle(source, filter, changed, (fresh) =>
-            remove([fresh]),
+          const { changed, onceWritten } = await remove(candidates, writes);
+          onceWritten?.();
+          await writes.settle(source, filter, changed, (fresh, within) =>
+            remove([fresh], within),
           );
         });
         if (!found) return kept.size === 0;
