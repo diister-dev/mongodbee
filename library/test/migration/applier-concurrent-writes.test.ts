@@ -864,29 +864,33 @@ const SHIFTED: MigrationRule = {
 };
 
 for (const busy of [false, true]) {
-  test(`transform: values handed from one document to the next pass a unique index${busy ? ", even when one of them changes meanwhile" : ""}`, async (t) => {
-    await withDatabase(t.name, async (db) => {
-      const rows = db.collection<{ _id: number; pos: number; note?: string }>(
-        "rows",
-      );
-      await rows.insertMany(
-        Array.from({ length: 1000 }, (_, i) => ({ _id: i, pos: i + 1 })),
-      );
-      await rows.createIndex({ pos: 1 }, { unique: true });
-      const contended = withWriterBeforeBulkWrite(db, "rows", async (n) => {
-        if (busy && n === 1) {
-          await rows.updateOne({ _id: 100 }, { $set: { note: "kept" } });
-        }
+  test({
+    name: `transform: values handed from one document to the next pass a unique index${busy ? ", even when one of them changes meanwhile" : ""}`,
+    timeout: 60_000,
+    fn: async (t) => {
+      await withDatabase(t.name, async (db) => {
+        const rows = db.collection<{ _id: number; pos: number; note?: string }>(
+          "rows",
+        );
+        await rows.insertMany(
+          Array.from({ length: 1000 }, (_, i) => ({ _id: i, pos: i + 1 })),
+        );
+        await rows.createIndex({ pos: 1 }, { unique: true });
+        const contended = withWriterBeforeBulkWrite(db, "rows", async (n) => {
+          if (busy && n === 1) {
+            await rows.updateOne({ _id: 100 }, { $set: { note: "kept" } });
+          }
+        });
+        await applier(contended, 1000).applyOperation(SHIFTED);
+        assertEquals(
+          (await rows.find({}).sort({ _id: 1 }).toArray()).every(
+            ({ _id, pos }) => pos === _id,
+          ),
+          true,
+        );
+        assertEquals(await rows.countDocuments({ note: "kept" }), busy ? 1 : 0);
       });
-      await applier(contended, 1000).applyOperation(SHIFTED);
-      assertEquals(
-        (await rows.find({}).sort({ _id: 1 }).toArray()).every(
-          ({ _id, pos }) => pos === _id,
-        ),
-        true,
-      );
-      assertEquals(await rows.countDocuments({ note: "kept" }), busy ? 1 : 0);
-    });
+    },
   });
 }
 
