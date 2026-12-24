@@ -1222,7 +1222,7 @@ export function createMongodbApplier(
   async function drainSource(
     source: Collection<Document>,
     filter: Record<string, unknown>,
-    copied: ReadonlyMap<string, string>,
+    copied: Map<string, string>,
     copy: (snapshots: readonly Snapshot[]) => Promise<ReadonlySet<string>>,
     refused: ReadonlySet<string>,
   ): Promise<boolean> {
@@ -1233,6 +1233,7 @@ export function createMongodbApplier(
       );
       if (news.length > 0) {
         for (const key of await copy(news)) kept.add(key);
+        for (const read of news) copied.set(read.key, digestOf(read));
       }
       return await writes.remove(
         source,

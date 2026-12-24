@@ -224,6 +224,41 @@ test("flow consume: two documents whose _id print the same are two documents in 
   });
 });
 
+test("flow consume: a document changed, copied again, then changed back is in the target as it was last", async (t) => {
+  await withDatabase(t.name, async (db) => {
+    const inbox = db.collection<{ _id: string; label: string }>("inbox");
+    const write = (label: string) =>
+      inbox.replaceOne({ _id: "m:1" }, { label }, { upsert: true });
+    await write("first");
+    let copies = 0;
+    let deletions = 0;
+    const contended = withWriterBeforeBulkWrite(
+      withWriterBeforeBulkWrite(db, "archive", async () => {
+        if (++copies === 1) await write("second");
+      }),
+      "inbox",
+      async () => {
+        if (++deletions === 1) await write("first");
+      },
+    );
+    await applier(contended, 10).applyOperation({
+      type: "flow",
+      from: { collection: "inbox" },
+      into: { collection: "archive" },
+      map: ({ label }) => ({ label }),
+      sourceDisposition: "consume",
+      irreversible: true,
+    });
+    assertEquals(await inbox.countDocuments({}), 0);
+    assertEquals(
+      (await db.collection("archive").find({}).toArray()).map(
+        ({ label }) => label,
+      ),
+      ["first"],
+    );
+  });
+});
+
 test("flow consume: a document that stops matching after its copy stays in the source, and one that changes is copied again", async (t) => {
   await withDatabase(t.name, async (db) => {
     const inbox = db.collection<{ _id: string; label: string; open: boolean }>(
