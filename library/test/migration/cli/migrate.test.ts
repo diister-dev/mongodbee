@@ -283,7 +283,7 @@ test("migrate - validates schema consistency before applying", async () => {
       // Update config
       await writeFile(
         `${tempDir}/mongodbee.config.ts`,
-        `export default { db: { uri: "${TEST_MONGODB_URI}", name: "${dbName}" }, paths: { migrationsDir: "./migrations", schema: "./schemas.ts" } };`,
+        `export default { database: { connection: { uri: "${TEST_MONGODB_URI}" }, name: "${dbName}" }, paths: { migrations: "./migrations", schemas: "./schemas.ts" } };`,
       );
 
       // Generate a migration

@@ -6,11 +6,10 @@
  * @module
  */
 
-import process from "node:process";
 import { blue, bold, dim, green, red, yellow } from "../../../utils/colors.ts";
-import * as path from "node:path";
 
-import { frozenImportsPolicy, loadConfig } from "../../config/loader.ts";
+import { frozenImportsPolicy } from "../../config/loader.ts";
+import { loadProject, type Project } from "../utils/project.ts";
 import {
   buildMigrationChain,
   discoverMigrationFiles,
@@ -195,12 +194,21 @@ export type AppliedStepsReport =
 const DATABASE_TIMEOUT_MS = 3000;
 
 async function checkAppliedSteps(
-  config: Awaited<ReturnType<typeof loadConfig>>,
+  config: Project["config"],
   chain: readonly MigrationDefinition[],
   log: (line: string) => void,
 ): Promise<AppliedStepsReport | undefined> {
   const uri = config.database?.connection?.uri;
   if (!uri) return undefined;
+  const dbName = config.database?.name;
+  if (!dbName) {
+    const reason = "database.name is not set in the configuration";
+    log(
+      yellow(`⚠ Applied migrations not compared with their files: ${reason}`),
+    );
+    log("");
+    return { reachable: false, reason };
+  }
   const client = createMigrationClient(uri, {
     database: {
       connection: {
@@ -224,7 +232,7 @@ async function checkAppliedSteps(
       log("");
       return { reachable: false, reason };
     }
-    const db = client.db(config.database?.name || "myapp");
+    const db = client.db(dbName);
     const applied = await appliedMigrationSteps(db, chain);
     const changed = applied
       .filter(
@@ -306,16 +314,8 @@ export async function runCheck(
   }
   log("");
 
-  // Load configuration
-  const cwd = options.cwd || process.cwd();
-  const config = await loadConfig({ configPath: options.configPath, cwd });
+  const { config, migrationsDir, schemaPath } = await loadProject(options);
   const frozen = frozenImportsPolicy(config);
-
-  const migrationsDir = path.resolve(
-    cwd,
-    config.paths?.migrations || "./migrations",
-  );
-  const schemaPath = path.resolve(cwd, config.paths?.schemas || "./schemas.ts");
 
   log(dim(`Migrations directory: ${migrationsDir}`));
   log(dim(`Schemas file: ${schemaPath}`));

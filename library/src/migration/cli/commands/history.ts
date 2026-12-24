@@ -6,13 +6,9 @@
  * @module
  */
 
-import process from "node:process";
 import { blue, bold, dim, gray, green, red } from "../../../utils/colors.ts";
 import type { MongoClient } from "../../../mongodb.ts";
-import { createMigrationClient } from "../utils/client.ts";
-import * as path from "node:path";
-
-import { loadConfig } from "../../config/loader.ts";
+import { openProject } from "../utils/project.ts";
 import { buildMigrationChain, loadAllMigrations } from "../../discovery.ts";
 import { getAllOperations, getMigrationHistory } from "../../history.ts";
 import type { MigrationOperation } from "../../history.ts";
@@ -35,30 +31,12 @@ export async function historyCommand(
   let client: MongoClient | undefined;
 
   try {
-    // Load configuration
-    const cwd = options.cwd || process.cwd();
-    const config = await loadConfig({ configPath: options.configPath, cwd });
-
-    const migrationsDir = path.resolve(
-      cwd,
-      config.paths?.migrations || "./migrations",
-    );
-    const connectionUri =
-      config.database?.connection?.uri || "mongodb://localhost:27017";
-    const dbName = config.database?.name || "myapp";
-
-    console.log(dim(`Database: ${dbName}`));
-    console.log();
-
-    // Connect to database
-    client = createMigrationClient(connectionUri, config);
-    await client.connect();
-
-    const db = client.db(dbName);
-    console.log();
+    const project = await openProject(options);
+    client = project.client;
+    const { db } = project;
 
     // Load migrations
-    const migrationsWithFiles = await loadAllMigrations(migrationsDir);
+    const migrationsWithFiles = await loadAllMigrations(project.migrationsDir);
     const allMigrations = buildMigrationChain(migrationsWithFiles);
 
     // Get operations

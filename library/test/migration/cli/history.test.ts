@@ -14,7 +14,7 @@
 import { test } from "../../+harness.ts";
 import process from "node:process";
 import { writeFile } from "node:fs/promises";
-import { assertEquals } from "../../+assert.ts";
+import { assertEquals, assertRejects } from "../../+assert.ts";
 import { MongoClient } from "../../../src/mongodb.ts";
 import { initCommand } from "../../../src/migration/cli/commands/init.ts";
 import { generateCommand } from "../../../src/migration/cli/commands/generate.ts";
@@ -219,18 +219,16 @@ test({
       await initCommand({ cwd: tempDir });
       await writeFile(
         `${tempDir}/mongodbee.config.ts`,
-        `export default { db: { uri: "mongodb://invalid:27017?serverSelectionTimeoutMS=1000&connectTimeoutMS=1000", name: "test" }, paths: { migrationsDir: "./migrations" } };`,
+        `export default { database: { connection: { uri: "mongodb://127.0.0.1:1/?serverSelectionTimeoutMS=500" }, name: "test" }, paths: { migrations: "./migrations" } };`,
       );
 
       await generateCommand({ name: "test", cwd: tempDir });
 
-      // Try to run history
-      try {
-        await historyCommand({ cwd: tempDir });
-      } catch (error) {
-        // Connection error is expected
-        assertEquals(error instanceof Error, true);
-      }
+      await assertRejects(
+        () => historyCommand({ cwd: tempDir }),
+        Error,
+        "ECONNREFUSED",
+      );
     });
   },
 });

@@ -1,11 +1,10 @@
 import { existsSync } from "node:fs";
 import process from "node:process";
 import { blue, bold, dim, green, red, yellow } from "../../../utils/colors.ts";
-import * as path from "node:path";
 
 import * as m from "mongodb";
 import { type Db, MongoClient } from "../../../mongodb.ts";
-import { loadConfig } from "../../config/loader.ts";
+import { loadProject } from "../utils/project.ts";
 import { buildMigrationChain, loadAllMigrations } from "../../discovery.ts";
 import { loadProjectSchema } from "../../schema-validation.ts";
 import { resolveMigrationRef } from "../utils/resolve-ref.ts";
@@ -666,12 +665,13 @@ export async function extractCommand(
     throw new Error("--shift-days must be a number");
   }
 
-  const cwd = options.cwd || process.cwd();
-  const config = await loadConfig({ configPath: options.configPath, cwd });
-  const fromUri =
-    options.from ||
-    config.database?.connection?.uri ||
-    "mongodb://localhost:27017";
+  const { config, migrationsDir, schemaPath } = await loadProject(options);
+  const fromUri = options.from || config.database?.connection?.uri;
+  if (!fromUri) {
+    throw new Error(
+      "extract requires --from (or a configured connection string)",
+    );
+  }
   const sourceDb = fromDb || config.database?.name;
   if (!sourceDb) {
     throw new Error(
@@ -688,10 +688,6 @@ export async function extractCommand(
     );
   }
 
-  const migrationsDir = path.resolve(
-    cwd,
-    config.paths?.migrations || "./migrations",
-  );
   const chain = buildMigrationChain(
     existsSync(migrationsDir) ? await loadAllMigrations(migrationsDir) : [],
   );
@@ -701,9 +697,7 @@ export async function extractCommand(
     head = chain[chain.length - 1];
     schemas = head.schemas;
   } else {
-    schemas = await loadProjectSchema(
-      path.resolve(cwd, config.paths?.schemas || "./schemas.ts"),
-    );
+    schemas = await loadProjectSchema(schemaPath);
   }
 
   const plan = buildPrivacyPlan({
