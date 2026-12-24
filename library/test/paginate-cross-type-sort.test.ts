@@ -22,9 +22,11 @@ import { test } from "./+harness.ts";
 import { assertEquals, assertRejects } from "./+assert.ts";
 import { withDatabase } from "./+shared.ts";
 import { collection } from "../src/collection.ts";
+import { multiCollection } from "../src/multi-collection.ts";
+import { scopedMultiCollection } from "../src/scoped-multi-collection.ts";
 import * as v from "../src/schema.ts";
 import { dbId } from "../src/ids.ts";
-import { Binary, Long, ObjectId, Timestamp } from "mongodb";
+import { Binary, Decimal128, Long, ObjectId, Timestamp } from "mongodb";
 
 const ThingSchema = {
   _id: dbId("thing"),
@@ -40,9 +42,11 @@ const VALUES: unknown[] = [
   null,
   NaN, // $sort ranks it below every number; range operators never match it
   NaN,
+  Decimal128.fromString("NaN"),
   1,
   2.5,
   2.5, // duplicate number (tie-break inside a bracket)
+  Decimal128.fromString("2.50"),
   Long.fromNumber(3),
   "alpha",
   "beta",
@@ -115,6 +119,122 @@ test("paginate: a mixed-type sort field walks the whole set in $sort order", asy
         );
       }
     }
+  });
+});
+
+test("paginate: a sort path the schema shows to cross an array is refused from page 1, on every surface", async (t) => {
+  await withDatabase(t.name, async (db) => {
+    const price = v.object({ price: v.number() });
+    const order = {
+      lines: v.optional(v.array(price)),
+      nested: v.nullable(v.object({ parts: v.array(price) })),
+      either: v.union([price, v.array(price)]),
+      total: price,
+    };
+    const orders = await collection(db, "orders", order);
+    const multi = await multiCollection(db, "multi", { order });
+    const scoped = await scopedMultiCollection(db, "scoped", {
+      scope: v.string(),
+      types: { order },
+    });
+    const surfaces = {
+      collection: (options: object) => orders.paginate({}, options),
+      multi: (options: object) => multi.paginate("order", {}, options),
+      scoped: (options: object) =>
+        scoped.scope("s").paginate("order", {}, options),
+    };
+    const joined = {
+      $lookup: { from: "x", localField: "a", foreignField: "b", as: "who" },
+    };
+    for (const [surface, page] of Object.entries(surfaces)) {
+      for (const [field, array] of [
+        ["lines.price", "lines"],
+        ["lines.0.price", "lines"],
+        ["nested.parts.price", "nested.parts"],
+      ]) {
+        for (const options of [{}, { sortPipeline: () => [joined] }]) {
+          await assertRejects(
+            () => page({ sort: { [field]: -1 }, ...options }),
+            Error,
+            `"${array}" is an ARRAY in the schema`,
+          );
+        }
+      }
+      for (const options of [
+        { sort: { "total.price": 1 } },
+        { sort: { "either.price": 1 } },
+        {
+          sort: { "lines.price": 1 },
+          sortPipeline: () => [{ $unwind: "$lines" }],
+        },
+        {
+          sort: { "lines.price": 1 },
+          sortPipeline: () => [{ $set: { lines: { $first: "$lines" } } }],
+        },
+      ]) {
+        assertEquals((await page(options)).data, [], surface);
+      }
+    }
+  });
+});
+
+test("paginate: a sort path that crosses an array only the data shows fails loud from page 2, instead of serving page 1 forever", async (t) => {
+  await withDatabase(t.name, async (db) => {
+    const orders = await collection(db, "orders", {
+      _id: dbId("order"),
+      buyer: v.string(),
+      lines: v.unknown(),
+    });
+    for (let i = 0; i < 4; i++) {
+      await orders.insertOne({
+        buyer: `b${i}`,
+        lines: Array.from({ length: 1 + (i % 2) }, () => ({ price: i })),
+      });
+    }
+    const buyers = db.collection<{ _id: string; rank: number }>("buyers");
+    await buyers.insertMany(
+      [0, 1, 2, 3].map((rank) => ({ _id: `b${rank}`, rank })),
+    );
+    const secondPage = async (options: Record<string, unknown>) => {
+      const first = await orders.paginate({}, { limit: 2, ...options });
+      const second = await orders.paginate(
+        {},
+        { limit: 2, ...options, afterId: first.data[1]._id },
+      );
+      return second.data.map(({ buyer }) => buyer);
+    };
+    const joined = [
+      {
+        $lookup: {
+          from: "buyers",
+          localField: "buyer",
+          foreignField: "_id",
+          as: "who",
+        },
+      },
+    ];
+
+    for (const field of ["lines.price", "lines.0.price"]) {
+      for (const direction of [1, -1]) {
+        await assertRejects(
+          () => secondPage({ sort: { [field]: direction } }),
+          Error,
+          '"lines" is an ARRAY in the anchor document',
+        );
+      }
+    }
+    await assertRejects(
+      () => secondPage({ sort: { "who.rank": 1 }, sortPipeline: () => joined }),
+      Error,
+      '"who" is an ARRAY',
+    );
+    assertEquals(
+      await secondPage({
+        sort: { "who.rank": 1 },
+        sortPipeline: () => [...joined, { $unwind: "$who" }],
+      }),
+      ["b2", "b3"],
+    );
   });
 });
 

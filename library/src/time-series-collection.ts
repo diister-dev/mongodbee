@@ -13,7 +13,9 @@
 
 import * as v from "./schema.ts";
 import type * as m from "mongodb";
+import { Buffer } from "node:buffer";
 import type { Db } from "./mongodb.ts";
+import { isPlainRecord } from "./guarded-write.ts";
 import { withDatabaseDdlLock } from "./ddl-lock.ts";
 import { applyTimeSeriesIndexes } from "./indexes-applier.ts";
 import {
@@ -53,6 +55,21 @@ import { dirtyEquivalent } from "./utils/object.ts";
 import { DocumentValidationError } from "./validation-error.ts";
 
 const log = createLogger("time-series");
+
+/**
+ * `value` with the keys of its objects in the order MongoDB stores them in a
+ * meta: by bytes, at every depth. An object only equals one whose keys are in
+ * the same order. In Maps, because a JavaScript object always puts the keys
+ * that look like integers first, 9 before 10.
+ */
+function asStoredMeta(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(asStoredMeta);
+  if (!isPlainRecord(value)) return value;
+  const keys = Object.keys(value).sort((a, b) =>
+    Buffer.compare(Buffer.from(a), Buffer.from(b)),
+  );
+  return new Map(keys.map((key) => [key, asStoredMeta(value[key])]));
+}
 
 export type TimeSeriesRuntimeOptions = {
   /**
@@ -414,10 +431,25 @@ export async function timeSeriesCollection<
         `timeSeriesCollection("${collectionName}"): "${timeField}" must be a Date once validated; MongoDB refuses a measurement whose timeField is not a BSON date`,
       );
     }
+    refuseInvalidDates(output, "");
     return sanitizeForMongoDB(output, {
       undefinedBehavior: opts.undefinedBehavior || "remove",
       deep: true,
     }) as m.Document;
+  }
+
+  /** No validator of the server's would see that the date is wrong. */
+  function refuseInvalidDates(value: unknown, path: string): void {
+    if (value instanceof Date) {
+      if (!Number.isNaN(value.getTime())) return;
+      throw new TimeSeriesDefinitionError(
+        `timeSeriesCollection("${collectionName}"): "${path}" is an invalid Date, which the driver would store as 1970-01-01; declare it with v.date()`,
+      );
+    }
+    if (!Array.isArray(value) && !isPlainRecord(value)) return;
+    for (const [key, item] of Object.entries(value)) {
+      refuseInvalidDates(item, path === "" ? key : `${path}.${key}`);
+    }
   }
 
   function withBoundMeta(
@@ -445,7 +477,12 @@ export async function timeSeriesCollection<
     return Object.fromEntries(
       Object.entries(bound).map(([key, value]) => [
         `${metaField}.${key}`,
-        value,
+        asStoredMeta(
+          sanitizeForMongoDB(value, {
+            undefinedBehavior: "remove",
+            deep: true,
+          }),
+        ),
       ]),
     );
   }
@@ -502,6 +539,7 @@ export async function timeSeriesCollection<
       if (value === undefined) fail(`"${key}" is undefined`);
       const parsed = v.safeParse(entry as v.GenericSchema, value);
       if (!parsed.success) throw new DocumentValidationError(parsed, added);
+      refuseInvalidDates(parsed.output, `${metaField}.${key}`);
       if (key in current && !dirtyEquivalent(current[key], parsed.output)) {
         fail(
           `"${key}" is already bound to ${JSON.stringify(current[key])} on this view`,

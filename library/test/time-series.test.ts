@@ -795,6 +795,153 @@ test({
 });
 
 test({
+  name: "Time series: a view bound to an object or a date sees what it inserted, and nothing else",
+  ignore: needs8,
+  fn: async (t) => {
+    await withDatabase(t.name, async (db) => {
+      const readings = await timeSeriesCollection(
+        db,
+        "readings",
+        defineTimeSeries({
+          schema: v.object({
+            at: v.date(),
+            meta: v.object({
+              place: v.object({
+                room: v.string(),
+                floor: v.object({ wing: v.string(), level: v.number() }),
+              }),
+              day: v.date(),
+            }),
+            n: v.number(),
+          }),
+          timeField: "at",
+          metaField: "meta",
+        }),
+        AUTO,
+      );
+      const at = new Date();
+      const day = new Date("2026-01-01");
+      const place = (room: string) => ({
+        room,
+        floor: { wing: "north", level: 2 },
+      });
+      const here = readings.withMeta({ place: place("a"), day });
+      await here.insertOne({ at, n: 1 });
+      await readings.insertOne({ at, meta: { place: place("b"), day }, n: 2 });
+
+      assertEquals(
+        (await here.find().toArray()).map(({ n }) => n),
+        [1],
+      );
+      assertEquals(await here.countDocuments(), 1);
+      assertEquals((await here.aggregate().toArray()).length, 1);
+
+      await assertRejects(
+        () =>
+          here.insertOne({ at, meta: { day: new Date("2026-02-02") }, n: 3 }),
+        Error,
+        "this view is bound to",
+      );
+      assertThrows(
+        () => here.withMeta({ day: new Date("2026-02-02") }),
+        TimeSeriesDefinitionError,
+        "already bound",
+      );
+
+      assertEquals((await here.deleteMany({ n: { $gte: 0 } })).deletedCount, 1);
+      assertEquals(await readings.countDocuments(), 1);
+    });
+  },
+});
+
+test({
+  name: "Time series: a view bound to an object sees what it inserted, whatever its keys",
+  ignore: needs8,
+  fn: async (t) => {
+    await withDatabase(t.name, async (db) => {
+      const readings = await timeSeriesCollection(
+        db,
+        "readings",
+        defineTimeSeries({
+          schema: v.object({
+            at: v.date(),
+            meta: v.object({ tags: v.record(v.string(), v.unknown()) }),
+          }),
+          timeField: "at",
+          metaField: "meta",
+        }),
+        AUTO,
+      );
+      const keys = [
+        ["9", "10", "2"],
+        ["b", "10", "B", "é", "_", "9"],
+        ["\u{1F600}", "\uFF5E", "z"],
+        ["given", "absent"],
+      ];
+      for (const [index, names] of keys.entries()) {
+        const flat = Object.fromEntries(
+          names.map((name) => [name, name === "absent" ? undefined : index]),
+        );
+        const view = readings.withMeta({
+          tags: { ...flat, list: [flat], inner: { ...flat, "1": flat } },
+        });
+        await view.insertOne({ at: new Date() });
+        assertEquals(await view.countDocuments(), 1, names.join());
+        assertEquals((await view.find().toArray()).length, 1);
+        assertEquals((await view.aggregate().toArray()).length, 1);
+      }
+      assertEquals(await readings.countDocuments(), keys.length);
+    });
+  },
+});
+
+test({
+  name: "Time series: an invalid date is refused, not stored as 1970",
+  ignore: needs8,
+  fn: async (t) => {
+    await withDatabase(t.name, async (db) => {
+      const readings = await timeSeriesCollection(
+        db,
+        "readings",
+        defineTimeSeries({
+          schema: v.object({
+            at: v.instance(Date),
+            meta: v.object({ day: v.instance(Date) }),
+            seen: v.optional(v.array(v.object({ at: v.instance(Date) }))),
+          }),
+          timeField: "at",
+          metaField: "meta",
+        }),
+        AUTO,
+      );
+      const invalid = new Date("2026-13-45");
+      const at = new Date(-1);
+      const meta = { day: at };
+      for (const [path, measurement] of [
+        ["at", { at: invalid, meta }],
+        ["meta.day", { at, meta: { day: invalid } }],
+        ["seen.1.at", { at, meta, seen: [{ at }, { at: invalid }] }],
+      ] as const) {
+        await assertRejects(
+          () => readings.insertMany([{ at, meta }, measurement as never]),
+          TimeSeriesDefinitionError,
+          `"${path}" is an invalid Date`,
+        );
+      }
+      assertThrows(
+        () => readings.withMeta({ day: invalid }),
+        TimeSeriesDefinitionError,
+        '"meta.day" is an invalid Date',
+      );
+      await readings.insertOne({ at, meta });
+      const [stored] = await readings.find().toArray();
+      assertEquals(stored.at, new Date("1969-12-31T23:59:59.999Z"));
+      assertEquals(await readings.countDocuments(), 1);
+    });
+  },
+});
+
+test({
   name: "Time series: option drift is applied when collMod accepts it and refused otherwise",
   ignore: needs8,
   fn: async (t) => {

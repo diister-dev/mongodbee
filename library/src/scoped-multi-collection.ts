@@ -53,6 +53,7 @@ import {
   upsertInsertFields,
 } from "./guarded-write.ts";
 import {
+  assertSortCrossesNoArray,
   assertSortResolvableBeforePipeline,
   buildCursorLadderBranches,
   buildExprCursorFilter,
@@ -1861,6 +1862,11 @@ export async function scopedMultiCollection<S extends AnySchema>(
             Object.keys(sortObj),
             sortStages,
             userPipeline,
+          );
+          assertSortCrossesNoArray(
+            Object.keys(sortObj),
+            [storageSchemas[typeName]],
+            sortStages,
           );
           const sortMachinery =
             sortStages.length > 0 ? buildSortMachinery(sortObj) : null;

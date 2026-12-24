@@ -297,6 +297,29 @@ export function schemasAtPath(root: AnySchema, path: string): SchemaNode[] {
   return current.flatMap(alternatives);
 }
 
+const ABSENT = new Set(["null", "undefined"]);
+
+/**
+ * The array a dot path goes through whatever the document, as `root` declares
+ * it: `"lines"` for `"lines.price"`. Undefined when none does, or when only
+ * some branches of a union do, which the data alone tells.
+ */
+export function arrayCrossedBy(
+  root: AnySchema,
+  path: string,
+): string | undefined {
+  const segments = path.split(".");
+  for (let end = 1; end < segments.length; end++) {
+    const prefix = segments.slice(0, end).join(".");
+    const nodes = schemasAtPath(root, prefix).filter(
+      ({ type }) => !ABSENT.has(type),
+    );
+    if (nodes.length === 0) return undefined;
+    if (nodes.every(({ type }) => type === "array")) return prefix;
+  }
+  return undefined;
+}
+
 /** Throws unless one of `schemas` accepts `value`, with the first one's issues. */
 export function parseAgainst(
   schemas: readonly AnySchema[],
@@ -475,7 +498,8 @@ export function operatorDocuments(
   return ops;
 }
 
-function overlapping(a: string, b: string): boolean {
+/** Whether two dot paths are the same, or one is a parent of the other. */
+export function overlapping(a: string, b: string): boolean {
   return a === b || a.startsWith(`${b}.`) || b.startsWith(`${a}.`);
 }
 

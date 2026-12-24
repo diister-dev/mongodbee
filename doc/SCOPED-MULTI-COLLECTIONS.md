@@ -261,6 +261,33 @@ paginate<K, EN, R>(
 - **Backward paging** (`beforeId`) walks the _reversed_ sort, then re-reverses
   the returned page so it comes back in forward order; the absolute `position`
   is resolved after the page length is known.
+- A **sort path may not cross an array** (`"lines.price"`, `"lines.0.price"`):
+  no cursor can agree with the item `$sort` picks. It throws from the first page
+  when the schema shows the array, from the second when only the data does. Sort
+  on a stored value, or compute one in `sortPipeline`.
+
+### Limit: `_id`s of several types in a plain `collection`
+
+`collection().paginate()` takes the `_id`s of a collection to be all of one BSON
+type. In one that mixes them (strings and ObjectIds, say), a page cursor only
+reaches the ids of its own type:
+
+- sorted by `_id`, the walk ends after the last id of the type it started with:
+  ascending, every ObjectId is skipped after the strings; descending, every
+  string after the ObjectIds;
+- sorted by another field, documents that share the anchor's value and have an
+  `_id` of a type further along are skipped.
+
+Nothing throws, and `position` is wrong from the second page. `total` is right,
+so a walk that returns fewer rows than `total` is the sign. Until this is
+handled, page through one type at a time:
+
+```typescript
+await things.paginate({ _id: { $type: "string" } }, { limit, afterId });
+await things.paginate({ _id: { $type: "objectId" } }, { limit, afterId });
+```
+
+Multi-collections and scoped views are not concerned: their ids are strings.
 
 ```typescript
 const view = catalog.scope("exposition:abc123");

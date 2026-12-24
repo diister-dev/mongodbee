@@ -11,7 +11,9 @@ import { withDatabase } from "./+shared.ts";
 import { collection } from "../src/collection.ts";
 import { multiCollection } from "../src/multi-collection.ts";
 import { defineModel } from "../src/multi-collection-model.ts";
+import { scopedMultiCollection } from "../src/scoped-multi-collection.ts";
 import { removeField } from "../src/sanitizer.ts";
+import { increment } from "../src/update-operators.ts";
 import * as v from "../src/schema.ts";
 
 const inboxModel = defineModel("inbox", {
@@ -327,6 +329,192 @@ test("collection: an upsert validates the document it would insert and fills its
       "free",
       "setOnInsert does not touch an existing document",
     );
+  });
+});
+
+test("upsert: the equalities under a filter's $and land in the inserted document, before the schema's defaults", async (t) => {
+  await withDatabase(t.name, async (db) => {
+    const job = {
+      queue: v.string(),
+      state: v.optional(v.string(), "idle"),
+      runs: v.number(),
+      target: v.object({ kind: v.string(), id: v.string() }),
+    };
+    const filter = {
+      $and: [
+        { queue: "mails" },
+        { $and: [{ state: "busy" }, { runs: { $lt: 5 } }] },
+        { "target.kind": "user" },
+        { "target.id": "u1" },
+      ],
+    };
+    const expected = {
+      queue: "mails",
+      state: "busy",
+      runs: 1,
+      target: { kind: "user", id: "u1" },
+    };
+    const jobs = await collection(db, "jobs", job);
+    const multi = await multiCollection(db, "multi", { job });
+
+    for (let round = 0; round < 2; round++) {
+      await jobs.updateOne(filter, { $inc: { runs: 1 } }, { upsert: true });
+      await multi.updateWhere(
+        "job",
+        filter,
+        { runs: increment(1) },
+        { upsert: true },
+      );
+    }
+
+    for (const stored of [
+      await jobs.find({}).toArray(),
+      await multi.find("job", {}),
+    ]) {
+      assertEquals(
+        stored.map(({ queue, state, runs, target }) => ({
+          queue,
+          state,
+          runs,
+          target,
+        })),
+        [{ ...expected, runs: 2 }],
+        "the second upsert finds what the first one inserted",
+      );
+    }
+  });
+});
+
+test("upsert: run twice, it leaves one document, wherever its filter holds the equalities and whatever the schema transforms", async (t) => {
+  const plain = v.optional(v.string());
+  const lowered = v.optional(v.pipe(v.string(), v.toLowerCase()));
+  const filters = {
+    topLevel: { email: "A@X" },
+    nested: { $and: [{ email: "A@X" }] },
+    both: { team: "Red", $and: [{ email: "A@X" }] },
+    bothReversed: { $and: [{ team: "Red" }], email: "A@X" },
+  };
+  await withDatabase(t.name, async (db) => {
+    for (const [kind, text] of Object.entries({ plain, lowered })) {
+      for (const [name, filter] of Object.entries(filters)) {
+        const label = `${kind}_${name}`;
+        const fields = { email: text, team: text, hits: v.number() };
+        const people = await collection(db, `c_${label}`, fields);
+        const multi = await multiCollection(db, `m_${label}`, {
+          person: fields,
+        });
+        const scoped = await scopedMultiCollection(db, `s_${label}`, {
+          scope: v.string(),
+          types: { person: fields },
+        });
+        const view = scoped.scope("s");
+        const upsert = { upsert: true };
+        for (let round = 0; round < 2; round++) {
+          await people.updateOne(filter, { $inc: { hits: 1 } }, upsert);
+          const hit = { hits: increment(1) };
+          await multi.updateWhere("person", filter, hit, upsert);
+          await view.findOneAndUpdate("person", filter, hit, upsert);
+        }
+        for (const target of [people, multi, scoped]) {
+          const stored = await target.collection
+            .find({ hits: { $exists: true } } as never)
+            .toArray();
+          assertEquals(
+            stored.map((doc) => (doc as { hits?: number }).hits),
+            [2],
+            label,
+          );
+        }
+      }
+    }
+  });
+});
+
+test("upsert: a regex the schema's default does not match is refused before writing, one it matches or the update answers goes through", async (t) => {
+  await withDatabase(t.name, async (db) => {
+    const job = {
+      state: v.optional(v.string(), "idle"),
+      tags: v.optional(v.array(v.string()), ["new"]),
+      options: v.optional(v.object({ mode: v.string() }), { mode: "slow" }),
+      note: v.optional(v.string()),
+      runs: v.number(),
+    };
+    const jobs = await collection(db, "jobs", job);
+    const multi = await multiCollection(db, "multi", { job });
+    const scoped = await scopedMultiCollection(db, "scoped", {
+      scope: v.string(),
+      types: { job },
+    });
+    const surfaces = [
+      {
+        raw: jobs.collection,
+        run: (filter: object, set: object) =>
+          jobs.updateOne(
+            filter,
+            { $inc: { runs: 1 }, $set: { ...set } },
+            { upsert: true },
+          ),
+      },
+      {
+        raw: multi.collection,
+        run: (filter: object, set: object) =>
+          multi.updateWhere(
+            "job",
+            filter,
+            { runs: increment(1), ...set },
+            { upsert: true },
+          ),
+      },
+      {
+        raw: scoped.collection,
+        run: (filter: object, set: object) =>
+          scoped
+            .scope("s")
+            .findOneAndUpdate(
+              "job",
+              filter,
+              { runs: increment(1), ...set },
+              { upsert: true },
+            ),
+      },
+    ];
+    const written = { runs: { $exists: true } } as never;
+
+    for (const { raw, run } of surfaces) {
+      for (const [field, filter] of [
+        ["state", { state: /^busy/ }],
+        ["state", { $and: [{ runs: 1 }, { $and: [{ state: /^busy/ }] }] }],
+        ["state", { state: { $regex: "^BUSY", $options: "i" } }],
+        ["tags", { tags: /old/ }],
+        ["options.mode", { "options.mode": /fast/ }],
+      ] as const) {
+        await assertRejects(
+          () => run(filter, {}),
+          Error,
+          `Give "${field}" a value in the update`,
+        );
+      }
+      assertEquals(await raw.countDocuments(written), 0);
+
+      for (const [filter, set] of [
+        [{ state: /^IDLE/gi }, {}],
+        [{ $and: [{ state: { $regex: "^IDLE", $options: "i" } }] }, {}],
+        [{ tags: /^new/ }, {}],
+        [{ state: /^busy/ }, { state: "busy" }],
+        [{ "options.mode": /fast/ }, { options: { mode: "fast" } }],
+      ]) {
+        await run(filter, set);
+        await run(filter, set);
+        const stored = await raw.find(written).toArray();
+        assertEquals(
+          stored.map((doc) => (doc as { runs?: number }).runs),
+          [2],
+        );
+        await raw.deleteMany(written);
+      }
+      await run({ note: /x/ }, {});
+      assertEquals(await raw.countDocuments(written), 1);
+    }
   });
 });
 

@@ -198,6 +198,42 @@ test("computed maintenance: a node that never registered the topology cannot wri
   });
 });
 
+test("computed maintenance: a bulk that inserts a document then changes its subject counts it where it ends up", async (t) => {
+  await withDatabase(t.name, async (db) => {
+    const { topology, view, raw } = await open(db);
+    const first = await view.insertOne("participant", { name: "Ada" });
+    const second = await view.insertOne("participant", { name: "Grace" });
+
+    await raw.collection.bulkWrite([
+      {
+        insertOne: {
+          document: {
+            _id: "org_membership:moved",
+            _type: "org_membership",
+            _scope: EXPO,
+            participantId: first,
+            organizationId: ORGANIZATION,
+            status: "active",
+          },
+        },
+      },
+      {
+        updateOne: {
+          filter: { _id: "org_membership:moved" },
+          update: { $set: { participantId: second } },
+        },
+      },
+    ]);
+
+    assertEquals((await checkComputed(db, topology)).drifts, []);
+    const stored = await view.getById("participant", second);
+    assertEquals(computedValues(stored._computed), {
+      organizationIds: [ORGANIZATION],
+      membershipCount: 1,
+    });
+  });
+});
+
 test("computed maintenance: a raw bulk op builder is refused on a collection that feeds computed fields", async (t) => {
   await withDatabase(t.name, async (db) => {
     const Person = defineType({
