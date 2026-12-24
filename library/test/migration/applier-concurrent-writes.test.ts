@@ -659,6 +659,40 @@ for (const [name, to, said] of [
   });
 }
 
+test("transform: what is stored is compared as the client's options store it", async (t) => {
+  await withDatabase(t.name, async (db) => {
+    const client = new MongoClient(TEST_URI, {
+      ignoreUndefined: true,
+      serializeFunctions: true,
+    });
+    try {
+      const notes = db.collection<Doc & { _id: number }>("notes");
+      await notes.insertMany([
+        { _id: 1, a: null },
+        { _id: 2, a: { b: null, c: 1 } },
+        { _id: 3 },
+      ]);
+      await applier(client.db(db.databaseName), 10).applyOperation({
+        ...SHIFTED,
+        collectionName: "notes",
+        up: ({ _id, a }) => {
+          if (_id === 1) return { _id, a: undefined };
+          if (_id === 2) return { _id, a: { ...(a as Doc), b: undefined } };
+          return { _id, a: () => 1 };
+        },
+      });
+      const [first, second, third] = await notes
+        .find({})
+        .sort({ _id: 1 })
+        .toArray();
+      assertEquals([first, second], [{ _id: 1 }, { _id: 2, a: { c: 1 } }]);
+      assert(third.a instanceof m.Code);
+    } finally {
+      await client.close();
+    }
+  });
+});
+
 test("transform: a page and a bulk are bounded by their size, not only by their number of documents", async (t) => {
   await withDatabase(t.name, async (db) => {
     const files = db.collection<{ _id: number; n: number; body: string }>(

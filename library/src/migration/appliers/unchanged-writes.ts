@@ -499,7 +499,7 @@ export function createUnchangedWrites(db: Db): UnchangedWrites {
     const collated = await hasCollation(collection);
     const changes: Guarded[] = [];
     for (const { snapshot, document } of replacements) {
-      const written = m.BSON.serialize(document, { ignoreUndefined: false });
+      const written = m.BSON.serialize(document, collection.bsonOptions);
       const special = needsReplaceOne(document);
       // Nothing to write. A document changed since it was read holds what it
       // would if that change had come after this one.
