@@ -13,7 +13,7 @@ const leaseMs = Number(process.env.CLUSTER_LEASE_MS ?? "1500");
 
 const client = new MongoClient(uri);
 const db = client.db(dbName);
-const { topology, expositions } = await openCluster(db, 3);
+const { topology, leagues } = await openCluster(db, 3);
 const random = mulberry32(seed);
 const pick = <T>(items: readonly T[]): T | undefined =>
   items.length === 0 ? undefined : items[Math.floor(random() * items.length)];
@@ -21,7 +21,7 @@ const pick = <T>(items: readonly T[]): T | undefined =>
 async function idsOf(type: string, scope: string): Promise<string[]> {
   return (
     await db
-      .collection("+expositions")
+      .collection("+leagues")
       .find({ _type: type, _scope: scope }, { projection: { _id: 1 } })
       .toArray()
   ).map((document) => String(document._id));
@@ -31,45 +31,45 @@ const tolerated = /no element found/i;
 
 async function write(): Promise<void> {
   const scope = pick(CLUSTER_SCOPES)!;
-  const view = expositions.scope(scope);
+  const view = leagues.scope(scope);
   const roll = random();
   if (roll < 0.1) {
-    await view.insertOne("participant", {
+    await view.insertOne("player", {
       name: `P${Math.floor(random() * 1e6)}`,
     });
   } else if (roll < 0.35) {
-    const participant = pick(await idsOf("participant", scope));
-    const organization = pick(await idsOf("expo_organization", scope));
-    if (participant && organization)
-      await view.insertOne("org_membership", {
-        participantId: participant,
-        organizationId: organization,
+    const player = pick(await idsOf("player", scope));
+    const club = pick(await idsOf("club", scope));
+    if (player && club)
+      await view.insertOne("club_membership", {
+        playerId: player,
+        clubId: club,
         status: random() < 0.7 ? "active" : "removed",
       });
   } else if (roll < 0.5) {
-    const membership = pick(await idsOf("org_membership", scope));
+    const membership = pick(await idsOf("club_membership", scope));
     if (membership)
-      await view.updateOne("org_membership", membership, {
+      await view.updateOne("club_membership", membership, {
         status: random() < 0.5 ? "active" : "removed",
       });
   } else if (roll < 0.65) {
-    const membership = pick(await idsOf("org_membership", scope));
-    const participant = pick(await idsOf("participant", scope));
-    if (membership && participant)
-      await view.updateOne("org_membership", membership, {
-        participantId: participant,
+    const membership = pick(await idsOf("club_membership", scope));
+    const player = pick(await idsOf("player", scope));
+    if (membership && player)
+      await view.updateOne("club_membership", membership, {
+        playerId: player,
       });
   } else if (roll < 0.8) {
-    const organization = pick(await idsOf("expo_organization", scope));
-    if (organization)
-      await view.updateOne("expo_organization", organization, {
+    const club = pick(await idsOf("club", scope));
+    if (club)
+      await view.updateOne("club", club, {
         status: random() < 0.5 ? "validated" : "pending",
       });
   } else if (roll < 0.9) {
-    await view.deleteMany("org_membership", { status: "removed" });
+    await view.deleteMany("club_membership", { status: "removed" });
   } else {
     await view.updateWhere(
-      "org_membership",
+      "club_membership",
       { status: "removed" },
       { status: "active" },
     );

@@ -27,8 +27,10 @@ import { validateMigrationChainWithProjectSchema } from "../../schema-validation
 import { migrationBuilder } from "../../builder.ts";
 import { detectInstancesNeedingCatchUp } from "../../catch-up.ts";
 import {
+  describeClosedCollections,
   describeValidatorSuspension,
   getValidatorSuspension,
+  namesOfClosedCollections,
 } from "../../validator-guard.ts";
 import { validateMigrationsWithSimulation } from "../utils/validate-migrations.ts";
 import type { SimulationPowerLevel } from "../../validators/simulation.ts";
@@ -87,6 +89,16 @@ export async function statusCommand(
 
     // Read-only: report validators an interrupted run left off; `migrate`,
     // `rollback` and `sync` repair them.
+    const closed = await namesOfClosedCollections(db);
+    if (closed.length > 0) {
+      console.log(red(`⚠ ${describeClosedCollections(closed)}`));
+      console.log(
+        yellow(
+          "  Run `mongodbee migrate` to finish that migration, or `mongodbee sync` to open them again without it.",
+        ),
+      );
+      console.log();
+    }
     const suspension = await getValidatorSuspension(db);
     if (suspension) {
       console.log(red(`⚠ ${describeValidatorSuspension(suspension)}`));
@@ -283,6 +295,12 @@ export async function statusCommand(
     if (pendingCount > 0) {
       console.log(
         dim("  Run `mongodbee migrate` to apply pending migrations."),
+      );
+    } else if (closed.length > 0 || suspension) {
+      console.log(
+        yellow(
+          "  ⚠ Every migration is applied, but an interrupted run left the collections above unrepaired.",
+        ),
       );
     } else {
       console.log(green("  ✓ Database is up to date!"));

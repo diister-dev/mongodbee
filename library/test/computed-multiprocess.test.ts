@@ -66,16 +66,16 @@ test({
   timeout: 90_000,
   fn: async (t) => {
     await withDatabase(t.name, async (db) => {
-      const { topology, expositions } = await openCluster(db, 3);
+      const { topology, leagues } = await openCluster(db, 3);
       for (const scope of CLUSTER_SCOPES) {
-        const view = expositions.scope(scope);
-        await view.insertMany("expo_organization", [
+        const view = leagues.scope(scope);
+        await view.insertMany("club", [
           { name: "O1", status: "validated" },
           { name: "O2", status: "pending" },
           { name: "O3", status: "validated" },
         ]);
         await view.insertMany(
-          "participant",
+          "player",
           Array.from({ length: 6 }, (_, index) => ({ name: `P${index}` })),
         );
       }
@@ -157,8 +157,8 @@ test({
       );
       assertEquals((await checkComputed(db, topology)).drifts, []);
       const memberships = await db
-        .collection("+expositions")
-        .countDocuments({ _type: "org_membership" });
+        .collection("+leagues")
+        .countDocuments({ _type: "club_membership" });
       assert(
         memberships > 0,
         `the writers produced a real workload (${memberships} memberships)`,

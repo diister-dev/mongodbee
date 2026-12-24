@@ -25,7 +25,7 @@ import { scopedMultiCollection } from "../src/scoped-multi-collection.ts";
 import * as v from "../src/schema.ts";
 import { dbId, refId } from "../src/ids.ts";
 
-const EXPO = "exposition:expoaaaaa01";
+const LEAGUE = "league:leagaaaaa01";
 
 /** Optional×optional rows: null, missing and duplicates at every tie level. */
 const ROWS: { a?: number | null; b?: string | null }[] = [
@@ -196,18 +196,18 @@ test("paginate conformance (collection): mixed-direction multi-key, both directi
 test("paginate conformance (multiCollection): mixed-direction multi-key, both directions, positions exact", async (t) => {
   await withDatabase(t.name, async (db) => {
     const catalog = await multiCollection(db, "catalog", {
-      participant: {
+      player: {
         a: v.optional(v.nullable(v.number())),
         b: v.optional(v.nullable(v.string())),
       },
     });
     for (const row of ROWS) {
-      await catalog.insertOne("participant", row as never);
+      await catalog.insertOne("player", row as never);
     }
 
     await runConformance(
-      (o) => catalog.paginate("participant", {}, o as any) as Promise<Page>,
-      (sort) => truthFor(db, "catalog", { _type: "participant" }, sort),
+      (o) => catalog.paginate("player", {}, o as any) as Promise<Page>,
+      (sort) => truthFor(db, "catalog", { _type: "player" }, sort),
       "multi",
     );
   });
@@ -217,23 +217,23 @@ test("paginate conformance (scoped): mixed-direction multi-key, both directions,
   await withDatabase(t.name, async (db) => {
     const catalog = await scopedMultiCollection(db, "catalog", {
       schemaManagement: "auto",
-      scope: refId("exposition"),
+      scope: refId("league"),
       types: {
-        participant: {
+        player: {
           a: v.optional(v.nullable(v.number())),
           b: v.optional(v.nullable(v.string())),
         },
       },
     });
-    const view = catalog.scope(EXPO);
+    const view = catalog.scope(LEAGUE);
     for (const row of ROWS) {
-      await view.insertOne("participant", row as never);
+      await view.insertOne("player", row as never);
     }
 
     await runConformance(
-      (o) => view.paginate("participant", undefined, o as any) as Promise<Page>,
+      (o) => view.paginate("player", undefined, o as any) as Promise<Page>,
       (sort) =>
-        truthFor(db, "catalog", { _scope: EXPO, _type: "participant" }, sort),
+        truthFor(db, "catalog", { _scope: LEAGUE, _type: "player" }, sort),
       "scoped",
     );
   });
@@ -246,20 +246,20 @@ test("paginate conformance (scoped sortPipeline): mixed-direction joined+own key
   await withDatabase(t.name, async (db) => {
     const catalog = await scopedMultiCollection(db, "catalog", {
       schemaManagement: "auto",
-      scope: refId("exposition"),
+      scope: refId("league"),
       types: {
-        participant: {
+        player: {
           name: v.string(),
           a: v.optional(v.nullable(v.number())),
         },
-        badge: { participantId: v.string(), generatedAt: v.date() },
+        badge: { playerId: v.string(), generatedAt: v.date() },
       },
     });
-    const view = catalog.scope(EXPO);
+    const view = catalog.scope(LEAGUE);
 
     const N = 18;
     for (let i = 0; i < N; i++) {
-      const pid = await view.insertOne("participant", {
+      const pid = await view.insertOne("player", {
         name: `p-${String(i).padStart(2, "0")}`,
         // duplicates + missing on the own key
         ...(i % 4 === 0 ? {} : { a: i % 3 }),
@@ -267,7 +267,7 @@ test("paginate conformance (scoped sortPipeline): mixed-direction joined+own key
       // A third of the parents have no badge at all.
       if (i % 3 !== 0) {
         await view.insertOne("badge", {
-          participantId: pid,
+          playerId: pid,
           // heavy duplicates on the joined key
           generatedAt: new Date(Date.UTC(2026, 0, 1 + (i % 4))),
         });
@@ -275,13 +275,13 @@ test("paginate conformance (scoped sortPipeline): mixed-direction joined+own key
     }
 
     const badgeSortPipeline = (s: any) => [
-      s.lookup("badge", "_id", "participantId", { as: "badges" }),
+      s.lookup("badge", "_id", "playerId", { as: "badges" }),
       s.addFields({ badgeDoc: { $first: "$badges" } }),
     ];
     const sort = { "badgeDoc.generatedAt": -1, a: 1 } as const;
 
     const truthRows = await view.aggregate((s) => [
-      s.match("participant", {}),
+      s.match("player", {}),
       ...badgeSortPipeline(s as any),
       s.sort({ "badgeDoc.generatedAt": -1, a: 1, _id: 1 }),
     ]);
@@ -289,7 +289,7 @@ test("paginate conformance (scoped sortPipeline): mixed-direction joined+own key
     assertEquals(truth.length, N);
 
     const page: PageFn = (o) =>
-      view.paginate("participant", undefined, {
+      view.paginate("player", undefined, {
         ...o,
         sortPipeline: badgeSortPipeline,
       } as any) as Promise<Page>;

@@ -19,22 +19,22 @@ import {
   warningFamilyKey,
 } from "../../../src/migration/cli/utils/warning-digest.ts";
 
-// Verbatim messages from a real `check` run, minus the ANSI colours.
+// The wording `check` prints, minus the ANSI colours.
 const AMBIGUOUS_SPACE =
   'Mock identity correlation: Identifier space "role" is minted by 2 targets ' +
-  "(collections/+roles/, scopedMultiCollections/+expositions/role) — correlated " +
+  "(collections/+roles/, scopedMultiCollections/+leagues/role) — correlated " +
   'references draw from "collections/+roles/" (deterministic tie-break). Declare ' +
   '"role" in uncorrelatedSpaces to silence this if the ambiguity is intended.';
 
 const UNMINTED_NODE =
   'Mock identity correlation: Identifier space "node" is referenced (e.g. field ' +
-  '"flowSnapshot.nodes.id" of collections "+flow_sessions") but no _id schema ' +
+  '"drawing.nodes.id" of collections "+boards") but no _id schema ' +
   'mints it — these references stay uncorrelated random values. Declare "node" ' +
   "in uncorrelatedSpaces to make that assumption explicit.";
 
 const UNMINTED_EDGE = UNMINTED_NODE.replaceAll('"node"', '"edge"').replace(
-  "flowSnapshot.nodes.id",
-  "flowSnapshot.edges.id",
+  "drawing.nodes.id",
+  "drawing.edges.id",
 );
 
 const drawMiss = (space: string, collection: string, field: string) =>
@@ -71,7 +71,7 @@ test("warning digest: near-identical draw misses collapse by space, not by site"
         drawMiss("role", "+table_1", "owner"),
         drawMiss("role", "+table_2", "owner"),
         drawMiss("role", "+table_2", "reviewer"),
-        drawMiss("exposition", "+table_3", "expo"),
+        drawMiss("league", "+table_3", "league"),
       ],
     },
   ]);
@@ -90,8 +90,8 @@ test("warning family key: the subject is kept, the site is masked", () => {
   );
   // Different space → different key. Collapsing these would hide a finding.
   const roleKey = warningFamilyKey(drawMiss("role", "+a", "x"));
-  const expoKey = warningFamilyKey(drawMiss("exposition", "+a", "x"));
-  assertEquals(roleKey === expoKey, false);
+  const leagueKey = warningFamilyKey(drawMiss("league", "+a", "x"));
+  assertEquals(roleKey === leagueKey, false);
   // Different SHAPE on the same space also stays apart.
   assertEquals(
     warningFamilyKey(AMBIGUOUS_SPACE) === warningFamilyKey(UNMINTED_NODE),

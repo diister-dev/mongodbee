@@ -1,6 +1,6 @@
 /**
- * The simulator must model what production does. Three divergences shipped
- * silently because the flow primitives were only ever exercised against
+ * The simulator must model what production does. Three divergences went
+ * unnoticed because the flow primitives were only ever exercised against
  * hand-written, well-formed state — never against the state the simulator
  * generates for itself:
  *
@@ -27,13 +27,13 @@ import { createEmptyDatabaseState } from "../../src/migration/types.ts";
 import { refId } from "../../src/ids.ts";
 import * as v from "../../src/schema.ts";
 
-const EXPO_TYPES = {
-  information: { _id: refId("exposition"), name: v.string() },
+const LEAGUE_TYPES = {
+  overview: { _id: refId("league"), name: v.string() },
 };
 
 const SCOPED = {
   scopedMultiCollections: {
-    "+expositions": { scope: refId("exposition"), types: EXPO_TYPES },
+    "+leagues": { scope: refId("league"), types: LEAGUE_TYPES },
   },
 };
 
@@ -44,7 +44,7 @@ test("simulation: instances flowed into a scope-constrained collection carry a v
   // synthetic name that does not follow `<model>:<id>` fails here.
   const parent = migrationDefinition("001", "baseline", {
     parent: null,
-    schemas: { multiModels: { exposition: EXPO_TYPES } },
+    schemas: { multiModels: { league: LEAGUE_TYPES } },
     migrate: (b) => b.compile(),
   });
   const child = migrationDefinition("002", "consolidate", {
@@ -53,8 +53,8 @@ test("simulation: instances flowed into a scope-constrained collection carry a v
     migrate: (b) =>
       b
         .flowToScope({
-          from: { kind: "multiModelInstances", model: "exposition" },
-          into: { collection: "+expositions" },
+          from: { kind: "multiModelInstances", model: "league" },
+          into: { collection: "+leagues" },
           scope: (_d, ctx) => ctx.instanceName!,
           map: (d, ctx) => ({ ...d, _id: ctx.instanceName }),
           onConflict: "merge",
@@ -80,13 +80,13 @@ test("simulation: instances flowed into a scope-constrained collection carry a v
 test("memory applier: the bare `<model>` registry entry is not an instance", async () => {
   const state = createEmptyDatabaseState();
   // What the simulator builds: the bare registry entry alongside real ones.
-  state.multiModels["exposition"] = {
-    modelType: "exposition",
-    content: [{ _type: "information", _id: "exposition:ghost", name: "ghost" }],
+  state.multiModels["league"] = {
+    modelType: "league",
+    content: [{ _type: "overview", _id: "league:ghost", name: "ghost" }],
   };
-  state.multiModels["exposition:A"] = {
-    modelType: "exposition",
-    content: [{ _type: "information", _id: "exposition:A", name: "A" }],
+  state.multiModels["league:A"] = {
+    modelType: "league",
+    content: [{ _type: "overview", _id: "league:A", name: "A" }],
   };
 
   const m = migrationDefinition("001", "consolidate", {
@@ -95,8 +95,8 @@ test("memory applier: the bare `<model>` registry entry is not an instance", asy
     migrate: (b) =>
       b
         .flowToScope({
-          from: { kind: "multiModelInstances", model: "exposition" },
-          into: { collection: "+expositions" },
+          from: { kind: "multiModelInstances", model: "league" },
+          into: { collection: "+leagues" },
           scope: (_d, ctx) => ctx.instanceName!,
           source: "consume",
         })
@@ -107,10 +107,10 @@ test("memory applier: the bare `<model>` registry entry is not an instance", asy
   await createMemoryApplier(m).applyMigration(state, ops, "up");
 
   const scopes = new Set(
-    state.scopedMultiCollections["+expositions"].content.map((d) => d._scope),
+    state.scopedMultiCollections["+leagues"].content.map((d) => d._scope),
   );
-  assertEquals(scopes.has("exposition"), false, "bare entry must not flow");
-  assertEquals(scopes.has("exposition:A"), true, "real instance must flow");
+  assertEquals(scopes.has("league"), false, "bare entry must not flow");
+  assertEquals(scopes.has("league:A"), true, "real instance must flow");
 });
 
 test("simulation: mock arrays stay bounded when a schema declares a huge maxLength", () => {
@@ -118,7 +118,7 @@ test("simulation: mock arrays stay bounded when a schema declares a huge maxLeng
     collections: {
       "+maps": {
         _id: v.string(),
-        // The shape that took the validator out of memory: the bound describes
+        // A shape that takes the validator out of memory: the bound describes
         // the domain, not the size a mock needs.
         grids: v.pipe(
           v.array(v.pipe(v.array(v.number()), v.maxLength(150_000))),

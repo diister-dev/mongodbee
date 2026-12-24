@@ -18,9 +18,9 @@ import {
 } from "../src/computed-marks.ts";
 import { computedValues, TEST_URI } from "./+shared.ts";
 
-const EXPO = "exposition:expoaaaaa01";
+const LEAGUE = "league:leagaaaaa01";
 
-const Organization = defineType({
+const Club = defineType({
   schema: v.object({
     name: v.string(),
     status: v.picklist(["pending", "validated"]),
@@ -29,22 +29,22 @@ const Organization = defineType({
 
 const Membership = defineType({
   schema: v.object({
-    participantId: withIndex(refId("participant")),
-    organizationId: withIndex(refId("expo_organization")),
+    playerId: withIndex(refId("player")),
+    clubId: withIndex(refId("club")),
     status: v.picklist(["active", "removed"]),
   }),
 });
 
-const Participant = defineType({
+const Player = defineType({
   schema: v.object({ name: v.string() }),
   computed: {
-    organizationIds: from("org_membership", Membership)
-      .by((m) => m.participantId)
+    clubIds: from("club_membership", Membership)
+      .by((m) => m.playerId)
       .where((m) => [m.status, "active"])
-      .collect((m) => m.organizationId),
-    validatedOrganizationIds: from("org_membership", Membership)
-      .by((m) => m.participantId)
-      .through("expo_organization", Organization, (m) => m.organizationId)
+      .collect((m) => m.clubId),
+    validatedClubIds: from("club_membership", Membership)
+      .by((m) => m.playerId)
+      .through("club", Club, (m) => m.clubId)
       .where((o) => [o.status, "validated"])
       .collect((o) => o._id),
   },
@@ -52,12 +52,12 @@ const Participant = defineType({
 
 const schemas = {
   scopedMultiCollections: {
-    "+expositions": {
-      scope: refId("exposition"),
+    "+leagues": {
+      scope: refId("league"),
       types: {
-        participant: Participant,
-        org_membership: Membership,
-        expo_organization: Organization,
+        player: Player,
+        club_membership: Membership,
+        club: Club,
       },
     },
   },
@@ -83,44 +83,44 @@ test("computed + read preference: maintenance, marks, drain, full apply and chec
   await withSecondaryPreferredClient(async (db) => {
     const topology = computedTopology(schemas);
     registerComputed(db, topology);
-    const expositions = await scopedMultiCollection(db, "+expositions", {
+    const leagues = await scopedMultiCollection(db, "+leagues", {
       schemaManagement: "auto",
-      scope: refId("exposition"),
-      types: schemas.scopedMultiCollections["+expositions"].types,
+      scope: refId("league"),
+      types: schemas.scopedMultiCollections["+leagues"].types,
       readPreference: new m.ReadPreference("secondaryPreferred", undefined, {
         maxStalenessSeconds: 90,
       }),
     });
-    const view = expositions.scope(EXPO);
-    const participant = await view.insertOne("participant", { name: "Ada" });
-    const organization = await view.insertOne("expo_organization", {
+    const view = leagues.scope(LEAGUE);
+    const player = await view.insertOne("player", { name: "Ada" });
+    const club = await view.insertOne("club", {
       name: "Acme",
       status: "pending",
     });
-    await view.insertOne("org_membership", {
-      participantId: participant,
-      organizationId: organization,
+    await view.insertOne("club_membership", {
+      playerId: player,
+      clubId: club,
       status: "active",
     });
-    await view.updateOne("expo_organization", organization, {
+    await view.updateOne("club", club, {
       status: "validated",
     });
 
     const drained = await drainComputedPending(db);
     assertEquals(drained.remaining, 0);
-    await applyComputed(db, topology, { subject: "participant" });
+    await applyComputed(db, topology, { subject: "player" });
     assertEquals((await checkComputed(db, topology)).drifts, []);
     assertEquals((await pendingComputed(db)).count, 0);
 
-    const stored = (await view.getById("participant", participant)) as {
+    const stored = (await view.getById("player", player)) as {
       _computed?: {
-        organizationIds?: string[];
-        validatedOrganizationIds?: string[];
+        clubIds?: string[];
+        validatedClubIds?: string[];
       };
     };
     assertEquals(computedValues(stored._computed), {
-      organizationIds: [organization],
-      validatedOrganizationIds: [organization],
+      clubIds: [club],
+      validatedClubIds: [club],
     });
   });
 });

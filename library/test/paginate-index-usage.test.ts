@@ -23,7 +23,7 @@ import * as v from "../src/schema.ts";
 import { withIndex } from "../src/indexes.ts";
 import { newId, refId } from "../src/ids.ts";
 
-const EXPO = "exposition:expoaaaaa01";
+const LEAGUE = "league:leagaaaaa01";
 const WITHOUT_VALUE = 1_000;
 const WITH_VALUE = 1_000;
 const LIMIT = 25;
@@ -39,15 +39,15 @@ test("paginate (scoped): every cursor page is a bounded index read", async () =>
     // included, not just the cursor emission.
     const catalog = await scopedMultiCollection(db, "catalog", {
       schemaManagement: "auto",
-      scope: refId("exposition"),
+      scope: refId("league"),
       types: {
-        participant: {
+        player: {
           name: v.string(),
           generatedAt: v.optional(withIndex(v.date())),
         },
       },
     });
-    const view = catalog.scope(EXPO);
+    const view = catalog.scope(LEAGUE);
 
     // Seed through the raw collection (2k inserts through the ODM would
     // dominate the test's runtime); the shape matches the storage schema.
@@ -55,9 +55,9 @@ test("paginate (scoped): every cursor page is a bounded index read", async () =>
     const docs: Record<string, unknown>[] = [];
     for (let i = 0; i < WITHOUT_VALUE + WITH_VALUE; i++) {
       docs.push({
-        _id: `participant:${newId()}`,
-        _scope: EXPO,
-        _type: "participant",
+        _id: `player:${newId()}`,
+        _scope: LEAGUE,
+        _type: "player",
         name: `p-${i}`,
         ...(i >= WITHOUT_VALUE
           ? { generatedAt: new Date(Date.UTC(2026, 0, 1, 0, 0, 0, i)) }
@@ -80,7 +80,7 @@ test("paginate (scoped): every cursor page is a bounded index read", async () =>
         let afterId: string | undefined = undefined;
         for (let page = 0; page < 6; page++) {
           const p: { data: { _id: string }[] } = (await view.paginate(
-            "participant",
+            "player",
             undefined,
             {
               sort,

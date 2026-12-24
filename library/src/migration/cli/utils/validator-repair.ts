@@ -11,8 +11,10 @@ import { getLastAppliedMigration } from "../../state.ts";
 import type { MigrationDefinition } from "../../types.ts";
 import {
   clearValidatorSuspension,
+  describeClosedCollections,
   describeValidatorSuspension,
   getValidatorSuspension,
+  reopenClosedCollections,
 } from "../../validator-guard.ts";
 
 /**
@@ -23,6 +25,8 @@ import {
  * one was never recorded as applied, so the next `migrate` runs it again
  * from the start. A collection the interrupted run had created, and that the
  * head does not declare, gets its validation level back with no rules.
+ * Collections a flow closed before it died are opened again first, declared
+ * or not.
  *
  * @returns whether a repair was needed
  */
@@ -31,8 +35,14 @@ export async function repairSuspendedValidators(
   migrations: MigrationDefinition[],
   log: (line: string) => void = (line) => console.log(line),
 ): Promise<boolean> {
+  const reopened = await reopenClosedCollections(db);
+  if (reopened.length > 0) {
+    log(red(`⚠ ${describeClosedCollections(reopened)}`));
+    log(green("✓ They accept writes again, with the validation they had"));
+    log("");
+  }
   const suspension = await getValidatorSuspension(db);
-  if (!suspension) return false;
+  if (!suspension) return reopened.length > 0;
 
   log(red(`⚠ ${describeValidatorSuspension(suspension)}`));
 
@@ -55,10 +65,13 @@ export async function repairSuspendedValidators(
     const exists =
       (await db.listCollections({ name }, { nameOnly: true }).toArray())
         .length > 0;
+    if (!exists) continue;
+    const suspended = suspension.levels?.find((entry) => entry.name === name);
     // Multi-model instances are restored with their model below; anything
     // else the head does not know only needs its validation level back.
-    if (exists && !(await isModelInstance(db, name))) {
-      await db.command({ collMod: name, validationLevel: "strict" });
+    if (suspended || !(await isModelInstance(db, name))) {
+      const validationLevel = suspended?.level ?? "strict";
+      await db.command({ collMod: name, validationLevel });
       undeclared.push(name);
     }
   }

@@ -47,7 +47,7 @@ const ONE_DOCUMENT: WithSessionOptions = {
   writeConcern: { w: 1 },
 };
 
-/** Written to lock a document, in a transaction that replaces it whole. */
+/** Written then removed in one transaction, to lock a document. */
 const LOCK_FIELD = "__mongodbee_lock__";
 
 /** A guarded write carries the document twice in one statement, which MongoDB
@@ -98,7 +98,7 @@ function keyOf(_id: unknown): string {
   return m.BSON.EJSON.stringify({ _id }, { relaxed: false });
 }
 
-export function digestOf({ bytes }: Snapshot): string {
+export function digestOf({ bytes }: Pick<Snapshot, "bytes">): string {
   return createHash("sha1").update(bytes).digest("base64");
 }
 
@@ -125,7 +125,12 @@ function unchangedSince(snapshot: Snapshot, collated: boolean): m.Document {
   };
 }
 
-type Refusal = { readonly index: number; readonly duplicate?: Error };
+type Refusal = {
+  readonly index: number;
+  readonly duplicate?: Error;
+  /** The value already held is the `_id`. */
+  readonly onId?: boolean;
+};
 
 /** The statements the guard refused, and those a unique index did. Any other
  *  error is thrown: it must not be read as "changed since". */
@@ -137,7 +142,13 @@ function refusalsOf(error: unknown): Refusal[] {
     if (code === CONVERSION_FAILURE && errmsg?.includes(STALE)) {
       return { index };
     }
-    if (code === DUPLICATE_KEY_CODE) return { index, duplicate: error };
+    if (code === DUPLICATE_KEY_CODE) {
+      return {
+        index,
+        duplicate: error,
+        onId: errmsg?.includes(" index: _id_ "),
+      };
+    }
     throw error;
   });
 }
@@ -213,24 +224,52 @@ function needsReplaceOne(document: Doc): boolean {
   );
 }
 
-export interface UnchangedWrites {
+/** What an attempt at a document that kept changing came to. */
+export interface Attempt {
+  /** The document, if it changed once more. */
+  readonly changed: readonly Snapshot[];
+  readonly learned?: Learned;
+}
+
+/** What an attempt knows of the database if its writes are there. One whose
+ *  transaction is undone gets neither call. */
+export interface Learned {
+  /** The writes are there for good. */
+  adopt(): void;
+  /** Its commit got no answer: they are there or not, so neither this nor what
+   *  was known before of the same documents can be trusted. */
+  forget(): void;
+}
+
+export interface GuardedWrites {
   read(collection: Raw, filter: m.Document, limit: number): Promise<Snapshot[]>;
-  /** Replaces the documents that did not change, and returns the others. */
+  /** Replaces the documents that did not change, and returns the others. One
+   *  that is gone needs nothing more, unless `missing` says it is a change. */
   replace(
     collection: Raw,
     replacements: readonly Replacement[],
+    options?: { readonly missing: "changed" },
   ): Promise<Snapshot[]>;
+  /** Inserts the documents whose `_id` nothing holds, and returns the `_id` of
+   *  the others. */
+  insert(collection: Raw, documents: readonly Doc[]): Promise<unknown[]>;
   /** Deletes the documents that did not change, and returns the others. */
   remove(collection: Raw, snapshots: readonly Snapshot[]): Promise<Snapshot[]>;
+}
+
+type Try = (fresh: Snapshot, writes: GuardedWrites) => Promise<Attempt>;
+
+export interface UnchangedWrites extends GuardedWrites {
   /**
-   * Reads each of `stale` again and gives it to `attempt`, which returns it if
-   * it changed once more, until it went through or stopped matching `filter`.
+   * Reads each of `stale` again and gives it to `attempt`, until it went
+   * through or stopped matching `filter`. What `attempt` writes goes through
+   * the `writes` it is given: they may belong to a transaction.
    */
   settle(
     collection: Raw,
     filter: m.Document,
     stale: readonly Snapshot[],
-    attempt: (fresh: Snapshot) => Promise<readonly Snapshot[]>,
+    attempt: Try,
   ): Promise<void>;
   /** Gives a document another `_id` and other fields, without a moment where
    *  it is lost. */
@@ -242,6 +281,11 @@ export interface UnchangedWrites {
   ): Promise<void>;
 }
 
+/** A document among those of every collection: a flow writes in two, where the
+ *  same `_id` may be. */
+const placeOf = (collection: Raw, { key }: Snapshot) =>
+  `${collection.collectionName} ${key}`;
+
 export function createUnchangedWrites(db: Db): UnchangedWrites {
   const collations = new Map<string, Promise<boolean>>();
   /** Collections where a document took a unique value another one gives up. */
@@ -249,12 +293,6 @@ export function createUnchangedWrites(db: Db): UnchangedWrites {
   /** Documents the guard refused though their bytes did not change: they hold
    *  a value that does not survive decoding (the retired `undefined` type). */
   const incomparable = new Set<string>();
-  /** Documents locked by the transaction of a session, by key: nobody else can
-   *  change them, so they are written in it without a guard. */
-  const locked = new Map<
-    string,
-    { readonly session: m.ClientSession; written: boolean }
-  >();
 
   function hasCollation(collection: Raw): Promise<boolean> {
     const name = collection.collectionName;
@@ -334,13 +372,14 @@ export function createUnchangedWrites(db: Db): UnchangedWrites {
     collection: Raw,
     snapshot: Snapshot,
     write: (session: m.ClientSession | undefined) => Promise<unknown>,
+    whenMissing = true,
   ): Promise<boolean> {
     return alone(collection, snapshot.id, async (session) => {
       const stored = await collection.findOne({ _id: snapshot.id } as Doc, {
         session,
         raw: true,
       });
-      if (stored === null) return true;
+      if (stored === null) return whenMissing;
       if (!sameBytes(stored as unknown as Uint8Array, snapshot.bytes)) {
         return false;
       }
@@ -353,9 +392,10 @@ export function createUnchangedWrites(db: Db): UnchangedWrites {
     collection: Raw,
     filter: m.Document,
     limit: number,
+    session?: m.ClientSession,
   ): Promise<Snapshot[]> {
     const cursor = collection
-      .find(filter, { raw: true })
+      .find(filter, { raw: true, session })
       .sort({ _id: 1 })
       .limit(limit);
     const page: Snapshot[] = [];
@@ -374,28 +414,37 @@ export function createUnchangedWrites(db: Db): UnchangedWrites {
   }
 
   type Guarded = Replacement &
-    Sized & { readonly alone: boolean; readonly collated: boolean };
+    Sized & {
+      readonly alone: boolean;
+      readonly collated: boolean;
+      readonly missingIsChanged: boolean;
+    };
   type Refused = {
     readonly snapshot: Snapshot;
     readonly duplicate?: Error;
   };
 
-  function guardedUpdate({ snapshot, document, collated }: Guarded) {
+  const writtenIf = (condition: m.Document, document: Doc) => [
+    {
+      $replaceWith: {
+        $cond: [
+          condition,
+          { $literal: document },
+          // Read from the document, so that it fails when it is reached and
+          // not while the pipeline is parsed.
+          { $toInt: { $concat: [STALE, { $type: "$_id" }] } },
+        ],
+      },
+    },
+  ];
+
+  function guardedUpdate(item: Guarded) {
+    const { snapshot, document, collated, missingIsChanged } = item;
     return {
       filter: { _id: snapshot.id } as Doc,
-      update: [
-        {
-          $replaceWith: {
-            $cond: [
-              unchangedSince(snapshot, collated),
-              { $literal: document },
-              // Read from the document, so that it fails when it is
-              // reached and not while the pipeline is parsed.
-              { $toInt: { $concat: [STALE, { $type: "$_id" }] } },
-            ],
-          },
-        },
-      ],
+      update: writtenIf(unchangedSince(snapshot, collated), document),
+      // A missing document then fails the guard, instead of matching nothing.
+      upsert: missingIsChanged,
     };
   }
 
@@ -419,21 +468,17 @@ export function createUnchangedWrites(db: Db): UnchangedWrites {
 
   async function replaceAlone(
     collection: Raw,
-    { snapshot, document }: Replacement,
+    { snapshot, document, missingIsChanged }: Guarded,
   ): Promise<Refused[]> {
-    const lock = locked.get(snapshot.key);
-    if (lock) {
-      lock.written = true;
-      await collection.replaceOne({ _id: snapshot.id } as Doc, document, {
-        session: lock.session,
-      });
-      return [];
-    }
     try {
-      const written = await writeAlone(collection, snapshot, (session) =>
-        collection.replaceOne({ _id: snapshot.id } as Doc, document, {
-          session,
-        }),
+      const written = await writeAlone(
+        collection,
+        snapshot,
+        (session) =>
+          collection.replaceOne({ _id: snapshot.id } as Doc, document, {
+            session,
+          }),
+        !missingIsChanged,
       );
       return written ? [] : [{ snapshot }];
     } catch (error) {
@@ -453,8 +498,8 @@ export function createUnchangedWrites(db: Db): UnchangedWrites {
         const [refused] = await replaceAlone(collection, item);
         refusal = refused?.duplicate;
       } else {
-        const { filter, update } = guardedUpdate(item);
-        await collection.updateOne(filter, update);
+        const { filter, update, upsert } = guardedUpdate(item);
+        await collection.updateOne(filter, update, { upsert });
       }
     } catch (error) {
       // Only the answer to a statement sent by itself carries the value.
@@ -511,25 +556,29 @@ export function createUnchangedWrites(db: Db): UnchangedWrites {
   async function replace(
     collection: Raw,
     replacements: readonly Replacement[],
+    options?: { readonly missing: "changed" },
   ): Promise<Snapshot[]> {
+    const missingIsChanged = options?.missing === "changed";
     const collated = await hasCollation(collection);
     const changes: Guarded[] = [];
     for (const { snapshot, document } of replacements) {
       const written = m.BSON.serialize(document, collection.bsonOptions);
       const special = needsReplaceOne(document);
       // Nothing to write. A document changed since it was read holds what it
-      // would if that change had come after this one.
-      if (!special && sameBytes(written, snapshot.bytes)) continue;
+      // would if that change had come after this one; one that is gone does not.
+      if (!missingIsChanged && !special && sameBytes(written, snapshot.bytes)) {
+        continue;
+      }
       const bytes = snapshot.bytes.length + written.length;
       changes.push({
         snapshot,
         document,
         bytes,
         collated,
+        missingIsChanged,
         alone:
           special ||
-          locked.has(snapshot.key) ||
-          incomparable.has(snapshot.key) ||
+          incomparable.has(placeOf(collection, snapshot)) ||
           bytes > GUARDED_BYTES_LIMIT,
       });
     }
@@ -575,6 +624,46 @@ export function createUnchangedWrites(db: Db): UnchangedWrites {
       .filter((snapshot) => refused.has(snapshot));
   }
 
+  /** Each document by an upsert that refuses any other than the bare `_id` it
+   *  starts from. Under the migration lock a bulk of inserts is a transaction,
+   *  where one `_id` already held undoes the others. */
+  async function insert(
+    collection: Raw,
+    documents: readonly Doc[],
+  ): Promise<unknown[]> {
+    const nothing = { $eq: ["$$ROOT", { _id: "$_id" }] };
+    const sized = documents.map((document) => {
+      const bytes = m.BSON.calculateObjectSize(document);
+      const alone = needsReplaceOne(document) || bytes > GUARDED_BYTES_LIMIT;
+      return { document, bytes, alone };
+    });
+    const bulks = inRuns(sized).flatMap(inBulks);
+    return await runBulks(bulks, PARALLEL_BULKS, async (bulk) => {
+      try {
+        await collection.bulkWrite(
+          bulk.map(({ document, alone }) =>
+            alone
+              ? { insertOne: { document } }
+              : {
+                  updateOne: {
+                    filter: { _id: document._id } as Doc,
+                    update: writtenIf(nothing, document),
+                    upsert: true,
+                  },
+                },
+          ),
+          { ordered: false },
+        );
+        return [];
+      } catch (error) {
+        return refusalsOf(error).map(({ index, duplicate, onId }) => {
+          if (duplicate && !onId) throw error;
+          return bulk[index].document._id;
+        });
+      }
+    });
+  }
+
   async function remove(
     collection: Raw,
     snapshots: readonly Snapshot[],
@@ -583,16 +672,11 @@ export function createUnchangedWrites(db: Db): UnchangedWrites {
     const changed: Snapshot[] = [];
     const guarded: { snapshot: Snapshot; bytes: number }[] = [];
     for (const snapshot of snapshots) {
-      const lock = locked.get(snapshot.key);
-      if (lock) {
-        lock.written = true;
-        await collection.deleteOne({ _id: snapshot.id } as Doc, {
-          session: lock.session,
-        });
-        continue;
-      }
       const bytes = snapshot.bytes.length;
-      if (!incomparable.has(snapshot.key) && bytes <= GUARDED_BYTES_LIMIT) {
+      if (
+        !incomparable.has(placeOf(collection, snapshot)) &&
+        bytes <= GUARDED_BYTES_LIMIT
+      ) {
         guarded.push({ snapshot, bytes });
         continue;
       }
@@ -639,48 +723,83 @@ export function createUnchangedWrites(db: Db): UnchangedWrites {
     return [...changed, ...stale];
   }
 
+  const unlocked: GuardedWrites = {
+    read: (collection, filter, limit) => read(collection, filter, limit),
+    replace,
+    insert,
+    remove,
+  };
+
+  /** Writes of a transaction, of documents it has read: MongoDB refuses the
+   *  write of one that changed since, and the transaction starts over. */
+  function writesWithin(session: m.ClientSession): GuardedWrites {
+    return {
+      read: (collection, filter, limit) =>
+        read(collection, filter, limit, session),
+      async replace(collection, replacements) {
+        for (const { snapshot, document } of replacements) {
+          await collection.replaceOne({ _id: snapshot.id } as Doc, document, {
+            session,
+          });
+        }
+        return [];
+      },
+      async insert(collection, documents) {
+        for (const document of documents) {
+          await collection.insertOne(document, { session });
+        }
+        return [];
+      },
+      async remove(collection, snapshots) {
+        for (const { id } of snapshots) {
+          await collection.deleteOne({ _id: id } as Doc, { session });
+        }
+        return [];
+      },
+    };
+  }
+
   /** Whether the document was handled, or needed no handling any more. */
-  function attemptLocked(
+  async function attemptLocked(
     collection: Raw,
     filter: m.Document,
     id: unknown,
-    attempt: (fresh: Snapshot) => Promise<readonly Snapshot[]>,
+    attempt: Try,
   ): Promise<boolean> {
-    return alone(collection, id, async (session) => {
-      if (!session) return false;
-      const { matchedCount } = await collection.updateOne(
-        { $and: [filter, { _id: id }] },
-        { $set: { [LOCK_FIELD]: true } },
-        { session },
-      );
-      if (matchedCount === 0) return true;
-      const stored = await collection.findOne({ _id: id } as Doc, {
-        session,
-        raw: true,
-      });
-      const { [LOCK_FIELD]: _lock, ...document } = exactly(
-        stored as unknown as Uint8Array,
-      );
-      const fresh = snapshotOf(collection, m.BSON.serialize(document));
-      const lock = { session, written: false };
-      locked.set(fresh.key, lock);
-      try {
-        await attempt(fresh);
-      } finally {
-        locked.delete(fresh.key);
-      }
-      if (!lock.written) {
-        await collection.replaceOne({ _id: id } as Doc, document, { session });
-      }
-      return true;
-    });
+    let unanswered: Attempt | undefined;
+    const committed = await alone<Attempt | undefined>(
+      collection,
+      id,
+      async (session) => {
+        unanswered?.learned?.forget();
+        unanswered = undefined;
+        if (!session) return undefined;
+        const itself = { _id: id } as Doc;
+        const { matchedCount } = await collection.updateOne(
+          { $and: [filter, itself] },
+          { $set: { [LOCK_FIELD]: true } },
+          { session },
+        );
+        if (matchedCount === 0) return { changed: [] };
+        await collection.updateOne(
+          itself,
+          { $unset: { [LOCK_FIELD]: true } },
+          { session },
+        );
+        const [fresh] = await read(collection, itself, 1, session);
+        unanswered = await attempt(fresh, writesWithin(session));
+        return unanswered;
+      },
+    );
+    committed?.learned?.adopt();
+    return committed !== undefined;
   }
 
   async function settle(
     collection: Raw,
     filter: m.Document,
     stale: readonly Snapshot[],
-    attempt: (fresh: Snapshot) => Promise<readonly Snapshot[]>,
+    attempt: Try,
   ): Promise<void> {
     const settleOne = async ({ id, bytes }: Snapshot) => {
       let previous = bytes;
@@ -698,9 +817,13 @@ export function createUnchangedWrites(db: Db): UnchangedWrites {
           1,
         );
         if (!fresh) break;
-        if (sameBytes(fresh.bytes, previous)) incomparable.add(fresh.key);
+        if (sameBytes(fresh.bytes, previous)) {
+          incomparable.add(placeOf(collection, fresh));
+        }
         previous = fresh.bytes;
-        if ((await attempt(fresh)).length === 0) break;
+        const { changed, learned } = await attempt(fresh, unlocked);
+        learned?.adopt();
+        if (changed.length === 0) break;
         if (Date.now() > deadline) throw stillContended(collection, id);
       }
     };
@@ -767,5 +890,5 @@ export function createUnchangedWrites(db: Db): UnchangedWrites {
     });
   }
 
-  return { read, replace, remove, settle, reidentify };
+  return { ...unlocked, settle, reidentify };
 }

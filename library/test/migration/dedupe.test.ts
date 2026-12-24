@@ -7,8 +7,8 @@ import { createEmptyDatabaseState } from "../../src/migration/types.ts";
 import { refId } from "../../src/ids.ts";
 import * as v from "../../src/schema.ts";
 
-const EXPO_A = "exposition:expoaaaaa01";
-const EXPO_B = "exposition:expobbbbb02";
+const LEAGUE_A = "league:leagaaaaa01";
+const LEAGUE_B = "league:leagbbbbb02";
 
 const assignment = {
   userId: v.string(),
@@ -28,7 +28,7 @@ const SCHEMAS = {
     roles: { assignment },
   },
   scopedMultiCollections: {
-    "+expositions": { scope: refId("exposition"), types: { assignment } },
+    "+leagues": { scope: refId("league"), types: { assignment } },
   },
 };
 
@@ -53,43 +53,43 @@ function seeded() {
           {
             _id: "assignment:m1",
             userId: "u1",
-            roleId: "ORG",
+            roleId: "CLUB",
             status: "active",
           },
           {
             _id: "assignment:m2",
             userId: "u1",
-            roleId: "ORG",
+            roleId: "CLUB",
             status: "active",
           },
           {
             _id: "assignment:m3",
             userId: "u2",
-            roleId: "ORG",
+            roleId: "CLUB",
             status: "active",
           },
         ])
         .end()
         .end()
-        .createScopedMultiCollection("+expositions")
+        .createScopedMultiCollection("+leagues")
         .type("assignment")
-        .seed(EXPO_A, [
+        .seed(LEAGUE_A, [
           {
             _id: "assignment:a1",
             userId: "u1",
-            roleId: "ORG",
+            roleId: "CLUB",
             status: "active",
           },
           {
             _id: "assignment:a2",
             userId: "u1",
-            roleId: "ORG",
+            roleId: "CLUB",
             status: "active",
           },
           {
             _id: "assignment:a3",
             userId: "u1",
-            roleId: "ORG",
+            roleId: "CLUB",
             status: "revoked",
           },
           {
@@ -101,15 +101,15 @@ function seeded() {
           {
             _id: "assignment:a5",
             userId: "u2",
-            roleId: "ORG",
+            roleId: "CLUB",
             status: "active",
           },
         ])
-        .seed(EXPO_B, [
+        .seed(LEAGUE_B, [
           {
             _id: "assignment:b1",
             userId: "u1",
-            roleId: "ORG",
+            roleId: "CLUB",
             status: "active",
           },
         ])
@@ -125,7 +125,7 @@ function deduped(parent: ReturnType<typeof migrationDefinition>) {
     schemas: SCHEMAS,
     migrate: (b) =>
       b
-        .scopedMultiCollection("+expositions")
+        .scopedMultiCollection("+leagues")
         .type("assignment")
         .dedupe({ by: ["userId", "roleId"], where: { status: "active" } })
         .end()
@@ -163,7 +163,7 @@ test("dedupe: memory applier keeps one document per key in each family", async (
   const applier = createMemoryApplier(m2);
   await applier.applyMigration(state, ops, "up");
 
-  assertEquals(ids(state.scopedMultiCollections["+expositions"].content), [
+  assertEquals(ids(state.scopedMultiCollections["+leagues"].content), [
     "assignment:a1",
     "assignment:a3",
     "assignment:a4",
@@ -198,7 +198,7 @@ test("dedupe: the builder refuses an empty key and a reserved key", () => {
   assertThrows(
     () =>
       b
-        .scopedMultiCollection("+expositions")
+        .scopedMultiCollection("+leagues")
         .type("assignment")
         .dedupe({ by: ["_scope", "userId"] }),
     Error,
@@ -207,7 +207,7 @@ test("dedupe: the builder refuses an empty key and a reserved key", () => {
   assertThrows(
     () =>
       b
-        .scopedMultiCollection("+expositions")
+        .scopedMultiCollection("+leagues")
         .type("assignment")
         .dedupe({ by: ["userId"], where: { _type: "assignment" } }),
     Error,

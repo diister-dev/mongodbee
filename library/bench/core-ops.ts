@@ -10,7 +10,7 @@ import { getSessionContext } from "../src/session.ts";
 const URI = process.env.MONGODBEE_TEST_URI ?? "mongodb://localhost:27017";
 const ITERATIONS = Number(process.env.BENCH_ITERATIONS ?? "300");
 const READ_SIZE = 500;
-const SCOPE = "exposition:benchcoreaaaa1";
+const SCOPE = "league:benchcoreaaaa1";
 
 const fields = {
   name: v.pipe(v.string(), v.trim(), v.nonEmpty()),
@@ -179,9 +179,9 @@ try {
     ),
   );
 
-  const scoped = await scopedMultiCollection(db, "+expositions", {
+  const scoped = await scopedMultiCollection(db, "+leagues", {
     schemaManagement: "auto",
-    scope: refId("exposition"),
+    scope: refId("league"),
     types: { person: fields, other: { label: v.string() } },
   });
   const view = scoped.scope(SCOPE);

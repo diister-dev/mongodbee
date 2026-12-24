@@ -248,8 +248,8 @@ During M2.apply():
 `schemaManagement: "auto"` or built by a migration (`"managed"`), it holds one
 shared `_type_1` index plus the `withIndex` fields of each type. Older
 versions also built, in auto mode only, one `<type>__type` index per type, so
-a test database reached MongoDB's 64-index limit long before the managed
-production one; opening such a collection in auto mode drops them.
+a database opened in auto mode reached MongoDB's 64-index limit long before
+a managed one; opening such a collection in auto mode drops them.
 
 **Without a migration**: `mongodbee sync` applies the validators and indexes of
 the latest migration to the database. A collection outside the chain gets its
@@ -632,7 +632,18 @@ validation. Before switching anything off, the applier records it in
 `__dbee_validator_guard__`, and clears the record only once everything is
 back. If a run dies in between, `migrate`, `rollback` and `sync` find the
 record and restore the validators of the applied head, saying so; `status`
-reports it.
+reports it. A collection that head does not declare gets back the level it had.
+
+A flow with `source: "consume"` closes a collection before it drops it: for a
+moment, every write there is refused (error 121). If the run dies right then,
+the collection stays closed. `status` names it; `migrate` finishes the
+migration, and `sync` opens the collection again without it, with the
+validator, level and action it had, whether or not a schema declares it.
+
+A `flow` that died half-way starts again from its source when `migrate`
+resumes. If the application edited a copy in between, the edit is overwritten;
+if it deleted one, the copy comes back. Keep the application off the target
+until the migration has finished.
 
 ### Required Database Privileges
 
@@ -880,18 +891,18 @@ migrate(migration) {
    - `.deleteWhere(where)` → delete the documents of the type matching `where` (irreversible)
    - `.end()` → back to `MultiCollectionBuilder`
 
-**Reading other collections from a scoped transform**: `.scopedMultiCollection(c).type(t).transform({ lookups, up, down })` hands `up` and `down` the document of another physical collection each document names, as `scope.found[as]`. Each lookup declares `as`, `collection`, an optional `field` (default `_id`) and `key(doc, found)`, which returns the value to match or `undefined`; a later lookup reads what the earlier ones matched, so a chain follows references (a participant's session, then that session's invitation link by code). The appliers resolve each lookup once per batch with one `$in`, never a query per document, and a key that matches nothing gives `undefined`: a repair over references that expired leaves those documents as they are. Look up on a unique, scalar field; the first match by `_id` wins. A key is a string or a number: anything else, or a `key` that throws, fails that document the way a failing `up` does. A lookup cannot read the collection the transform rewrites (its documents would be seen before or after their rewrite depending on the batch); `reads` covers that case.
+**Reading other collections from a scoped transform**: `.scopedMultiCollection(c).type(t).transform({ lookups, up, down })` hands `up` and `down` the document of another physical collection each document names, as `scope.found[as]`. Each lookup declares `as`, `collection`, an optional `field` (default `_id`) and `key(doc, found)`, which returns the value to match or `undefined`; a later lookup reads what the earlier ones matched, so a chain follows references (a player's booking, then that booking's voucher by code). The appliers resolve each lookup once per batch with one `$in`, never a query per document, and a key that matches nothing gives `undefined`: a repair over references that are gone leaves those documents as they are. Look up on a unique, scalar field; the first match by `_id` wins. A key is a string or a number: anything else, or a `key` that throws, fails that document the way a failing `up` does. A lookup cannot read the collection the transform rewrites (its documents would be seen before or after their rewrite depending on the batch); `reads` covers that case.
 
 ```ts
 const text = (value: unknown) => (typeof value === "string" ? value : undefined);
 
 .transform({
   lookups: [
-    { as: "session", collection: "+flow_sessions", key: (p) => text(p.sessionId) },
-    { as: "link", collection: "+invitation_links", field: "code", key: (_p, found) => text(found.session?.invitationCode) },
+    { as: "booking", collection: "bookings", key: (p) => text(p.bookingId) },
+    { as: "voucher", collection: "vouchers", field: "code", key: (_p, found) => text(found.booking?.voucherCode) },
   ],
-  up: (p, { found }) => (found.link ? { ...p, linkId: found.link._id } : p),
-  down: ({ linkId: _drop, ...p }) => p,
+  up: (p, { found }) => (found.voucher ? { ...p, voucherId: found.voucher._id } : p),
+  down: ({ voucherId: _drop, ...p }) => p,
 })
 ```
 
@@ -972,8 +983,8 @@ const events = await newMultiCollection(db, "user_events", eventsModel);
 ### Moving a type between scoped multi-collections
 
 ```typescript
-migration.createScopedMultiCollection("+reading");
-migration.scopedMultiCollection("+messaging").moveType("read_state", { into: "+reading" }).end();
+migration.createScopedMultiCollection("+loans");
+migration.scopedMultiCollection("+library").moveType("loan", { into: "+loans" }).end();
 ```
 
 `moveType` (`move_scoped_multicollection_type`) moves every document of a type,
@@ -996,8 +1007,8 @@ different contents is left in both and reported (`MoveConflictError`). Details:
 schemas: {
   ...parent.schemas,
   timeSeriesCollections: {
-    badge_scans: defineTimeSeries({
-      schema: v.object({ at: v.date(), meta: v.object({ exposition: v.string() }), scanId: v.string() }),
+    parcel_scans: defineTimeSeries({
+      schema: v.object({ at: v.date(), meta: v.object({ warehouse: v.string() }), scanId: v.string() }),
       timeField: "at",
       metaField: "meta",
       granularity: "minutes",
@@ -1008,7 +1019,7 @@ schemas: {
 },
 migrate(migration) {
   return migration
-    .createTimeSeriesCollection("badge_scans").end()
+    .createTimeSeriesCollection("parcel_scans").end()
     .compile();
 }
 ```
@@ -1020,7 +1031,7 @@ difference:
 
 ```typescript
 // expireAfterSeconds, or wider buckets: applied with collMod
-migration.timeSeriesCollection("badge_scans").updateOptions().end();
+migration.timeSeriesCollection("parcel_scans").updateOptions().end();
 ```
 
 `updateOptions` (`update_timeseries_options`) applies what `collMod` accepts.

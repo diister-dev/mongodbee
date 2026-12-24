@@ -322,13 +322,13 @@ test("Aggregate: lookup with pipeline for filtering", async (t) => {
       schema: {
         invitation: {
           type: v.string(),
-          exhibitorId: v.string(),
+          scoutId: v.string(),
         },
         visitor: {
           invitationId: v.string(),
           status: v.string(),
         },
-        exhibitor: {
+        scout: {
           company: v.string(),
         },
       },
@@ -336,22 +336,22 @@ test("Aggregate: lookup with pipeline for filtering", async (t) => {
 
     const collection = await multiCollection(db, "test", model);
 
-    // Create exhibitors
-    const exhibitorId1 = await collection.insertOne("exhibitor", {
+    // Create scouts
+    const scoutId1 = await collection.insertOne("scout", {
       company: "Tech Corp",
     });
-    const exhibitorId2 = await collection.insertOne("exhibitor", {
+    const scoutId2 = await collection.insertOne("scout", {
       company: "Innovation Ltd",
     });
 
     // Create invitations
     const invitation1 = await collection.insertOne("invitation", {
-      type: "exhibitor@visitors_invitation",
-      exhibitorId: exhibitorId1,
+      type: "guided_tour",
+      scoutId: scoutId1,
     });
     const invitation2 = await collection.insertOne("invitation", {
-      type: "exhibitor@visitors_invitation",
-      exhibitorId: exhibitorId2,
+      type: "guided_tour",
+      scoutId: scoutId2,
     });
 
     // Create visitors (some accepted, some pending)
@@ -362,11 +362,11 @@ test("Aggregate: lookup with pipeline for filtering", async (t) => {
       { invitationId: invitation2, status: "accepted" },
     ]);
 
-    // Aggregate: count accepted visitors per exhibitor
-    const topExhibitors = await collection.aggregate((stage) => [
-      // Match all invitations from exhibitors
+    // Aggregate: count accepted visitors per scout
+    const topScouts = await collection.aggregate((stage) => [
+      // Match all invitations of that type
       stage.match("invitation", {
-        type: "exhibitor@visitors_invitation",
+        type: "guided_tour",
       }),
       // Lookup visitors with pipeline filter
       stage.lookup("visitor", "_id", "invitationId", {
@@ -377,26 +377,26 @@ test("Aggregate: lookup with pipeline for filtering", async (t) => {
       stage.addFields({
         visitorCount: { $size: "$visitors" },
       }),
-      // Lookup exhibitor details
-      stage.lookup("exhibitor", "exhibitorId", "_id", "exhibitorDetails"),
-      // Unwind exhibitor array
-      stage.unwind("exhibitor", "exhibitorDetails"),
+      // Lookup scout details
+      stage.lookup("scout", "scoutId", "_id", "scoutDetails"),
+      // Unwind scout array
+      stage.unwind("scout", "scoutDetails"),
       // Sort by visitor count
       stage.sort({ visitorCount: -1 }),
       // Project final format
       stage.project({
         _id: 1,
-        exhibitorId: 1,
-        company: "$exhibitorDetails.company",
+        scoutId: 1,
+        company: "$scoutDetails.company",
         visitorCount: 1,
       }),
     ]);
 
-    assertEquals(topExhibitors.length, 2);
-    assertEquals(topExhibitors[0].company, "Tech Corp");
-    assertEquals(topExhibitors[0].visitorCount, 2);
-    assertEquals(topExhibitors[1].company, "Innovation Ltd");
-    assertEquals(topExhibitors[1].visitorCount, 1);
+    assertEquals(topScouts.length, 2);
+    assertEquals(topScouts[0].company, "Tech Corp");
+    assertEquals(topScouts[0].visitorCount, 2);
+    assertEquals(topScouts[1].company, "Innovation Ltd");
+    assertEquals(topScouts[1].visitorCount, 1);
   });
 });
 

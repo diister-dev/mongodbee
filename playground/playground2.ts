@@ -3,7 +3,7 @@ import { MongoClient } from "mongodb"
 const url = 'mongodb://localhost:27017';
 const client = new MongoClient(url);
 
-const db = client.db("test_diivento");
+const db = client.db("test_playground");
 
 const itemsCollection = db.collection("items");
 const itemsMetadataCollection = db.collection("items_metadata");

@@ -28,10 +28,10 @@ import {
   repairComputed,
 } from "../src/computed-apply.ts";
 
-const EXPO_A = "exposition:expoaaaaa01";
-const EXPO_B = "exposition:expobbbbb02";
+const LEAGUE_A = "league:leagaaaaa01";
+const LEAGUE_B = "league:leagbbbbb02";
 
-const Organization = defineType({
+const Club = defineType({
   schema: v.object({
     name: v.string(),
     status: v.picklist(["pending", "validated"]),
@@ -40,49 +40,51 @@ const Organization = defineType({
 
 const Membership = defineType({
   schema: v.object({
-    participantId: withIndex(refId("participant")),
-    organizationId: withIndex(refId("expo_organization")),
+    playerId: withIndex(refId("player")),
+    clubId: withIndex(refId("club")),
     status: v.picklist(["active", "removed"]),
   }),
 });
 
-const Scan = defineType({
+const Sighting = defineType({
   schema: v.object({
-    scannedIds: withIndex(v.array(refId("participant"))),
+    seenIds: withIndex(v.array(refId("player"))),
     kind: v.picklist(["security", "business", "vip"]),
   }),
 });
 
-const ScansModel = defineModel("scans", { schema: { scan: Scan } });
+const SightingsModel = defineModel("sightings", {
+  schema: { sighting: Sighting },
+});
 
-const Participant = defineType({
+const Player = defineType({
   schema: v.object({
     name: v.string(),
     userId: withIndex(v.string(), { global: true }),
   }),
   computed: {
-    organizationIds: from("org_membership", Membership)
-      .by((m) => m.participantId)
+    clubIds: from("club_membership", Membership)
+      .by((m) => m.playerId)
       .where((m) => [m.status, "active"])
-      .collect((m) => m.organizationId),
-    organizationCount: from("org_membership", Membership)
-      .by((m) => m.participantId)
+      .collect((m) => m.clubId),
+    clubCount: from("club_membership", Membership)
+      .by((m) => m.playerId)
       .where((m) => [m.status, "active"])
       .count(),
-    scanKinds: from(ScansModel, "scan")
-      .by((s) => s.scannedIds)
+    sightingKinds: from(SightingsModel, "sighting")
+      .by((s) => s.seenIds)
       .sameScope()
       .collect((s) => s.kind)
       .distinct()
       .maxEntries(2),
-    scanCount: from(ScansModel, "scan")
-      .by((s) => s.scannedIds)
+    sightingCount: from(SightingsModel, "sighting")
+      .by((s) => s.seenIds)
       .sameScope()
       .count(),
-    validatedOrganizationIds: from("org_membership", Membership)
-      .by((m) => m.participantId)
+    validatedClubIds: from("club_membership", Membership)
+      .by((m) => m.playerId)
       .where((m) => [m.status, "active"])
-      .through("expo_organization", Organization, (m) => m.organizationId)
+      .through("club", Club, (m) => m.clubId)
       .where((o) => [o.status, "validated"])
       .collect((o) => o._id),
   },
@@ -91,7 +93,7 @@ const Participant = defineType({
 const User = defineType({
   schema: v.object({ email: v.string() }),
   computed: {
-    participationCount: from("participant", Participant)
+    participationCount: from("player", Player)
       .by((p) => p.userId)
       .count(),
   },
@@ -100,93 +102,93 @@ const User = defineType({
 const schemas = {
   collections: { users: User },
   scopedMultiCollections: {
-    "+expositions": {
-      scope: refId("exposition"),
+    "+leagues": {
+      scope: refId("league"),
       types: {
-        participant: Participant,
-        org_membership: Membership,
-        expo_organization: Organization,
+        player: Player,
+        club_membership: Membership,
+        club: Club,
       },
     },
-    "+scans": { scope: refId("exposition"), types: ScansModel.schema },
+    "+sightings": { scope: refId("league"), types: SightingsModel.schema },
   },
 };
 
 async function open(db: Db) {
   registerComputed(db, new ComputedTopology([]));
-  const expositions = await scopedMultiCollection(db, "+expositions", {
+  const leagues = await scopedMultiCollection(db, "+leagues", {
     schemaManagement: "auto",
-    scope: refId("exposition"),
-    types: schemas.scopedMultiCollections["+expositions"].types,
+    scope: refId("league"),
+    types: schemas.scopedMultiCollections["+leagues"].types,
   });
-  const scans = await scopedMultiCollection(db, "+scans", {
+  const sightings = await scopedMultiCollection(db, "+sightings", {
     schemaManagement: "auto",
-    scope: refId("exposition"),
-    types: ScansModel.schema,
+    scope: refId("league"),
+    types: SightingsModel.schema,
   });
   const users = await collection(db, "users", User);
-  return { expositions, scans, users };
+  return { leagues, sightings, users };
 }
 
 type Opened = Awaited<ReturnType<typeof open>>;
 
-async function seed({ expositions, scans, users }: Opened) {
+async function seed({ leagues, sightings, users }: Opened) {
   const ada = await users.insertOne({ email: "ada@example.test" });
   const bob = await users.insertOne({ email: "bob@example.test" });
-  const a = expositions.scope(EXPO_A);
-  const b = expositions.scope(EXPO_B);
-  const adaA = await a.insertOne("participant", {
+  const a = leagues.scope(LEAGUE_A);
+  const b = leagues.scope(LEAGUE_B);
+  const adaA = await a.insertOne("player", {
     name: "Ada",
     userId: String(ada),
   });
-  const bobA = await a.insertOne("participant", {
+  const bobA = await a.insertOne("player", {
     name: "Bob",
     userId: String(bob),
   });
-  const adaB = await b.insertOne("participant", {
+  const adaB = await b.insertOne("player", {
     name: "Ada",
     userId: String(ada),
   });
-  const validated = await a.insertOne("expo_organization", {
+  const validated = await a.insertOne("club", {
     name: "Acme",
     status: "validated",
   });
-  const pending = await a.insertOne("expo_organization", {
+  const pending = await a.insertOne("club", {
     name: "Initech",
     status: "pending",
   });
-  await a.insertOne("org_membership", {
-    participantId: adaA,
-    organizationId: validated,
+  await a.insertOne("club_membership", {
+    playerId: adaA,
+    clubId: validated,
     status: "active",
   });
-  await a.insertOne("org_membership", {
-    participantId: adaA,
-    organizationId: pending,
+  await a.insertOne("club_membership", {
+    playerId: adaA,
+    clubId: pending,
     status: "active",
   });
-  await a.insertOne("org_membership", {
-    participantId: adaA,
-    organizationId: validated,
+  await a.insertOne("club_membership", {
+    playerId: adaA,
+    clubId: validated,
     status: "active",
   });
-  await a.insertOne("org_membership", {
-    participantId: bobA,
-    organizationId: validated,
+  await a.insertOne("club_membership", {
+    playerId: bobA,
+    clubId: validated,
     status: "removed",
   });
-  await scans
-    .scope(EXPO_A)
-    .insertOne("scan", { scannedIds: [adaA, bobA], kind: "security" });
-  await scans
-    .scope(EXPO_A)
-    .insertOne("scan", { scannedIds: [adaA], kind: "security" });
-  await scans
-    .scope(EXPO_A)
-    .insertOne("scan", { scannedIds: [adaA, adaA], kind: "business" });
-  await scans
-    .scope(EXPO_B)
-    .insertOne("scan", { scannedIds: [adaA], kind: "business" });
+  await sightings
+    .scope(LEAGUE_A)
+    .insertOne("sighting", { seenIds: [adaA, bobA], kind: "security" });
+  await sightings
+    .scope(LEAGUE_A)
+    .insertOne("sighting", { seenIds: [adaA], kind: "security" });
+  await sightings
+    .scope(LEAGUE_A)
+    .insertOne("sighting", { seenIds: [adaA, adaA], kind: "business" });
+  await sightings
+    .scope(LEAGUE_B)
+    .insertOne("sighting", { seenIds: [adaA], kind: "business" });
   return { ada, bob, adaA, bobA, adaB, validated, pending };
 }
 
@@ -219,22 +221,22 @@ async function stored(
 
 test("computed apply: the topology places every subject, source and far type in its physical collection", () => {
   const topology = computedTopology(schemas);
-  const field = topology.field("participant", "scanKinds");
+  const field = topology.field("player", "sightingKinds");
   assertEquals(field.at, {
     kind: "scoped",
-    collection: "+expositions",
-    type: "participant",
+    collection: "+leagues",
+    type: "player",
   });
   assertEquals(field.source, {
     kind: "scoped",
-    collection: "+scans",
-    type: "scan",
+    collection: "+sightings",
+    type: "sighting",
   });
-  assert(field.scoped, "the scans of a participant are read in its own scope");
-  assertEquals(topology.field("participant", "validatedOrganizationIds").far, {
+  assert(field.scoped, "the sightings of a player are read in its own scope");
+  assertEquals(topology.field("player", "validatedClubIds").far, {
     kind: "scoped",
-    collection: "+expositions",
-    type: "expo_organization",
+    collection: "+leagues",
+    type: "club",
   });
   assertEquals(topology.field("users", "participationCount").at, {
     kind: "collection",
@@ -248,33 +250,33 @@ test("computed apply: the topology places every subject, source and far type in 
 });
 
 test("computed apply: a topology that cannot place a field precisely is refused at boot", () => {
-  const ParticipantScans = defineType({
+  const PlayerSightings = defineType({
     schema: v.object({ name: v.string() }),
     computed: {
-      n: from(ScansModel, "scan")
-        .by((s) => s.scannedIds)
+      n: from(SightingsModel, "sighting")
+        .by((s) => s.seenIds)
         .count(),
     },
   });
   const Global = defineType({
     schema: v.object({ name: v.string() }),
     computed: {
-      ids: from("org_membership", Membership)
-        .by((m) => m.participantId)
-        .collect((m) => m.organizationId),
+      ids: from("club_membership", Membership)
+        .by((m) => m.playerId)
+        .collect((m) => m.clubId),
     },
   });
   const UnindexedMembership = defineType({
     schema: v.object({
-      participantId: refId("participant"),
-      organizationId: refId("expo_organization"),
+      playerId: refId("player"),
+      clubId: refId("club"),
     }),
   });
   const CountsUnindexed = defineType({
     schema: v.object({ name: v.string() }),
     computed: {
-      n: from("org_membership", UnindexedMembership)
-        .by((m) => m.participantId)
+      n: from("club_membership", UnindexedMembership)
+        .by((m) => m.playerId)
         .count(),
     },
   });
@@ -284,7 +286,7 @@ test("computed apply: a topology that cannot place a field precisely is refused 
   const CountsAcrossScopes = defineType({
     schema: v.object({ email: v.string() }),
     computed: {
-      n: from("participant", ScopedOnlyUserId)
+      n: from("player", ScopedOnlyUserId)
         .by((p) => p.userId)
         .count(),
     },
@@ -295,16 +297,16 @@ test("computed apply: a topology that cannot place a field precisely is refused 
       () =>
         computedTopology({
           scopedMultiCollections: {
-            "+expositions": {
-              scope: refId("exposition"),
+            "+leagues": {
+              scope: refId("league"),
               types: {
-                participant: CountsUnindexed,
-                org_membership: UnindexedMembership,
+                player: CountsUnindexed,
+                club_membership: UnindexedMembership,
               },
             },
           },
         }),
-      'no declared index leads with "participantId"',
+      'no declared index leads with "playerId"',
     ],
     [
       "a global subject read across scopes through a scoped index",
@@ -312,9 +314,9 @@ test("computed apply: a topology that cannot place a field precisely is refused 
         computedTopology({
           collections: { users: CountsAcrossScopes },
           scopedMultiCollections: {
-            "+expositions": {
-              scope: refId("exposition"),
-              types: { participant: ScopedOnlyUserId },
+            "+leagues": {
+              scope: refId("league"),
+              types: { player: ScopedOnlyUserId },
             },
           },
         }),
@@ -329,7 +331,7 @@ test("computed apply: a topology that cannot place a field precisely is refused 
       "ambiguous source",
       () =>
         computedTopology({
-          collections: { users: User, participant: Participant },
+          collections: { users: User, player: Player },
           scopedMultiCollections: schemas.scopedMultiCollections,
         }),
       "must live in one place",
@@ -339,11 +341,11 @@ test("computed apply: a topology that cannot place a field precisely is refused 
       () =>
         computedTopology({
           scopedMultiCollections: {
-            "+expositions": {
-              scope: refId("exposition"),
-              types: { participant: ParticipantScans },
+            "+leagues": {
+              scope: refId("league"),
+              types: { player: PlayerSightings },
             },
-            "+scans": schemas.scopedMultiCollections["+scans"],
+            "+sightings": schemas.scopedMultiCollections["+sightings"],
           },
         }),
       "declare sameScope()",
@@ -361,7 +363,7 @@ test("computed apply: a topology that cannot place a field precisely is refused 
       "computed on a model template",
       () =>
         computedTopology({
-          multiModels: { expo: { participant: Participant } },
+          multiModels: { league: { player: Player } },
         }),
       "not supported",
     ],
@@ -381,48 +383,48 @@ test("computed apply: a full apply writes the truth of every field of every subj
     const ids = await seed(opened);
     const topology = computedTopology(schemas);
 
-    const participants = await applyComputed(db, topology, {
-      subject: "participant",
+    const players = await applyComputed(db, topology, {
+      subject: "player",
       batchSize: 2,
     });
-    assertEquals(participants.subjects, 3);
-    assertEquals(participants.batches, 2);
+    assertEquals(players.subjects, 3);
+    assertEquals(players.batches, 2);
     await applyComputed(db, topology, { subject: "users" });
 
-    const ada = await stored(db, "+expositions", ids.adaA);
+    const ada = await stored(db, "+leagues", ids.adaA);
     assertEquals(unordered(ada), {
-      organizationIds: [ids.validated, ids.validated, ids.pending].sort(),
-      organizationCount: 3,
-      scanKinds: ["business", "security"],
-      scanCount: 3,
-      validatedOrganizationIds: [ids.validated, ids.validated],
+      clubIds: [ids.validated, ids.validated, ids.pending].sort(),
+      clubCount: 3,
+      sightingKinds: ["business", "security"],
+      sightingCount: 3,
+      validatedClubIds: [ids.validated, ids.validated],
     });
     const memberships = await db
-      .collection("+expositions")
-      .find({ _type: "org_membership", participantId: ids.adaA })
+      .collection("+leagues")
+      .find({ _type: "club_membership", playerId: ids.adaA })
       .sort({ _id: 1 })
       .toArray();
     assertEquals(
-      ada?.organizationIds,
-      memberships.map((membership) => membership.organizationId),
+      ada?.clubIds,
+      memberships.map((membership) => membership.clubId),
       "a collect keeps its sources' _id order",
     );
-    assertEquals(await stored(db, "+expositions", ids.bobA), {
-      organizationIds: [],
-      organizationCount: 0,
-      scanKinds: ["security"],
-      scanCount: 1,
-      validatedOrganizationIds: [],
+    assertEquals(await stored(db, "+leagues", ids.bobA), {
+      clubIds: [],
+      clubCount: 0,
+      sightingKinds: ["security"],
+      sightingCount: 1,
+      validatedClubIds: [],
     });
     assertEquals(
-      (await stored(db, "+expositions", ids.adaB))?.scanCount,
+      (await stored(db, "+leagues", ids.adaB))?.sightingCount,
       0,
-      "a scan in another scope naming the same id does not count",
+      "a sighting in another scope naming the same id does not count",
     );
     assertEquals(await stored(db, "users", ids.ada), { participationCount: 2 });
     assertEquals(await stored(db, "users", ids.bob), { participationCount: 1 });
 
-    const again = await applyComputed(db, topology, { subject: "participant" });
+    const again = await applyComputed(db, topology, { subject: "player" });
     assertEquals(
       again.written,
       0,
@@ -438,15 +440,15 @@ test("computed apply: a full apply can target one field and one scope", async (t
     const topology = computedTopology(schemas);
 
     await applyComputed(db, topology, {
-      subject: "participant",
-      fields: ["organizationCount"],
-      scope: EXPO_A,
+      subject: "player",
+      fields: ["clubCount"],
+      scope: LEAGUE_A,
     });
-    assertEquals(await stored(db, "+expositions", ids.adaA), {
-      organizationCount: 3,
+    assertEquals(await stored(db, "+leagues", ids.adaA), {
+      clubCount: 3,
     });
     assertEquals(
-      await stored(db, "+expositions", ids.adaB),
+      await stored(db, "+leagues", ids.adaB),
       undefined,
       "the other scope is untouched",
     );
@@ -460,8 +462,8 @@ test("computed apply: check reports missing and drifted values, and repair resto
     const topology = computedTopology(schemas);
 
     const before = await checkComputed(db, topology, {
-      subject: "participant",
-      fields: ["organizationCount"],
+      subject: "player",
+      fields: ["clubCount"],
     });
     assertEquals(before.drifts.length, 3);
     assert(
@@ -469,7 +471,7 @@ test("computed apply: check reports missing and drifted values, and repair resto
       "never computed is reported as missing, not as empty",
     );
 
-    await applyComputed(db, topology, { subject: "participant" });
+    await applyComputed(db, topology, { subject: "player" });
     await applyComputed(db, topology, { subject: "users" });
     const clean = await checkComputed(db, topology);
     assertEquals(clean.drifts, []);
@@ -477,16 +479,16 @@ test("computed apply: check reports missing and drifted values, and repair resto
     assert(clean.complete);
 
     await db
-      .collection("+expositions")
+      .collection("+leagues")
       .updateOne(
         { _id: ids.adaA as never },
-        { $set: { "_computed.organizationCount": 7 } },
+        { $set: { "_computed.clubCount": 7 } },
       );
     await db
-      .collection("+expositions")
+      .collection("+leagues")
       .updateOne(
         { _id: ids.adaA as never },
-        { $unset: { "_computed.scanKinds": "" } },
+        { $unset: { "_computed.sightingKinds": "" } },
       );
     await db
       .collection("users")
@@ -503,8 +505,8 @@ test("computed apply: check reports missing and drifted values, and repair resto
       )
       .sort();
     assertEquals(summary, [
-      "participant.organizationCount:7->3",
-      "participant.scanKinds:missing",
+      "player.clubCount:7->3",
+      "player.sightingKinds:missing",
       "users.participationCount:0->1",
     ]);
 
@@ -526,23 +528,22 @@ test("computed apply: a collect past its maxEntries fails the batch and writes n
     const ids = await seed(opened);
     const topology = computedTopology(schemas);
     await applyComputed(db, topology, {
-      subject: "participant",
-      fields: ["scanCount"],
+      subject: "player",
+      fields: ["sightingCount"],
     });
-    await opened.scans
-      .scope(EXPO_A)
-      .insertOne("scan", { scannedIds: [ids.adaA], kind: "vip" });
+    await opened.sightings
+      .scope(LEAGUE_A)
+      .insertOne("sighting", { seenIds: [ids.adaA], kind: "vip" });
 
     const error = await assertRejects(
-      () =>
-        applyComputed(db, topology, { subject: "participant", batchSize: 10 }),
+      () => applyComputed(db, topology, { subject: "player", batchSize: 10 }),
       ComputedEntriesExceededError,
     );
     assertEquals(error.entries, 3);
     assertEquals(error.maxEntries, 2);
     assertEquals(
-      await stored(db, "+expositions", ids.adaA),
-      { scanCount: 3 },
+      await stored(db, "+leagues", ids.adaA),
+      { sightingCount: 3 },
       "the failed batch rolled back: no field of it was written",
     );
   });

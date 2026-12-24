@@ -21,24 +21,24 @@ import * as v from "${SRC}schema.ts";
 import { refId } from "${SRC}ids.ts";
 import { personal, personId } from "${SRC}privacy/mod.ts";
 export const users = { _id: personId("user"), email: personal(v.pipe(v.string(), v.email()), { role: "direct", consistent: "person" }) };
-export const participantV1 = { _id: personId("participant", { of: ["user"] }), userId: refId("user") };
-export const participantV2 = { ...participantV1, versionId: personal(v.string(), { role: "technical" }) };
+export const playerV1 = { _id: personId("player", { of: ["user"] }), userId: refId("user") };
+export const playerV2 = { ...playerV1, versionId: personal(v.string(), { role: "technical" }) };
 export { refId };
 `;
 
 function migrationFile(
   id: string,
   parentFile: string | null,
-  participant: "participantV1" | "participantV2",
+  player: "playerV1" | "playerV2",
   body: string,
 ): string {
   return `
 import { migrationDefinition } from "${SRC}migration/definition.ts";
-import { users, ${participant} } from "../lib.ts";
+import { users, ${player} } from "../lib.ts";
 ${parentFile ? `import parent from "./${parentFile}";` : ""}
 export default migrationDefinition(${JSON.stringify(id)}, "step", {
   parent: ${parentFile ? "parent" : "null"},
-  schemas: { collections: { users, participants: ${participant} } },
+  schemas: { collections: { users, players: ${player} } },
   migrate: (b) => ${body},
 });
 `;
@@ -60,15 +60,15 @@ test({
       await writeFile(`${dir}/lib.ts`, SHARED);
       await writeFile(
         `${dir}/migrations/${BIRTH}.ts`,
-        migrationFile(BIRTH, null, "participantV1", "b.compile()"),
+        migrationFile(BIRTH, null, "playerV1", "b.compile()"),
       );
       await writeFile(
         `${dir}/migrations/${VERSION}.ts`,
         migrationFile(
           VERSION,
           `${BIRTH}.ts`,
-          "participantV2",
-          `b.collection("participants").transform({
+          "playerV2",
+          `b.collection("players").transform({
             up: (doc, ctx) => ({ ...doc, versionId: ctx.newId() }),
             down: (doc) => { const { versionId: _v, ...rest } = doc; return rest; },
           }).end().compile()`,
@@ -84,8 +84,8 @@ test({
           .insertOne({ _id: userId, email: "replay.real@acme-corp.example" });
         await client
           .db(source)
-          .collection<{ _id: string; [key: string]: unknown }>("participants")
-          .insertOne({ _id: `participant:${newId()}`, userId });
+          .collection<{ _id: string; [key: string]: unknown }>("players")
+          .insertOne({ _id: `player:${newId()}`, userId });
         await extractCommand({
           cwd: dir,
           fromDb: source,
@@ -95,16 +95,13 @@ test({
           json: true,
         });
         const out = client.db(target);
-        const [participant] = await out
-          .collection("participants")
-          .find({})
-          .toArray();
+        const [player] = await out.collection("players").find({}).toArray();
         assert(
-          typeof participant.versionId === "string",
+          typeof player.versionId === "string",
           "the version migration must have been replayed",
         );
         const [user] = await out.collection("users").find({}).toArray();
-        assertEquals(participant.userId, user._id);
+        assertEquals(player.userId, user._id);
         assertEquals(await getAppliedMigrationIds(out), [BIRTH, VERSION]);
       } finally {
         await client.db(source).dropDatabase();
@@ -130,15 +127,15 @@ test({
       await writeFile(`${dir}/lib.ts`, SHARED);
       await writeFile(
         `${dir}/migrations/${BIRTH}.ts`,
-        migrationFile(BIRTH, null, "participantV1", "b.compile()"),
+        migrationFile(BIRTH, null, "playerV1", "b.compile()"),
       );
       await writeFile(
         `${dir}/migrations/${VERSION}.ts`,
         migrationFile(
           VERSION,
           `${BIRTH}.ts`,
-          "participantV2",
-          `b.collection("participants").transform({
+          "playerV2",
+          `b.collection("players").transform({
             up: (doc) => { throw new Error("cannot upgrade " + doc._id); },
             down: (doc) => doc,
           }).end().compile()`,
@@ -147,11 +144,11 @@ test({
       const client = new MongoClient(TEST_URI);
       await client.connect();
       try {
-        const participantId = `participant:${newId()}`;
+        const playerId = `player:${newId()}`;
         await client
           .db(source)
-          .collection<{ _id: string; [key: string]: unknown }>("participants")
-          .insertOne({ _id: participantId, userId: `user:${newId()}` });
+          .collection<{ _id: string; [key: string]: unknown }>("players")
+          .insertOne({ _id: playerId, userId: `user:${newId()}` });
         const error = await extractCommand({
           cwd: dir,
           fromDb: source,
@@ -165,7 +162,7 @@ test({
         );
         assert(error instanceof Error, "the replay must fail");
         assert(error.message.includes(VERSION));
-        assert(!error.message.includes(participantId.split(":")[1]));
+        assert(!error.message.includes(playerId.split(":")[1]));
         assertEquals(error.cause, undefined);
       } finally {
         await client.db(source).dropDatabase();

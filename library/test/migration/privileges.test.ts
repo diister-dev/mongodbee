@@ -79,7 +79,7 @@ const READ_ACTIONS = [
   "planCacheRead",
 ];
 
-/** `readWrite@app` — the account from the bug report */
+/** `readWrite@app` — an account limited to its own database */
 const readWriteOnApp: ServerPrivilege[] = [
   { resource: { db: "app", collection: "" }, actions: READ_WRITE_ACTIONS },
   {

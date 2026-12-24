@@ -72,10 +72,10 @@ import {
   ensureTimeSeries,
   inspectTimeSeries,
 } from "../../utils/ensure-time-series.ts";
-import { MOVE_MAX_PASSES, moveDocumentsOfType } from "./move-type.ts";
+import { createFlow } from "./flow.ts";
+import { moveDocumentsOfType } from "./move-type.ts";
 import {
   createUnchangedWrites,
-  digestOf,
   type Replacement,
   type Snapshot,
 } from "./unchanged-writes.ts";
@@ -84,7 +84,11 @@ import { keepMigrationLock, recordApplying } from "../migration-lock.ts";
 import { applyComputed } from "../../computed-apply.ts";
 import {
   clearValidatorSuspension,
+  closing,
   recordValidatorSuspension,
+  reopenClosedCollections,
+  type SuspendedLevel,
+  validationOf,
 } from "../validator-guard.ts";
 import { computedTopology } from "../../computed-topology.ts";
 import {
@@ -96,8 +100,6 @@ const log = createLogger("migration-applier");
 
 /** The longest the transforms of a page hold the event loop. */
 const YIELD_AFTER_MS = 50;
-
-const NOTHING_REFUSED: ReadonlySet<string> = new Set();
 
 /**
  * Resolve the `_id` of a seed document: honour an explicit `_id`, else
@@ -498,6 +500,39 @@ export function createMongodbApplier(
       const e = error as { code?: number; codeName?: string };
       if (e?.code === 26 || e?.codeName === "NamespaceNotFound") return;
       throw error;
+    }
+  }
+
+  /**
+   * Drops `name` once `drain` says nothing is left in it. A drop takes no
+   * condition, so the collection first refuses every write: a document the
+   * application inserts between the last read and the drop gets an error
+   * instead of vanishing. It accepts writes again whenever it is not dropped;
+   * without `drain`, it is only that: an earlier run may have left it closed.
+   */
+  async function dropOnceEmpty(
+    name: string,
+    drain: (() => Promise<boolean>) | undefined,
+  ): Promise<void> {
+    const [info] = (await db
+      .listCollections({ name }, { readPreference: PRIMARY })
+      .toArray()) as { options?: Document }[];
+    if (!info) return;
+    const { closed, validation } = validationOf(info.options);
+    const reopen = () => db.command({ collMod: name, ...validation });
+    if (!drain) {
+      if (closed) await reopen();
+      return;
+    }
+    await db.command({ collMod: name, ...closing(validation) });
+    let dropped = false;
+    try {
+      if (await drain()) {
+        await dropToleratingMissing(name);
+        dropped = true;
+      }
+    } finally {
+      if (!dropped) await reopen();
     }
   }
 
@@ -998,15 +1033,26 @@ export function createMongodbApplier(
           : [],
       ),
     ];
+    const levels = new Map(undeclared);
+    for (const operation of operations) {
+      if (operation.type !== "rename_collection") continue;
+      const level = levels.get(operation.from);
+      if (level !== undefined) levels.set(operation.to, level);
+    }
     await recordValidatorSuspension(db, {
       migrationId: migration.id,
       direction,
       collections: [...new Set(recorded)],
+      levels: suspendedLevels(levels),
     });
 
     await forEachBounded(names, (name) => disableValidator(name));
     await suspendLevels(undeclared);
   }
+
+  const suspendedLevels = (
+    levels: ReadonlyMap<string, ValidationLevel>,
+  ): SuspendedLevel[] => [...levels].map(([name, level]) => ({ name, level }));
 
   async function suspendLevels(
     levels: ReadonlyMap<string, ValidationLevel>,
@@ -1037,12 +1083,16 @@ export function createMongodbApplier(
     names: readonly string[],
   ): Promise<Map<string, ValidationLevel>> {
     if (names.length === 0) return new Map();
-    const infos = await db
+    const infos = (await db
       .listCollections(
         { name: { $in: [...names] }, type: "collection" },
         { readPreference: PRIMARY },
       )
-      .toArray();
+      .toArray()) as { name: string; options?: Document }[];
+    if (infos.some(({ options }) => validationOf(options).closed)) {
+      await reopenClosedCollections(db);
+      return await enforcedAmong(names);
+    }
     return new Map(
       infos.flatMap((info): [string, ValidationLevel][] => {
         const stored = (info as { options?: Record<string, unknown> }).options;
@@ -1219,57 +1269,6 @@ export function createMongodbApplier(
     return out;
   }
 
-  /**
-   * Empties `source` of what `filter` matches, each document only while it
-   * still holds what was copied from it. A document changed or written since
-   * the copy goes through `copy` again first; one that stopped matching stays.
-   * `copy` returns the keys of the documents it did not take: they stay too.
-   * Resolves to whether nothing was left.
-   */
-  async function drainSource(
-    source: Collection<Document>,
-    filter: Record<string, unknown>,
-    copied: ReadonlyMap<string, string>,
-    copy: (snapshots: readonly Snapshot[]) => Promise<ReadonlySet<string>>,
-    refused: ReadonlySet<string>,
-  ): Promise<boolean> {
-    const kept = new Set(refused);
-    const take = async (snapshots: readonly Snapshot[]) => {
-      const news = snapshots.filter(
-        (snapshot) => copied.get(snapshot.key) !== digestOf(snapshot),
-      );
-      if (news.length > 0) {
-        for (const key of await copy(news)) kept.add(key);
-      }
-      return await writes.remove(
-        source,
-        snapshots.filter(({ key }) => !kept.has(key)),
-      );
-    };
-    for (let pass = 1; pass <= MOVE_MAX_PASSES; pass++) {
-      let taken = 0;
-      let lastId: unknown;
-      while (true) {
-        const page = await writes.read(
-          source,
-          lastId === undefined ? filter : { $and: [filter, idAfter(lastId)] },
-          opts.batchSize,
-        );
-        if (page.length === 0) break;
-        lastId = page[page.length - 1].id;
-        const candidates = page.filter(({ key }) => !kept.has(key));
-        taken += candidates.length;
-        const changed = await take(candidates);
-        await writes.settle(source, filter, changed, (fresh) => take([fresh]));
-      }
-      if (taken === 0) return kept.size === 0;
-    }
-    log.warn(
-      `${source.collectionName} kept receiving documents while it was being consumed: the last ones stay there.`,
-    );
-    return false;
-  }
-
   async function transformDocuments(
     collectionName: string,
     filter: Record<string, unknown>,
@@ -1343,8 +1342,13 @@ export function createMongodbApplier(
         collection,
         await transformAll(page),
       );
-      await writes.settle(collection, filter, changed, async (fresh) =>
-        writes.replace(collection, await transformAll([fresh])),
+      await writes.settle(
+        collection,
+        filter,
+        changed,
+        async (fresh, { replace }) => ({
+          changed: await replace(collection, await transformAll([fresh])),
+        }),
       );
       reporter?.add(page.length);
       lastId = page[page.length - 1].id;
@@ -2247,56 +2251,31 @@ export function createMongodbApplier(
         );
         await ensureCollection(operation.into.collection);
 
-        const copy = async (snapshots: readonly Snapshot[]) => {
-          const mapped = snapshots.map(({ document: doc }) => {
-            const out = operation.map({ ...doc }) as Record<string, unknown>;
-            out._id = flowTargetId(
+        const drain = await createFlow({
+          writes,
+          target,
+          // The target `_id` is made from the source document alone: a run that
+          // starts over writes its own copies again.
+          onHeld: "replace",
+          consumes,
+          batchSize: opts.batchSize,
+          progress: reporter.add,
+        }).copy({
+          source,
+          filter: baseFilter,
+          shape: (doc, id) => {
+            const out = operation.map({ ...doc });
+            const _id = flowTargetId(
               flowDocumentPrefix(operation.targetIsTyped, prefix, out),
               migration.id,
               operation.from.collection,
-              String(doc._id),
+              id,
             );
-            return out;
-          });
-          // Idempotent copy: the target `_id` is DETERMINISTIC (flowTargetId),
-          // so upsert-by-`_id` re-runs cleanly. A plain insertMany would throw
-          // E11000 on a retry after a crash left some pages already written.
-          await target.bulkWrite(
-            mapped.map((doc) => ({
-              replaceOne: {
-                filter: { _id: doc._id } as Record<string, unknown>,
-                replacement: doc,
-                upsert: true,
-              },
-            })),
-          );
-          return NOTHING_REFUSED;
-        };
-
-        // Batch by _id cursor (stable on a mutating set; see transformDocuments).
-        const copied = new Map<string, string>();
-        let lastId: unknown;
-        while (true) {
-          const page = await writes.read(
-            source,
-            lastId === undefined
-              ? baseFilter
-              : { $and: [baseFilter, idAfter(lastId)] },
-            opts.batchSize,
-          );
-          if (page.length === 0) break;
-          await copy(page);
-          reporter.add(page.length);
-          if (consumes) {
-            for (const read of page) copied.set(read.key, digestOf(read));
-          }
-          lastId = page[page.length - 1].id;
-        }
+            return { ...out, _id };
+          },
+        });
         reporter.done();
-
-        if (consumes) {
-          await drainSource(source, baseFilter, copied, copy, NOTHING_REFUSED);
-        }
+        if (consumes) await drain();
       },
       reverse: async (operation) => {
         if (operation.irreversible) {
@@ -2316,31 +2295,29 @@ export function createMongodbApplier(
         // delete those copies, batched by _id cursor.
         let lastId: unknown = undefined;
         while (true) {
-          const pageFilter =
+          const page = await writes.read(
+            source,
             lastId === undefined
               ? baseFilter
-              : { $and: [baseFilter, idAfter(lastId)] };
-          const docs = await source
-            .find(pageFilter as Record<string, unknown>)
-            .sort({ _id: 1 })
-            .limit(opts.batchSize)
-            .toArray();
-          if (docs.length === 0) break;
+              : { $and: [baseFilter, idAfter(lastId)] },
+            opts.batchSize,
+          );
+          if (page.length === 0) break;
 
-          const ids = docs.map((doc) => {
-            const out = operation.map({ ...doc }) as Record<string, unknown>;
+          const ids = page.map(({ id, document }) => {
+            const out = operation.map({ ...document });
             return flowTargetId(
               flowDocumentPrefix(operation.targetIsTyped, prefix, out),
               migration.id,
               operation.from.collection,
-              String(doc._id),
+              id,
             );
           });
           await target.deleteMany({ _id: { $in: ids } } as Record<
             string,
             unknown
           >);
-          lastId = docs[docs.length - 1]._id;
+          lastId = page[page.length - 1].id;
         }
       },
     },
@@ -2352,19 +2329,15 @@ export function createMongodbApplier(
        * primary key of the single physical scoped collection, so an `_id`
        * match already implies a `(scope, type, _id)` conflict.
        *
-       * `source: "consume"` deletes the source only for documents that
-       * ACTUALLY landed in the target (inserted or merged). With
-       * `onConflict: "skip"`, a skipped document never lands, so its source is
-       * preserved: the whole-collection drop / `deleteMany(where)` fast path is
-       * used ONLY when zero documents were skipped, otherwise the consume falls
-       * back to per-`_id` deletes of the landed docs and leaves skipped source
-       * docs in place.
+       * `source: "consume"` deletes a source document only once its current
+       * content is in the target (`flow.ts`). With `onConflict: "skip"`, a
+       * skipped document stays in the source, and so does the collection.
        *
-       * Writes use deterministic ids + upsert, so a retry never DUPLICATES an
-       * already-flowed document. Idempotent replay is only clean under
-       * `onConflict: "skip"` or `"merge"`, though: with the DEFAULT
-       * `onConflict: "error"`, a retry (or a C8 catch-up re-applying a
-       * `source: "keep"` flow) hits its own previously-written docs and throws a
+       * A consuming run that starts over takes a target document identical to
+       * what it would write for the copy an interrupted run left, whatever
+       * `onConflict` says. `merge` runs again on it: it must give the same
+       * result twice. A `source: "keep"` flow re-applied (a C8 catch-up) with
+       * the DEFAULT `onConflict: "error"` meets its own copies and throws a
        * conflict — fail-loud, not a silent no-op. Prefer `skip`/`merge` for
        * consolidations expected to be retried or caught up.
        */
@@ -2421,181 +2394,47 @@ export function createMongodbApplier(
           operation.into.collection,
           undefined,
         );
-        const onConflict = operation.onConflict ?? "error";
         const consumes = operation.sourceDisposition === "consume";
         await ensureCollection(operation.into.collection);
+        const flow = createFlow({
+          writes,
+          target,
+          onHeld: operation.onConflict ?? "error",
+          merge: operation.merge,
+          consumes,
+          batchSize: opts.batchSize,
+          progress: reporter.add,
+        });
 
         for (const src of sources) {
           // Never flow a collection into itself: the target is not a source
           // (guards against discovery returning the in-progress target, which
           // would re-read + re-insert and collide on `_id`).
           if (src.coll === operation.into.collection) continue;
-          const sourceColl = primaryCollection(db, src.coll);
-          const baseWhere = (src.where ?? {}) as Record<string, unknown>;
-
-          // The target `_id` each source document landed on, for a `consume`.
-          const landed = new Map<string, string>();
-
-          // One bulk existence read + one bulkWrite per page.
-          const copy = async (snapshots: readonly Snapshot[]) => {
-            // Compute the target shape for every source doc up front.
-            const computed = snapshots.map(({ key, document: doc }) => {
-              const scope = operation.scope(doc, src.ctx);
+          const drain = await flow.copy({
+            source: primaryCollection(db, src.coll),
+            filter: src.where ?? {},
+            shape: (doc, sourceId) => {
+              const _scope = operation.scope(doc, src.ctx);
               const mapped = operation.map
                 ? operation.map({ ...doc }, src.ctx)
-                : { ...doc };
-              const toType = operation.toType
+                : doc;
+              const _type = operation.toType
                 ? operation.toType(doc, src.ctx)
                 : ((mapped._type ?? doc._type) as string);
-              let id = mapped._id;
-              if (id === undefined || id === null) {
-                // DETERMINISTIC id (not a random UUID): a retry recomputes the
-                // same id, so an already-flowed doc is recognised by the
-                // existence read below instead of being silently duplicated.
-                id = flowScopeTargetId(
-                  toType,
-                  migration.id,
-                  src.coll,
-                  String(doc._id),
-                );
-              }
-              const outDoc = {
-                ...mapped,
-                _id: id,
-                _type: toType,
-                _scope: scope,
-              };
-              return {
-                id: id as string,
-                key,
-                scope,
-                toType,
-                outDoc,
-              };
-            });
-
-            // One existence read for the whole page. `_id` is the primary key,
-            // so a match by `_id` already means a (scope, type, id) conflict —
-            // the extra `_type`/`_scope` of the old per-doc findOne were
-            // redundant given `_id` uniqueness.
-            const existingDocs = await target
-              .find({ _id: { $in: computed.map((c) => c.id) } } as Record<
-                string,
-                unknown
-              >)
-              .toArray();
-            const existingMap = new Map<string, Record<string, unknown>>(
-              existingDocs.map((d) => [
-                String(d._id),
-                d as Record<string, unknown>,
-              ]),
-            );
-
-            // Plan one write per id, collapsing duplicates WITHIN the page and
-            // resolving conflicts against already-persisted docs. Track which
-            // source docs land so a `consume` deletes ONLY those (skipped docs
-            // must survive in the source).
-            const planned = new Map<string, Record<string, unknown>>();
-            const superseded: string[] = [];
-            const refused = new Set<string>();
-            for (const c of computed) {
-              const earlier = landed.get(c.key);
-              if (
-                earlier !== undefined &&
-                earlier !== String(c.id) &&
-                onConflict !== "merge"
-              ) {
-                superseded.push(earlier);
-              }
-              // Its own earlier copy is not a conflict: it is written again.
-              const base =
-                earlier === String(c.id) && onConflict !== "merge"
-                  ? undefined
-                  : (planned.get(c.id) ?? existingMap.get(c.id));
-              if (base) {
-                if (onConflict === "error") {
-                  throw new Error(
-                    `flow_to_scope: conflict on (${c.scope}, ${c.toType}, ${c.id})`,
-                  );
-                }
-                if (onConflict === "skip") {
-                  // Incoming doc dropped — it never lands, so its source stays.
-                  refused.add(c.key);
-                  continue;
-                }
-                const merged = operation.merge
-                  ? operation.merge(base, c.outDoc)
-                  : { ...base, ...c.outDoc };
-                planned.set(c.id, {
-                  ...merged,
-                  _id: c.id,
-                  _type: c.toType,
-                  _scope: c.scope,
-                });
-              } else {
-                planned.set(c.id, c.outDoc);
-              }
-              if (consumes) landed.set(c.key, String(c.id));
-            }
-
-            // Every write is an idempotent upsert keyed on `_id` — a crashed
-            // run that already wrote some of this page is retryable without an
-            // E11000 on re-insert.
-            const bulkOps = [...planned.values()].map((doc) => ({
-              replaceOne: {
-                filter: { _id: doc._id } as Record<string, unknown>,
-                replacement: doc,
-                upsert: true,
-              },
-            }));
-            if (bulkOps.length > 0) {
-              await target.bulkWrite(bulkOps as any);
-            }
-            // A document changed while it was consumed may now have another
-            // target `_id`: its earlier copy must not stay beside the new one.
-            if (superseded.length > 0) {
-              await target.deleteMany({
-                _id: { $in: superseded },
-              } as Record<string, unknown>);
-            }
-            return refused;
-          };
-
-          // Batch by `_id` cursor. The source is consumed only AFTER the whole
-          // loop, never mutated mid-iteration, so the cursor is stable.
-          const copied = new Map<string, string>();
-          const skipped = new Set<string>();
-          let lastId: unknown;
-          while (true) {
-            const page = await writes.read(
-              sourceColl,
-              lastId === undefined
-                ? baseWhere
-                : { $and: [baseWhere, idAfter(lastId)] },
-              opts.batchSize,
-            );
-            if (page.length === 0) break;
-            lastId = page[page.length - 1].id;
-            for (const key of await copy(page)) skipped.add(key);
-            if (consumes) {
-              for (const read of page) copied.set(read.key, digestOf(read));
-            }
-            reporter.add(page.length);
-          }
-
+              // Not a random id: a run that starts over finds its copy again.
+              const _id =
+                mapped._id ??
+                flowScopeTargetId(_type, migration.id, src.coll, sourceId);
+              return { ...mapped, _id, _type, _scope };
+            },
+          });
           if (!consumes) continue;
-          // Delete ONLY what landed: a skipped document exists nowhere else. A
-          // source consumed whole goes entirely, a multi-model instance with
+          // A source consumed whole goes entirely, a multi-model instance with
           // its bookkeeping documents.
-          const drained = await drainSource(
-            sourceColl,
-            baseWhere,
-            copied,
-            copy,
-            skipped,
-          );
           const whole = src.where === undefined || src.ctx.instanceName;
-          if (whole && drained) await dropToleratingMissing(src.coll);
+          const drained = await drain();
+          if (whole) await dropOnceEmpty(src.coll, drained ? drain : undefined);
         }
         reporter.done();
       },
@@ -3264,6 +3103,7 @@ export function createMongodbApplier(
         migrationId: migration.id,
         direction: "up",
         collections: [instance],
+        levels: suspendedLevels(levels),
       });
       await suspendLevels(levels);
     }

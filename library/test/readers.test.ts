@@ -46,28 +46,28 @@ import {
 } from "../src/readers.ts";
 import { TEST_URI } from "./+shared.ts";
 
-const EXPO = "exposition:expoaaaaa01";
-const OTHER_EXPO = "exposition:expobbbbb02";
+const LEAGUE = "league:leagaaaaa01";
+const OTHER_LEAGUE = "league:leagbbbbb02";
 
 const Badge = defineType({
   schema: v.object({
-    participantId: withIndex(refId("participant")),
+    playerId: withIndex(refId("player")),
   }),
 });
 
-const Participant = defineType({
+const Player = defineType({
   schema: v.object({
     status: v.picklist(["active", "pending", "withdrawn"]),
-    personRef: v.variant("kind", [
+    holder: v.variant("kind", [
       v.object({ kind: v.literal("user"), userId: v.string() }),
-      v.object({ kind: v.literal("accountless"), identityId: v.string() }),
+      v.object({ kind: v.literal("guest"), identityId: v.string() }),
     ]),
     displayName: v.string(),
   }),
-  indexes: (f) => [index(f.personRef.userId)],
+  indexes: (f) => [index(f.holder.userId)],
   computed: {
     badgeCount: from("badge", Badge)
-      .by((b) => b.participantId)
+      .by((b) => b.playerId)
       .count(),
   },
 });
@@ -85,7 +85,7 @@ const Member = defineType({
     tenantId: v.string(),
     role: v.string(),
     status: v.picklist(["active", "invited", "left"]),
-    invitationToken: v.optional(v.string()),
+    inviteToken: v.optional(v.string()),
   }),
 });
 
@@ -93,24 +93,24 @@ const Note = defineType({
   schema: v.object({ title: withIndex(v.string()) }),
 });
 
-const Information = defineType({
+const Overview = defineType({
   schema: v.object({ name: v.string(), lifecycle: v.array(v.string()) }),
 });
 
 const SPACE_SCOPE = v.pipe(v.string(), v.toLowerCase());
 
-const ExpositionModel = defineModel("exposition", {
+const LeagueModel = defineModel("league", {
   schema: {
-    participant: Participant,
+    player: Player,
     role: Role,
     badge: Badge,
-    information: Information,
+    overview: Overview,
   },
 });
 
 const SpaceModel = defineModel("space", { schema: { note: Note } });
 
-const Expo = scoped(ExpositionModel, refId("exposition"));
+const League = scoped(LeagueModel, refId("league"));
 const Space = scoped(SpaceModel, SPACE_SCOPE);
 
 const SessionFields = {
@@ -121,27 +121,27 @@ const SessionFields = {
 const schemas = {
   collections: { "+sessions": SessionFields },
   scopedMultiCollections: {
-    "+expositions": {
-      scope: refId("exposition"),
-      types: ExpositionModel.schema,
+    "+leagues": {
+      scope: refId("league"),
+      types: LeagueModel.schema,
     },
     "+spaces": { scope: SPACE_SCOPE, types: SpaceModel.schema },
   },
   multiCollections: {
-    "+entreprises": { member: Member },
+    "+sponsors": { member: Member },
   },
 };
 
 const participationsOf = reader(
   "participations-of-user",
-  from(Expo, "participant")
-    .by((p) => p.personRef.userId)
-    .where((p) => [p.personRef.kind, "user"])
-    .select(["status", "personRef"]),
+  from(League, "player")
+    .by((p) => p.holder.userId)
+    .where((p) => [p.holder.kind, "user"])
+    .select(["status", "holder"]),
 );
 
-const entrepriseMemberships = reader(
-  "entreprise-memberships-of-user",
+const sponsorMemberships = reader(
+  "sponsor-memberships-of-user",
   from("member", Member)
     .by((m) => m.userId)
     .where((m) => [m.status, ["active", "invited"]])
@@ -150,7 +150,7 @@ const entrepriseMemberships = reader(
 
 const roleByKey = reader(
   "role-by-key",
-  from(Expo, "role")
+  from(League, "role")
     .by((r) => r.key)
     .one()
     .select(["key", "permissions"]),
@@ -165,10 +165,10 @@ const notesTitled = reader(
 
 const accessOf = reader(
   "access-of-user",
-  async (expositionId: string, userId: string) => {
+  async (leagueId: string, userId: string) => {
     const [participations, memberships] = await Promise.all([
-      participationsOf(expositionId, userId),
-      entrepriseMemberships(userId),
+      participationsOf(leagueId, userId),
+      sponsorMemberships(userId),
     ]);
     return {
       active: participations.some((p) => p.status === "active"),
@@ -177,9 +177,9 @@ const accessOf = reader(
   },
 );
 
-const expositionInformation = reader(
-  "exposition-information",
-  from(Expo, "information").one().select(["name"]),
+const leagueOverview = reader(
+  "league-overview",
+  from(League, "overview").one().select(["name"]),
 );
 
 const sessionsOf = reader(
@@ -189,27 +189,27 @@ const sessionsOf = reader(
     .select(["device"]),
 );
 
-const participantComputed = reader(
-  "participant-computed",
-  from(Expo, "participant")
-    .by((p) => p.personRef.userId)
+const playerComputed = reader(
+  "player-computed",
+  from(League, "player")
+    .by((p) => p.holder.userId)
     .select(["_computed"]),
 );
 
 const tenantsOf = reader("tenants-of-users", async (userIds: string[]) => {
-  const memberships = await entrepriseMemberships.many(userIds);
+  const memberships = await sponsorMemberships.many(userIds);
   return [...memberships.values()].flat().map((m) => m.tenantId);
 });
 
 const READERS = [
   participationsOf,
-  entrepriseMemberships,
+  sponsorMemberships,
   roleByKey,
   notesTitled,
   accessOf,
-  expositionInformation,
+  leagueOverview,
   sessionsOf,
-  participantComputed,
+  playerComputed,
   tenantsOf,
 ];
 
@@ -218,8 +218,8 @@ interface Fixture {
   readonly client: MongoClient;
   readonly finds: () => number;
   readonly modes: string[];
-  readonly expo: Awaited<ReturnType<typeof openExpositions>>;
-  readonly entreprises: Awaited<ReturnType<typeof openEntreprises>>;
+  readonly league: Awaited<ReturnType<typeof openLeagues>>;
+  readonly sponsors: Awaited<ReturnType<typeof openSponsors>>;
   readonly sessions: Awaited<ReturnType<typeof openSessions>>;
   readonly inRequest: <T>(fn: () => Promise<T>) => Promise<T>;
 }
@@ -230,18 +230,18 @@ async function openSessions(db: Db) {
   });
 }
 
-async function openExpositions(db: Db) {
-  return await scopedMultiCollection(db, "+expositions", {
+async function openLeagues(db: Db) {
+  return await scopedMultiCollection(db, "+leagues", {
     schemaManagement: "auto",
-    scope: refId("exposition"),
-    types: ExpositionModel.schema,
+    scope: refId("league"),
+    types: LeagueModel.schema,
   });
 }
 
-async function openEntreprises(db: Db) {
+async function openSponsors(db: Db) {
   return await multiCollection(
     db,
-    "+entreprises",
+    "+sponsors",
     { member: Member },
     { schemaManagement: "auto" },
   );
@@ -282,8 +282,8 @@ async function withReaders(
       client,
       finds: () => finds,
       modes,
-      expo: await openExpositions(db),
-      entreprises: await openEntreprises(db),
+      league: await openLeagues(db),
+      sponsors: await openSponsors(db),
       sessions: await openSessions(db),
       inRequest: (fn) => withRequestContext(fn, { database: db }),
     });
@@ -296,15 +296,15 @@ async function withReaders(
   }
 }
 
-async function seedParticipant(
+async function seedPlayer(
   fixture: Fixture,
   userId: string,
-  scope = EXPO,
+  scope = LEAGUE,
   status: "active" | "pending" = "pending",
 ): Promise<string> {
-  return await fixture.expo.scope(scope).insertOne("participant", {
+  return await fixture.league.scope(scope).insertOne("player", {
     status,
-    personRef: { kind: "user", userId },
+    holder: { kind: "user", userId },
     displayName: "Ada",
   });
 }
@@ -313,7 +313,7 @@ async function seedMember(
   fixture: Fixture,
   status: "active" | "invited" | "left" = "active",
 ): Promise<string> {
-  return await fixture.entreprises.insertOne("member", {
+  return await fixture.sponsors.insertOne("member", {
     userId: "user:ada",
     tenantId: "tenant:a",
     role: "owner",
@@ -329,20 +329,20 @@ function statusOf(
 
 test("readers: one key is loaded once per request, and every call outside a request loads", async () => {
   await withReaders(async (fixture) => {
-    await seedParticipant(fixture, "user:ada");
-    await seedParticipant(fixture, "user:bob");
+    await seedPlayer(fixture, "user:ada");
+    await seedPlayer(fixture, "user:bob");
 
     const before = fixture.finds();
     await fixture.inRequest(async () => {
       const [first, second] = await Promise.all([
-        participationsOf(EXPO, "user:ada"),
-        participationsOf(EXPO, "user:ada"),
+        participationsOf(LEAGUE, "user:ada"),
+        participationsOf(LEAGUE, "user:ada"),
       ]);
       assertEquals(first, second);
       assertEquals(first.length, 1);
       assertEquals(statusOf(first), "pending");
-      await participationsOf(EXPO, "user:ada");
-      await participationsOf(EXPO, "user:bob");
+      await participationsOf(LEAGUE, "user:ada");
+      await participationsOf(LEAGUE, "user:bob");
       assertEquals(requestReaderStats()?.loads, 2);
       assertEquals(requestReaderStats()?.hits, 2);
     });
@@ -352,17 +352,17 @@ test("readers: one key is loaded once per request, and every call outside a requ
 
 test("readers: a write by id whose patch holds no by field is seen by the next call", async () => {
   await withReaders(async (fixture) => {
-    const id = await seedParticipant(fixture, "user:ada");
+    const id = await seedPlayer(fixture, "user:ada");
     await fixture.inRequest(async () => {
       assertEquals(
-        statusOf(await participationsOf(EXPO, "user:ada")),
+        statusOf(await participationsOf(LEAGUE, "user:ada")),
         "pending",
       );
-      await fixture.expo
-        .scope(EXPO)
-        .updateOne("participant", id, { status: "active" });
+      await fixture.league
+        .scope(LEAGUE)
+        .updateOne("player", id, { status: "active" });
       assertEquals(
-        statusOf(await participationsOf(EXPO, "user:ada")),
+        statusOf(await participationsOf(LEAGUE, "user:ada")),
         "active",
       );
     });
@@ -373,10 +373,10 @@ test("readers: a document entering the where by id is seen by the next call", as
   await withReaders(async (fixture) => {
     const id = await seedMember(fixture, "left");
     await fixture.inRequest(async () => {
-      assertEquals(await entrepriseMemberships("user:ada"), []);
-      await fixture.entreprises.updateOne("member", id, { status: "active" });
+      assertEquals(await sponsorMemberships("user:ada"), []);
+      await fixture.sponsors.updateOne("member", id, { status: "active" });
       assertEquals(
-        (await entrepriseMemberships("user:ada")).map((m) => m.tenantId),
+        (await sponsorMemberships("user:ada")).map((m) => m.tenantId),
         ["tenant:a"],
       );
     });
@@ -385,18 +385,18 @@ test("readers: a document entering the where by id is seen by the next call", as
 
 test("readers: with computed fields registered, a write touching no selected, where or by path keeps every entry", async () => {
   await withReaders(async (fixture) => {
-    const id = await seedParticipant(fixture, "user:ada");
+    const id = await seedPlayer(fixture, "user:ada");
     await seedMember(fixture);
     await fixture.inRequest(async () => {
-      await participationsOf(EXPO, "user:ada");
-      await entrepriseMemberships("user:ada");
-      const view = fixture.expo.scope(EXPO);
-      await view.updateOne("participant", id, { displayName: "Ada L." });
-      await view.insertOne("badge", { participantId: id });
+      await participationsOf(LEAGUE, "user:ada");
+      await sponsorMemberships("user:ada");
+      const view = fixture.league.scope(LEAGUE);
+      await view.updateOne("player", id, { displayName: "Ada L." });
+      await view.insertOne("badge", { playerId: id });
       await view.insertOne("role", { key: "staff", permissions: [] });
-      await seedParticipant(fixture, "user:ada", OTHER_EXPO);
-      await participationsOf(EXPO, "user:ada");
-      await entrepriseMemberships("user:ada");
+      await seedPlayer(fixture, "user:ada", OTHER_LEAGUE);
+      await participationsOf(LEAGUE, "user:ada");
+      await sponsorMemberships("user:ada");
       assertEquals(requestReaderStats()?.loads, 2);
       assertEquals(requestReaderStats()?.invalidations, 0);
     });
@@ -405,14 +405,14 @@ test("readers: with computed fields registered, a write touching no selected, wh
 
 test("readers: a read-only transaction invalidates nothing", async () => {
   await withReaders(async (fixture) => {
-    await seedParticipant(fixture, "user:ada");
+    await seedPlayer(fixture, "user:ada");
     const { withSession } = getSessionContext(fixture.db.client);
     await fixture.inRequest(async () => {
-      await participationsOf(EXPO, "user:ada");
+      await participationsOf(LEAGUE, "user:ada");
       await withSession(async () => {
-        await fixture.expo.scope(EXPO).find("role");
+        await fixture.league.scope(LEAGUE).find("role");
       });
-      await participationsOf(EXPO, "user:ada");
+      await participationsOf(LEAGUE, "user:ada");
       assertEquals(requestReaderStats()?.loads, 1);
       assertEquals(requestReaderStats()?.hits, 1);
     });
@@ -421,17 +421,17 @@ test("readers: a read-only transaction invalidates nothing", async () => {
 
 test("readers: a call after a write never joins a load started before it", async () => {
   await withReaders(async (fixture) => {
-    const id = await seedParticipant(fixture, "user:ada");
+    const id = await seedPlayer(fixture, "user:ada");
     await fixture.inRequest(async () => {
-      const started = participationsOf(EXPO, "user:ada");
-      await fixture.expo
-        .scope(EXPO)
-        .updateOne("participant", id, { status: "active" });
-      const after = await participationsOf(EXPO, "user:ada");
+      const started = participationsOf(LEAGUE, "user:ada");
+      await fixture.league
+        .scope(LEAGUE)
+        .updateOne("player", id, { status: "active" });
+      const after = await participationsOf(LEAGUE, "user:ada");
       await started;
       assertEquals(statusOf(after), "active");
       assertEquals(
-        statusOf(await participationsOf(EXPO, "user:ada")),
+        statusOf(await participationsOf(LEAGUE, "user:ada")),
         "active",
       );
     });
@@ -440,16 +440,16 @@ test("readers: a call after a write never joins a load started before it", async
 
 test("readers: a load racing a write is returned to its caller and never stored", async () => {
   await withReaders(async (fixture) => {
-    const id = await seedParticipant(fixture, "user:ada");
+    const id = await seedPlayer(fixture, "user:ada");
     await fixture.inRequest(async () => {
-      const racing = participationsOf(EXPO, "user:ada");
-      const write = fixture.expo
-        .scope(EXPO)
-        .updateOne("participant", id, { status: "active" });
+      const racing = participationsOf(LEAGUE, "user:ada");
+      const write = fixture.league
+        .scope(LEAGUE)
+        .updateOne("player", id, { status: "active" });
       await Promise.all([racing, write]);
       const before = fixture.finds();
       assertEquals(
-        statusOf(await participationsOf(EXPO, "user:ada")),
+        statusOf(await participationsOf(LEAGUE, "user:ada")),
         "active",
       );
       assertEquals(fixture.finds() - before, 1);
@@ -461,14 +461,14 @@ test("readers: a raw driver write invalidates when the client monitors writes", 
   await withReaders(async (fixture) => {
     const stop = invalidateReadsOnDriverWrites(fixture.client);
     try {
-      const id = await seedParticipant(fixture, "user:ada");
+      const id = await seedPlayer(fixture, "user:ada");
       await fixture.inRequest(async () => {
-        await participationsOf(EXPO, "user:ada");
+        await participationsOf(LEAGUE, "user:ada");
         await fixture.db
-          .collection<{ _id: string }>("+expositions")
+          .collection<{ _id: string }>("+leagues")
           .updateOne({ _id: id }, { $set: { status: "withdrawn" } });
         assertEquals(
-          statusOf(await participationsOf(EXPO, "user:ada")),
+          statusOf(await participationsOf(LEAGUE, "user:ada")),
           "withdrawn",
         );
       });
@@ -480,7 +480,7 @@ test("readers: a raw driver write invalidates when the client monitors writes", 
 
 test("readers: a transaction's commit invalidates before afterCommit runs, even over a read that raced it", async () => {
   await withReaders(async (fixture) => {
-    const id = await seedParticipant(fixture, "user:ada");
+    const id = await seedPlayer(fixture, "user:ada");
     const { withSession } = getSessionContext(fixture.db.client);
     await fixture.inRequest(async () => {
       let written!: () => void;
@@ -493,25 +493,27 @@ test("readers: a transaction's commit invalidates before afterCommit runs, even 
       });
       let seenAfterCommit: string | undefined;
       const transaction = withSession(async () => {
-        await fixture.expo
-          .scope(EXPO)
-          .updateOne("participant", id, { status: "active" });
+        await fixture.league
+          .scope(LEAGUE)
+          .updateOne("player", id, { status: "active" });
         await afterCommit(async () => {
-          seenAfterCommit = statusOf(await participationsOf(EXPO, "user:ada"));
+          seenAfterCommit = statusOf(
+            await participationsOf(LEAGUE, "user:ada"),
+          );
         });
         written();
         await gate;
       });
       await writeDone;
       assertEquals(
-        statusOf(await participationsOf(EXPO, "user:ada")),
+        statusOf(await participationsOf(LEAGUE, "user:ada")),
         "pending",
       );
       release();
       await transaction;
       assertEquals(seenAfterCommit, "active");
       assertEquals(
-        statusOf(await participationsOf(EXPO, "user:ada")),
+        statusOf(await participationsOf(LEAGUE, "user:ada")),
         "active",
       );
     });
@@ -520,19 +522,19 @@ test("readers: a transaction's commit invalidates before afterCommit runs, even 
 
 test("readers: inside a transaction a reader reads through the session and caches nothing", async () => {
   await withReaders(async (fixture) => {
-    const id = await seedParticipant(fixture, "user:ada");
+    const id = await seedPlayer(fixture, "user:ada");
     const { withSession } = getSessionContext(fixture.db.client);
     await fixture.inRequest(async () => {
       await withSession(async () => {
-        await fixture.expo
-          .scope(EXPO)
-          .updateOne("participant", id, { status: "active" });
+        await fixture.league
+          .scope(LEAGUE)
+          .updateOne("player", id, { status: "active" });
         assertEquals(
-          statusOf(await participationsOf(EXPO, "user:ada")),
+          statusOf(await participationsOf(LEAGUE, "user:ada")),
           "active",
         );
         assertEquals(
-          statusOf(await participationsOf(EXPO, "user:ada")),
+          statusOf(await participationsOf(LEAGUE, "user:ada")),
           "active",
         );
       });
@@ -545,31 +547,31 @@ test("readers: a write in a nested request context invalidates the enclosing one
   await withReaders(async (fixture) => {
     const id = await seedMember(fixture);
     await fixture.inRequest(async () => {
-      assertEquals((await entrepriseMemberships("user:ada")).length, 1);
+      assertEquals((await sponsorMemberships("user:ada")).length, 1);
       await withRequestContext(() =>
-        fixture.entreprises.updateOne("member", id, { status: "left" }),
+        fixture.sponsors.updateOne("member", id, { status: "left" }),
       );
-      assertEquals(await entrepriseMemberships("user:ada"), []);
+      assertEquals(await sponsorMemberships("user:ada"), []);
     });
   });
 });
 
 test("readers: many() reads missing keys in one query, maps each key, and later calls hit", async () => {
   await withReaders(async (fixture) => {
-    const view = fixture.expo.scope(EXPO);
+    const view = fixture.league.scope(LEAGUE);
     await view.insertMany("role", [
       { key: "staff", permissions: ["scan"] },
       { key: "admin", permissions: ["all"] },
     ]);
     await fixture.inRequest(async () => {
       const before = fixture.finds();
-      const roles = await roleByKey.many(EXPO, ["staff", "admin", "ghost"]);
+      const roles = await roleByKey.many(LEAGUE, ["staff", "admin", "ghost"]);
       assertEquals(roles.get("staff")?.permissions, ["scan"]);
       assertEquals(roles.get("admin")?.permissions, ["all"]);
       assertEquals(roles.get("ghost"), null);
       assertEquals(fixture.finds() - before, 1);
-      assertEquals((await roleByKey(EXPO, "staff"))?.permissions, ["scan"]);
-      assertEquals(await roleByKey(EXPO, "ghost"), null);
+      assertEquals((await roleByKey(LEAGUE, "staff"))?.permissions, ["scan"]);
+      assertEquals(await roleByKey(LEAGUE, "ghost"), null);
       assertEquals(fixture.finds() - before, 1);
     });
   });
@@ -593,19 +595,19 @@ test("readers: the scope argument goes through the scope schema, as writes do", 
 
 test("readers: values are frozen and shared, and unselected fields never reach them", async () => {
   await withReaders(async (fixture) => {
-    await fixture.entreprises.insertOne("member", {
+    await fixture.sponsors.insertOne("member", {
       userId: "user:ada",
       tenantId: "tenant:a",
       role: "owner",
       status: "invited",
-      invitationToken: "secret",
+      inviteToken: "secret",
     });
     await fixture.inRequest(async () => {
-      const first = await entrepriseMemberships("user:ada");
-      const second = await entrepriseMemberships("user:ada");
+      const first = await sponsorMemberships("user:ada");
+      const second = await sponsorMemberships("user:ada");
       assert(first === second);
       assert(Object.isFrozen(first) && Object.isFrozen(first[0]));
-      assertEquals("invitationToken" in (first[0] ?? {}), false);
+      assertEquals("inviteToken" in (first[0] ?? {}), false);
       assertThrows(() => {
         (first as unknown as unknown[]).push({});
       }, TypeError);
@@ -658,15 +660,15 @@ test("readers: a composite value is a frozen copy, through maps, dates, cycles a
 
 test("readers: a composite is invalidated with the readers it used", async () => {
   await withReaders(async (fixture) => {
-    const id = await seedParticipant(fixture, "user:ada");
+    const id = await seedPlayer(fixture, "user:ada");
     await fixture.inRequest(async () => {
-      assertEquals((await accessOf(EXPO, "user:ada")).active, false);
-      assertEquals((await accessOf(EXPO, "user:ada")).active, false);
+      assertEquals((await accessOf(LEAGUE, "user:ada")).active, false);
+      assertEquals((await accessOf(LEAGUE, "user:ada")).active, false);
       assertEquals(requestReaderStats()?.hits, 1);
-      await fixture.expo
-        .scope(EXPO)
-        .updateOne("participant", id, { status: "active" });
-      assertEquals((await accessOf(EXPO, "user:ada")).active, true);
+      await fixture.league
+        .scope(LEAGUE)
+        .updateOne("player", id, { status: "active" });
+      assertEquals((await accessOf(LEAGUE, "user:ada")).active, true);
     });
   });
 });
@@ -674,10 +676,10 @@ test("readers: a composite is invalidated with the readers it used", async () =>
 test("readers: a composite that reads a collection or a reading collection directly throws", async () => {
   await withReaders(async (fixture) => {
     const direct = reader("direct-read", async () => {
-      return (await fixture.expo.scope(EXPO).find("participant")).length;
+      return (await fixture.league.scope(LEAGUE).find("player")).length;
     });
     const raw = reader("raw-read", async () => {
-      return (await readingCollection(fixture.db, "+expositions").findOne({}))
+      return (await readingCollection(fixture.db, "+leagues").findOne({}))
         ? 1
         : 0;
     });
@@ -755,13 +757,13 @@ test("readers: a query reader not listed in its registration is refused", async 
   await withReaders(async (fixture) => {
     const unlisted = reader(
       "unlisted",
-      from(Expo, "role")
+      from(League, "role")
         .by((r) => r.key)
         .select(["key"]),
     );
     await fixture.inRequest(async () => {
       await assertRejects(
-        () => unlisted(EXPO, "staff"),
+        () => unlisted(LEAGUE, "staff"),
         ReaderNotRegisteredError,
       );
     });
@@ -775,20 +777,20 @@ test("readers: two databases in one process share no entry", async () => {
     registerComputed(other, topology);
     registerReaders(other, { topology, readers: READERS });
     try {
-      const otherExpo = await openExpositions(other);
-      await seedParticipant(fixture, "user:ada");
-      await otherExpo.scope(EXPO).insertOne("participant", {
+      const otherLeague = await openLeagues(other);
+      await seedPlayer(fixture, "user:ada");
+      await otherLeague.scope(LEAGUE).insertOne("player", {
         status: "active",
-        personRef: { kind: "user", userId: "user:ada" },
+        holder: { kind: "user", userId: "user:ada" },
         displayName: "Ada",
       });
       const statuses = await withRequestContext(async () => {
         const first = await withRequestContext(
-          () => participationsOf(EXPO, "user:ada"),
+          () => participationsOf(LEAGUE, "user:ada"),
           { database: fixture.db },
         );
         const second = await withRequestContext(
-          () => participationsOf(EXPO, "user:ada"),
+          () => participationsOf(LEAGUE, "user:ada"),
           { database: other },
         );
         return [statusOf(first), statusOf(second)];
@@ -809,7 +811,7 @@ test("readers: a registered resolver gives the database inside and outside reque
   try {
     const members = await multiCollection(
       db,
-      "+entreprises",
+      "+sponsors",
       { member: Member },
       { schemaManagement: "auto" },
     );
@@ -827,10 +829,9 @@ test("readers: a registered resolver gives the database inside and outside reque
       readers: READERS,
       database: resolve,
     });
-    assertEquals((await entrepriseMemberships("user:ada")).length, 1);
+    assertEquals((await sponsorMemberships("user:ada")).length, 1);
     assertEquals(
-      (await withRequestContext(() => entrepriseMemberships("user:ada")))
-        .length,
+      (await withRequestContext(() => sponsorMemberships("user:ada"))).length,
       1,
     );
     unregisterReaders(otherClient);
@@ -838,7 +839,7 @@ test("readers: a registered resolver gives the database inside and outside reque
     registerReaders(db, { topology, readers: READERS });
     unregisterReaders(client.db(db.databaseName));
     await assertRejects(
-      () => entrepriseMemberships("user:ada"),
+      () => sponsorMemberships("user:ada"),
       ReaderDatabaseError,
     );
   } finally {
@@ -850,10 +851,10 @@ test("readers: a registered resolver gives the database inside and outside reque
 
 test("readers: a reader reads the primary whatever the ambient read preference", async () => {
   await withReaders(async (fixture) => {
-    await seedParticipant(fixture, "user:ada");
+    await seedPlayer(fixture, "user:ada");
     fixture.modes.length = 0;
     await withReadPreference("secondaryPreferred", () =>
-      fixture.inRequest(() => participationsOf(EXPO, "user:ada")),
+      fixture.inRequest(() => participationsOf(LEAGUE, "user:ada")),
     );
     assertEquals(fixture.modes, ["primary"]);
   });
@@ -862,13 +863,13 @@ test("readers: a reader reads the primary whatever the ambient read preference",
 test("readers: past the request limit a reader loads and stores nothing", async () => {
   await withReaders(
     async (fixture) => {
-      await seedParticipant(fixture, "user:ada");
-      await seedParticipant(fixture, "user:bob");
+      await seedPlayer(fixture, "user:ada");
+      await seedPlayer(fixture, "user:bob");
       await fixture.inRequest(async () => {
-        await participationsOf(EXPO, "user:ada");
+        await participationsOf(LEAGUE, "user:ada");
         const before = fixture.finds();
-        await participationsOf(EXPO, "user:bob");
-        await participationsOf(EXPO, "user:bob");
+        await participationsOf(LEAGUE, "user:bob");
+        await participationsOf(LEAGUE, "user:bob");
         assertEquals(fixture.finds() - before, 2);
         assertEquals(requestReaderStats()?.bypasses, 2);
       });
@@ -880,12 +881,12 @@ test("readers: past the request limit a reader loads and stores nothing", async 
 test("readers: a result above the row limit is returned and not stored", async () => {
   await withReaders(
     async (fixture) => {
-      await seedParticipant(fixture, "user:ada");
-      await seedParticipant(fixture, "user:ada", EXPO, "active");
+      await seedPlayer(fixture, "user:ada");
+      await seedPlayer(fixture, "user:ada", LEAGUE, "active");
       await fixture.inRequest(async () => {
-        assertEquals((await participationsOf(EXPO, "user:ada")).length, 2);
+        assertEquals((await participationsOf(LEAGUE, "user:ada")).length, 2);
         const before = fixture.finds();
-        await participationsOf(EXPO, "user:ada");
+        await participationsOf(LEAGUE, "user:ada");
         assertEquals(fixture.finds() - before, 1);
       });
     },
@@ -896,7 +897,7 @@ test("readers: a result above the row limit is returned and not stored", async (
 test("readers: registration refuses a scoped type read without its scope, an unindexed by field and duplicate names", () => {
   const unscopedSource = reader(
     "unscoped-source",
-    from(ExpositionModel, "participant")
+    from(LeagueModel, "player")
       .by((p) => p.status)
       .select(["status"]),
   );
@@ -913,7 +914,7 @@ test("readers: registration refuses a scoped type read without its scope, an uni
   );
   const unindexed = reader(
     "unindexed",
-    from(Expo, "participant")
+    from(League, "player")
       .by((p) => p.displayName)
       .select(["status"]),
   );
@@ -940,7 +941,7 @@ test("readers: registration refuses a scoped type read without its scope, an uni
 test("readers: a where declared twice on one path is refused", () => {
   assertThrows(
     () =>
-      from(Expo, "participant")
+      from(League, "player")
         .where((p) => [p.status, "active"])
         .where((p) => [p.status, "pending"]),
     Error,
@@ -948,64 +949,64 @@ test("readers: a where declared twice on one path is refused", () => {
   );
 });
 
-async function seedInformation(fixture: Fixture): Promise<string> {
-  await fixture.expo
-    .scope(OTHER_EXPO)
-    .insertOne("information", { name: "Other", lifecycle: [] });
-  return await fixture.expo
-    .scope(EXPO)
-    .insertOne("information", { name: "Salon", lifecycle: [] });
+async function seedOverview(fixture: Fixture): Promise<string> {
+  await fixture.league
+    .scope(OTHER_LEAGUE)
+    .insertOne("overview", { name: "Other", lifecycle: [] });
+  return await fixture.league
+    .scope(LEAGUE)
+    .insertOne("overview", { name: "League", lifecycle: [] });
 }
 
-function readAllInformation(fixture: Fixture) {
+function readAllOverview(fixture: Fixture) {
   return Promise.all(
-    [EXPO, OTHER_EXPO].map((scope) =>
-      fixture.expo.scope(scope).find("information"),
+    [LEAGUE, OTHER_LEAGUE].map((scope) =>
+      fixture.league.scope(scope).find("overview"),
     ),
   );
 }
 
 test("readers: primeFrom fills a singleton reader from the reads it wraps, and writes still invalidate it", async () => {
   await withReaders(async (fixture) => {
-    const id = await seedInformation(fixture);
+    const id = await seedOverview(fixture);
     await fixture.inRequest(async () => {
-      const lists = await expositionInformation.primeFrom(() =>
-        readAllInformation(fixture),
+      const lists = await leagueOverview.primeFrom(() =>
+        readAllOverview(fixture),
       );
       assertEquals(lists.flat().length, 2);
       assertEquals(requestReaderStats()?.primed, 2);
-      assertEquals((await expositionInformation(EXPO))?.name, "Salon");
-      assertEquals((await expositionInformation(OTHER_EXPO))?.name, "Other");
+      assertEquals((await leagueOverview(LEAGUE))?.name, "League");
+      assertEquals((await leagueOverview(OTHER_LEAGUE))?.name, "Other");
       assertEquals(requestReaderStats()?.loads, 0);
-      await fixture.expo
-        .scope(EXPO)
-        .updateOne("information", id, { name: "Salon 2" });
-      assertEquals((await expositionInformation(EXPO))?.name, "Salon 2");
+      await fixture.league
+        .scope(LEAGUE)
+        .updateOne("overview", id, { name: "League 2" });
+      assertEquals((await leagueOverview(LEAGUE))?.name, "League 2");
     });
   });
 });
 
 test("readers: primeFrom primes nothing off the primary, in a transaction, from a projection, or across a write", async () => {
   await withReaders(async (fixture) => {
-    await seedInformation(fixture);
+    await seedOverview(fixture);
     const { withSession } = getSessionContext(fixture.db.client);
     await fixture.inRequest(async () => {
       await withReadPreference("secondaryPreferred", () =>
-        expositionInformation.primeFrom(() => readAllInformation(fixture)),
+        leagueOverview.primeFrom(() => readAllOverview(fixture)),
       );
       await withSession(() =>
-        expositionInformation.primeFrom(() =>
-          fixture.expo.scope(EXPO).find("information"),
+        leagueOverview.primeFrom(() =>
+          fixture.league.scope(LEAGUE).find("overview"),
         ),
       );
-      await expositionInformation.primeFrom(() =>
-        fixture.expo.scope(EXPO).findProject("information", ["name"]),
+      await leagueOverview.primeFrom(() =>
+        fixture.league.scope(LEAGUE).findProject("overview", ["name"]),
       );
-      await expositionInformation.primeFrom(() =>
+      await leagueOverview.primeFrom(() =>
         Promise.all([
-          readAllInformation(fixture),
-          fixture.expo
-            .scope(EXPO)
+          readAllOverview(fixture),
+          fixture.league
+            .scope(LEAGUE)
             .insertOne("role", { key: "staff", permissions: [] }),
         ]),
       );
@@ -1031,22 +1032,20 @@ test("readers: primeFrom is refused on a reader that is not a singleton", async 
 
 test("readers: a composite reading through a nested request context is not kept past its facts", async () => {
   await withReaders(async (fixture) => {
-    const id = await seedParticipant(fixture, "user:ada");
+    const id = await seedPlayer(fixture, "user:ada");
     const nested = reader(
       "nested-access",
-      async (expositionId: string, userId: string) =>
+      async (leagueId: string, userId: string) =>
         statusOf(
-          await withRequestContext(() =>
-            participationsOf(expositionId, userId),
-          ),
+          await withRequestContext(() => participationsOf(leagueId, userId)),
         ),
     );
     await fixture.inRequest(async () => {
-      assertEquals(await nested(EXPO, "user:ada"), "pending");
-      await fixture.expo
-        .scope(EXPO)
-        .updateOne("participant", id, { status: "active" });
-      assertEquals(await nested(EXPO, "user:ada"), "active");
+      assertEquals(await nested(LEAGUE, "user:ada"), "pending");
+      await fixture.league
+        .scope(LEAGUE)
+        .updateOne("player", id, { status: "active" });
+      assertEquals(await nested(LEAGUE, "user:ada"), "active");
     });
   });
 });
@@ -1055,19 +1054,16 @@ test("readers: many() at the request limit serves the keys it already holds", as
   await withReaders(
     async (fixture) => {
       await seedMember(fixture);
-      await fixture.entreprises.insertOne("member", {
+      await fixture.sponsors.insertOne("member", {
         userId: "user:bob",
         tenantId: "tenant:b",
         role: "owner",
         status: "active",
       });
       await fixture.inRequest(async () => {
-        await entrepriseMemberships.many(["user:ada", "user:bob"]);
+        await sponsorMemberships.many(["user:ada", "user:bob"]);
         const before = fixture.finds();
-        const again = await entrepriseMemberships.many([
-          "user:ada",
-          "user:bob",
-        ]);
+        const again = await sponsorMemberships.many(["user:ada", "user:bob"]);
         assertEquals(again.get("user:bob")?.[0]?.tenantId, "tenant:b");
         assertEquals(fixture.finds(), before);
         assertEquals(requestReaderStats()?.bypasses, 0);
@@ -1079,12 +1075,12 @@ test("readers: many() at the request limit serves the keys it already holds", as
 
 test("readers: a reader selecting _computed follows the recomputation of its subject", async () => {
   await withReaders(async (fixture) => {
-    const id = await seedParticipant(fixture, "user:ada");
+    const id = await seedPlayer(fixture, "user:ada");
     await fixture.inRequest(async () => {
-      const before = await participantComputed(EXPO, "user:ada");
+      const before = await playerComputed(LEAGUE, "user:ada");
       assertEquals(before[0]?._computed?.badgeCount ?? 0, 0);
-      await fixture.expo.scope(EXPO).insertOne("badge", { participantId: id });
-      const after = await participantComputed(EXPO, "user:ada");
+      await fixture.league.scope(LEAGUE).insertOne("badge", { playerId: id });
+      const after = await playerComputed(LEAGUE, "user:ada");
       assertEquals(after[0]?._computed?.badgeCount, 1);
     });
   });
@@ -1094,16 +1090,16 @@ test("readers: with driver writes monitored, mongodbee writes keep the entries t
   await withReaders(async (fixture) => {
     const stop = invalidateReadsOnDriverWrites(fixture.client);
     try {
-      const id = await seedParticipant(fixture, "user:ada");
+      const id = await seedPlayer(fixture, "user:ada");
       await seedMember(fixture);
       await fixture.inRequest(async () => {
-        await participationsOf(EXPO, "user:ada");
-        await entrepriseMemberships("user:ada");
-        const view = fixture.expo.scope(EXPO);
-        await view.updateOne("participant", id, { displayName: "Ada L." });
-        await view.insertOne("badge", { participantId: id });
-        await participationsOf(EXPO, "user:ada");
-        await entrepriseMemberships("user:ada");
+        await participationsOf(LEAGUE, "user:ada");
+        await sponsorMemberships("user:ada");
+        const view = fixture.league.scope(LEAGUE);
+        await view.updateOne("player", id, { displayName: "Ada L." });
+        await view.insertOne("badge", { playerId: id });
+        await participationsOf(LEAGUE, "user:ada");
+        await sponsorMemberships("user:ada");
         assertEquals(requestReaderStats()?.loads, 2);
         assertEquals(requestReaderStats()?.invalidations, 0);
       });
@@ -1138,7 +1134,7 @@ test("readers: a composite over many() is invalidated with the keys it read", as
     await fixture.inRequest(async () => {
       assertEquals(await tenantsOf(["user:ada"]), ["tenant:a"]);
       assertEquals(await tenantsOf(["user:ada"]), ["tenant:a"]);
-      await fixture.entreprises.updateOne("member", id, {
+      await fixture.sponsors.updateOne("member", id, {
         tenantId: "tenant:z",
       });
       assertEquals(await tenantsOf(["user:ada"]), ["tenant:z"]);
@@ -1162,41 +1158,41 @@ test("readers: a composite whose inner read bypassed the cache is not kept", asy
 
 test("readers: deleteMany, bulk updates and dropScope invalidate the readers of their type", async () => {
   await withReaders(async (fixture) => {
-    const view = fixture.expo.scope(EXPO);
-    const id = await seedParticipant(fixture, "user:ada");
+    const view = fixture.league.scope(LEAGUE);
+    const id = await seedPlayer(fixture, "user:ada");
     await fixture.inRequest(async () => {
-      await participationsOf(EXPO, "user:ada");
-      await view.updateMany({ participant: { [id]: { status: "active" } } });
+      await participationsOf(LEAGUE, "user:ada");
+      await view.updateMany({ player: { [id]: { status: "active" } } });
       assertEquals(
-        statusOf(await participationsOf(EXPO, "user:ada")),
+        statusOf(await participationsOf(LEAGUE, "user:ada")),
         "active",
       );
-      await view.deleteMany("participant", { displayName: "Ada" });
-      assertEquals(await participationsOf(EXPO, "user:ada"), []);
-      await seedParticipant(fixture, "user:ada");
-      assertEquals((await participationsOf(EXPO, "user:ada")).length, 1);
-      await fixture.expo.dropScope(EXPO, { confirm: true });
-      assertEquals(await participationsOf(EXPO, "user:ada"), []);
+      await view.deleteMany("player", { displayName: "Ada" });
+      assertEquals(await participationsOf(LEAGUE, "user:ada"), []);
+      await seedPlayer(fixture, "user:ada");
+      assertEquals((await participationsOf(LEAGUE, "user:ada")).length, 1);
+      await fixture.league.dropScope(LEAGUE, { confirm: true });
+      assertEquals(await participationsOf(LEAGUE, "user:ada"), []);
     });
   });
 });
 
 test("readers: a rolled back transaction leaves nothing stale", async () => {
   await withReaders(async (fixture) => {
-    const id = await seedParticipant(fixture, "user:ada");
+    const id = await seedPlayer(fixture, "user:ada");
     const { withSession } = getSessionContext(fixture.db.client);
     await fixture.inRequest(async () => {
-      await participationsOf(EXPO, "user:ada");
+      await participationsOf(LEAGUE, "user:ada");
       await assertRejects(() =>
         withSession(async () => {
-          await fixture.expo
-            .scope(EXPO)
-            .updateOne("participant", id, { status: "active" });
+          await fixture.league
+            .scope(LEAGUE)
+            .updateOne("player", id, { status: "active" });
           throw new Error("rolled back");
         }),
       );
       assertEquals(
-        statusOf(await participationsOf(EXPO, "user:ada")),
+        statusOf(await participationsOf(LEAGUE, "user:ada")),
         "pending",
       );
     });

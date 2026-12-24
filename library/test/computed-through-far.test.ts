@@ -26,69 +26,65 @@ import {
   markFar,
 } from "../src/computed-marks.ts";
 
-const EXPO = "exposition:expoaaaaa01";
-const OTHER = "exposition:expobbbbb02";
+const LEAGUE = "league:leagaaaaa01";
+const OTHER = "league:leagbbbbb02";
 
-const ParticipantStatus = v.picklist(["active", "pending", "withdrawn"]);
+const PlayerStatus = v.picklist(["active", "pending", "withdrawn"]);
 
-const Participant = defineType({
-  schema: v.object({ name: v.string(), status: ParticipantStatus }),
+const Player = defineType({
+  schema: v.object({ name: v.string(), status: PlayerStatus }),
 });
 
 const Badge = defineType({
   schema: v.object({
-    participantId: withIndex(refId("participant"), { unique: true }),
+    playerId: withIndex(refId("player"), { unique: true }),
     label: v.optional(v.string()),
   }),
   computed: {
-    activeParticipantCount: from("badge", {
+    activePlayerCount: from("badge", {
       _id: dbId("badge"),
-      participantId: refId("participant"),
+      playerId: refId("player"),
     })
       .by((badge) => badge._id)
-      .through(
-        "participant",
-        { status: ParticipantStatus },
-        (badge) => badge.participantId,
-      )
-      .where((participant) => [participant.status, "active"])
+      .through("player", { status: PlayerStatus }, (badge) => badge.playerId)
+      .where((player) => [player.status, "active"])
       .count(),
   },
 });
 
-const ScannerStatus = v.picklist(["online", "offline"]);
+const GateStatus = v.picklist(["online", "offline"]);
 
-const Scanner = defineType({
-  schema: v.object({ status: ScannerStatus }),
+const Gate = defineType({
+  schema: v.object({ status: GateStatus }),
 });
 
 const Kiosk = defineType({
   schema: v.object({
-    scannerId: withIndex(refId("scanner")),
+    gateId: withIndex(refId("gate")),
     enabled: v.boolean(),
   }),
   computed: {
-    onlineScanners: from("kiosk", {
+    onlineGates: from("kiosk", {
       _id: dbId("kiosk"),
-      scannerId: refId("scanner"),
+      gateId: refId("gate"),
       enabled: v.boolean(),
     })
       .by((kiosk) => kiosk._id)
       .where((kiosk) => [kiosk.enabled, true])
       .sameScope()
-      .through("scanner", { status: ScannerStatus }, (kiosk) => kiosk.scannerId)
-      .where((scanner) => [scanner.status, "online"])
+      .through("gate", { status: GateStatus }, (kiosk) => kiosk.gateId)
+      .where((gate) => [gate.status, "online"])
       .count(),
   },
 });
 
 const scopedSchemas = {
   scopedMultiCollections: {
-    "+expositions": {
-      scope: refId("exposition"),
-      types: { participant: Participant, badge: Badge, kiosk: Kiosk },
+    "+leagues": {
+      scope: refId("league"),
+      types: { player: Player, badge: Badge, kiosk: Kiosk },
     },
-    "+scans": { scope: refId("exposition"), types: { scanner: Scanner } },
+    "+gates": { scope: refId("league"), types: { gate: Gate } },
   },
 };
 
@@ -147,7 +143,7 @@ function crossScopeSchemas(global: boolean) {
     collections: { companies: Company },
     scopedMultiCollections: {
       "+events": {
-        scope: refId("exposition"),
+        scope: refId("league"),
         types: { ticket: ticketType(global) },
       },
     },
@@ -197,22 +193,22 @@ async function revisionIn(
 async function openScoped(db: Db, options: ComputedRegistrationOptions = {}) {
   const topology = computedTopology(scopedSchemas);
   registerComputed(db, topology, options);
-  const expositions = await scopedMultiCollection(db, "+expositions", {
+  const leagues = await scopedMultiCollection(db, "+leagues", {
     schemaManagement: "auto",
-    scope: refId("exposition"),
-    types: scopedSchemas.scopedMultiCollections["+expositions"].types,
+    scope: refId("league"),
+    types: scopedSchemas.scopedMultiCollections["+leagues"].types,
   });
-  const scans = await scopedMultiCollection(db, "+scans", {
+  const gates = await scopedMultiCollection(db, "+gates", {
     schemaManagement: "auto",
-    scope: refId("exposition"),
-    types: scopedSchemas.scopedMultiCollections["+scans"].types,
+    scope: refId("league"),
+    types: scopedSchemas.scopedMultiCollections["+gates"].types,
   });
   return {
     topology,
-    expositions,
-    view: expositions.scope(EXPO),
-    other: expositions.scope(OTHER),
-    scans: scans.scope(EXPO),
+    leagues,
+    view: leagues.scope(LEAGUE),
+    other: leagues.scope(OTHER),
+    gates: gates.scope(LEAGUE),
   };
 }
 
@@ -233,37 +229,28 @@ async function expectNoDrift(db: Db, topology: ComputedTopology) {
 
 async function badgeWorld(db: Db) {
   const world = await openScoped(db);
-  const participant = await world.view.insertOne("participant", {
+  const player = await world.view.insertOne("player", {
     name: "Ada",
     status: "active",
   });
   const badge = await world.view.insertOne("badge", {
-    participantId: participant,
+    playerId: player,
   });
-  return { ...world, participant, badge };
+  return { ...world, player, badge };
 }
 
 test("computed through far: a status change on the far document is exact at commit, with no mark", async (t) => {
   await withDatabase(t.name, async (db) => {
-    const { topology, view, participant, badge } = await badgeWorld(db);
-    assertEquals(
-      await valueIn(db, "+expositions", badge, "activeParticipantCount"),
-      1,
-    );
+    const { topology, view, player, badge } = await badgeWorld(db);
+    assertEquals(await valueIn(db, "+leagues", badge, "activePlayerCount"), 1);
     assertEquals(await markIds(db), []);
 
-    await view.updateOne("participant", participant, { status: "withdrawn" });
-    assertEquals(
-      await valueIn(db, "+expositions", badge, "activeParticipantCount"),
-      0,
-    );
+    await view.updateOne("player", player, { status: "withdrawn" });
+    assertEquals(await valueIn(db, "+leagues", badge, "activePlayerCount"), 0);
     assertEquals(await markIds(db), []);
 
-    await view.updateOne("participant", participant, { status: "active" });
-    assertEquals(
-      await valueIn(db, "+expositions", badge, "activeParticipantCount"),
-      1,
-    );
+    await view.updateOne("player", player, { status: "active" });
+    assertEquals(await valueIn(db, "+leagues", badge, "activePlayerCount"), 1);
     assertEquals(await markIds(db), []);
     await expectNoDrift(db, topology);
   });
@@ -271,10 +258,10 @@ test("computed through far: a status change on the far document is exact at comm
 
 test("computed through far: a far update that touches nothing the value reads recomputes nobody", async (t) => {
   await withDatabase(t.name, async (db) => {
-    const { view, participant, badge } = await badgeWorld(db);
-    const revision = await revisionIn(db, "+expositions", badge);
-    await view.updateOne("participant", participant, { name: "Ada L." });
-    assertEquals(await revisionIn(db, "+expositions", badge), revision);
+    const { view, player, badge } = await badgeWorld(db);
+    const revision = await revisionIn(db, "+leagues", badge);
+    await view.updateOne("player", player, { name: "Ada L." });
+    assertEquals(await revisionIn(db, "+leagues", badge), revision);
     assertEquals(await markIds(db), []);
   });
 });
@@ -282,25 +269,19 @@ test("computed through far: a far update that touches nothing the value reads re
 test("computed through far: moving the near link is recomputed in the writing transaction", async (t) => {
   await withDatabase(t.name, async (db) => {
     const { topology, view } = await openScoped(db);
-    const active = await view.insertOne("participant", {
+    const active = await view.insertOne("player", {
       name: "Ada",
       status: "active",
     });
-    const pending = await view.insertOne("participant", {
+    const pending = await view.insertOne("player", {
       name: "Bob",
       status: "pending",
     });
-    const badge = await view.insertOne("badge", { participantId: pending });
-    assertEquals(
-      await valueIn(db, "+expositions", badge, "activeParticipantCount"),
-      0,
-    );
+    const badge = await view.insertOne("badge", { playerId: pending });
+    assertEquals(await valueIn(db, "+leagues", badge, "activePlayerCount"), 0);
 
-    await view.updateOne("badge", badge, { participantId: active });
-    assertEquals(
-      await valueIn(db, "+expositions", badge, "activeParticipantCount"),
-      1,
-    );
+    await view.updateOne("badge", badge, { playerId: active });
+    assertEquals(await valueIn(db, "+leagues", badge, "activePlayerCount"), 1);
     assertEquals(await markIds(db), []);
     await expectNoDrift(db, topology);
   });
@@ -440,24 +421,24 @@ test("computed through far: the limit bounds the subjects of every far document 
 
 test("computed through far: with sameScope, a far change recomputes its own scope at commit and never touches another scope", async (t) => {
   await withDatabase(t.name, async (db) => {
-    const { topology, view, other, scans } = await openScoped(db);
-    const scanner = await scans.insertOne("scanner", { status: "offline" });
+    const { topology, view, other, gates } = await openScoped(db);
+    const gate = await gates.insertOne("gate", { status: "offline" });
     const here = await view.insertOne("kiosk", {
-      scannerId: scanner,
+      gateId: gate,
       enabled: true,
     });
     const there = await other.insertOne("kiosk", {
-      scannerId: scanner,
+      gateId: gate,
       enabled: true,
     });
-    const thereRevision = await revisionIn(db, "+expositions", there);
+    const thereRevision = await revisionIn(db, "+leagues", there);
 
-    await scans.updateOne("scanner", scanner, { status: "online" });
+    await gates.updateOne("gate", gate, { status: "online" });
     assertEquals(await markIds(db), []);
-    assertEquals(await valueIn(db, "+expositions", here, "onlineScanners"), 1);
-    assertEquals(await valueIn(db, "+expositions", there, "onlineScanners"), 0);
+    assertEquals(await valueIn(db, "+leagues", here, "onlineGates"), 1);
+    assertEquals(await valueIn(db, "+leagues", there, "onlineGates"), 0);
     assertEquals(
-      await revisionIn(db, "+expositions", there),
+      await revisionIn(db, "+leagues", there),
       thereRevision,
       "the kiosk of the other scope is not even read for writing",
     );
@@ -474,7 +455,7 @@ for (const global of [false, true]) {
       const companies = await collection(db, "companies", Company);
       const events = await scopedMultiCollection(db, "+events", {
         schemaManagement: "auto",
-        scope: refId("exposition"),
+        scope: refId("league"),
         types: schemas.scopedMultiCollections["+events"].types,
       });
       const acme = await companies.insertOne({
@@ -482,7 +463,7 @@ for (const global of [false, true]) {
         status: "pending",
       });
       const here = await events
-        .scope(EXPO)
+        .scope(LEAGUE)
         .insertOne("ticket", { companyId: acme });
       const there = await events
         .scope(OTHER)
@@ -507,17 +488,16 @@ for (const global of [false, true]) {
 
 test("computed through far: a far change rolled back with its transaction leaves neither a mark nor a value", async (t) => {
   await withDatabase(t.name, async (db) => {
-    const { topology, expositions, view, participant, badge } =
-      await badgeWorld(db);
-    const revision = await revisionIn(db, "+expositions", badge);
+    const { topology, leagues, view, player, badge } = await badgeWorld(db);
+    const revision = await revisionIn(db, "+leagues", badge);
 
     await assertRejects(() =>
-      expositions.withSession(async () => {
-        await view.updateOne("participant", participant, {
+      leagues.withSession(async () => {
+        await view.updateOne("player", player, {
           status: "withdrawn",
         });
         assertEquals(
-          await valueIn(db, "+expositions", badge, "activeParticipantCount"),
+          await valueIn(db, "+leagues", badge, "activePlayerCount"),
           1,
           "outside the transaction the recomputed value is not visible yet",
         );
@@ -525,11 +505,8 @@ test("computed through far: a far change rolled back with its transaction leaves
       }),
     );
     assertEquals(await markIds(db), []);
-    assertEquals(
-      await valueIn(db, "+expositions", badge, "activeParticipantCount"),
-      1,
-    );
-    assertEquals(await revisionIn(db, "+expositions", badge), revision);
+    assertEquals(await valueIn(db, "+leagues", badge, "activePlayerCount"), 1);
+    assertEquals(await revisionIn(db, "+leagues", badge), revision);
     await expectNoDrift(db, topology);
   });
 });
@@ -585,21 +562,15 @@ test("computed through far: in best-effort mode a far write without a transactio
 
 test("computed through far: a far mark left behind, stale or renewed, drains to the value already written at commit", async (t) => {
   await withDatabase(t.name, async (db) => {
-    const { topology, view, participant, badge } = await badgeWorld(db);
-    const field = topology.field("badge", "activeParticipantCount");
-    await markFar(db, field, participant, EXPO, "left behind by an old node");
-    await view.updateOne("participant", participant, { status: "withdrawn" });
-    assertEquals(
-      await valueIn(db, "+expositions", badge, "activeParticipantCount"),
-      0,
-    );
-    await markFar(db, field, participant, EXPO, "renewed concurrently");
+    const { topology, view, player, badge } = await badgeWorld(db);
+    const field = topology.field("badge", "activePlayerCount");
+    await markFar(db, field, player, LEAGUE, "left behind by an old node");
+    await view.updateOne("player", player, { status: "withdrawn" });
+    assertEquals(await valueIn(db, "+leagues", badge, "activePlayerCount"), 0);
+    await markFar(db, field, player, LEAGUE, "renewed concurrently");
     const drained = await drainComputedPending(db, { topology });
     assertEquals(drained.remaining, 0);
-    assertEquals(
-      await valueIn(db, "+expositions", badge, "activeParticipantCount"),
-      0,
-    );
+    assertEquals(await valueIn(db, "+leagues", badge, "activePlayerCount"), 0);
     await expectNoDrift(db, topology);
   });
 });
@@ -691,56 +662,55 @@ type Skew = {
 
 const skews: readonly Skew[] = [
   {
-    name: "a new badge and a status change of its participant",
+    name: "a new badge and a status change of its player",
     world: async (db) => {
-      const { topology, expositions, view } = await openScoped(db);
-      const participant = await view.insertOne("participant", {
+      const { topology, leagues, view } = await openScoped(db);
+      const player = await view.insertOne("player", {
         name: "Ada",
         status: "pending",
       });
       return {
         topology,
-        withSession: expositions.withSession,
-        far: () =>
-          view.updateOne("participant", participant, { status: "active" }),
-        near: () => view.insertOne("badge", { participantId: participant }),
+        withSession: leagues.withSession,
+        far: () => view.updateOne("player", player, { status: "active" }),
+        near: () => view.insertOne("badge", { playerId: player }),
       };
     },
   },
   {
-    name: "a badge moved to a participant whose status changes",
+    name: "a badge moved to a player whose status changes",
     world: async (db) => {
-      const { topology, expositions, view } = await openScoped(db);
-      const first = await view.insertOne("participant", {
+      const { topology, leagues, view } = await openScoped(db);
+      const first = await view.insertOne("player", {
         name: "Ada",
         status: "active",
       });
-      const second = await view.insertOne("participant", {
+      const second = await view.insertOne("player", {
         name: "Bob",
         status: "pending",
       });
-      const badge = await view.insertOne("badge", { participantId: first });
+      const badge = await view.insertOne("badge", { playerId: first });
       return {
         topology,
-        withSession: expositions.withSession,
-        far: () => view.updateOne("participant", second, { status: "active" }),
-        near: () => view.updateOne("badge", badge, { participantId: second }),
+        withSession: leagues.withSession,
+        far: () => view.updateOne("player", second, { status: "active" }),
+        near: () => view.updateOne("badge", badge, { playerId: second }),
       };
     },
   },
   {
-    name: "a kiosk enabled while its scanner comes online",
+    name: "a kiosk enabled while its gate comes online",
     world: async (db) => {
-      const { topology, expositions, view, scans } = await openScoped(db);
-      const scanner = await scans.insertOne("scanner", { status: "offline" });
+      const { topology, leagues, view, gates } = await openScoped(db);
+      const gate = await gates.insertOne("gate", { status: "offline" });
       const kiosk = await view.insertOne("kiosk", {
-        scannerId: scanner,
+        gateId: gate,
         enabled: false,
       });
       return {
         topology,
-        withSession: expositions.withSession,
-        far: () => scans.updateOne("scanner", scanner, { status: "online" }),
+        withSession: leagues.withSession,
+        far: () => gates.updateOne("gate", gate, { status: "online" }),
         near: () => view.updateOne("kiosk", kiosk, { enabled: true }),
       };
     },
@@ -765,23 +735,23 @@ const skews: readonly Skew[] = [
     },
   },
   {
-    name: "a badge created for a participant being deleted, whose fence was never written",
+    name: "a badge created for a player being deleted, whose fence was never written",
     world: async (db) => {
-      const { topology, expositions, view } = await openScoped(db);
-      const participant = "participant:01aaaaaaaaaaaaaaaaaaaaaaaa";
+      const { topology, leagues, view } = await openScoped(db);
+      const player = "player:01aaaaaaaaaaaaaaaaaaaaaaaa";
       await db.createCollection(COMPUTED_FENCES_COLLECTION);
-      await db.collection("+expositions").insertOne({
-        _id: participant as never,
-        _type: "participant",
-        _scope: EXPO,
+      await db.collection("+leagues").insertOne({
+        _id: player as never,
+        _type: "player",
+        _scope: LEAGUE,
         name: "Ada",
         status: "active",
       });
       return {
         topology,
-        withSession: expositions.withSession,
-        far: () => view.deleteId("participant", participant),
-        near: () => view.insertOne("badge", { participantId: participant }),
+        withSession: leagues.withSession,
+        far: () => view.deleteId("player", player),
+        near: () => view.insertOne("badge", { playerId: player }),
       };
     },
   },
@@ -789,7 +759,7 @@ const skews: readonly Skew[] = [
 
 test("computed through far: fences leave no document behind", async (t) => {
   await withDatabase(t.name, async (db) => {
-    const { topology, view, participant, badge } = await badgeWorld(db);
+    const { topology, view, player, badge } = await badgeWorld(db);
     const fences = db.collection<{ _id: string }>(COMPUTED_FENCES_COLLECTION);
     assertEquals(
       (await db.listCollections({ name: COMPUTED_FENCES_COLLECTION }).toArray())
@@ -798,15 +768,12 @@ test("computed through far: fences leave no document behind", async (t) => {
       "the far insert and the badge insert both wrote fences",
     );
     assertEquals(await fences.countDocuments({}), 0);
-    await view.updateOne("participant", participant, { status: "pending" });
+    await view.updateOne("player", player, { status: "pending" });
     assertEquals(await fences.countDocuments({}), 0);
 
-    await view.deleteId("participant", participant);
+    await view.deleteId("player", player);
     assertEquals(await fences.countDocuments({}), 0);
-    assertEquals(
-      await valueIn(db, "+expositions", badge, "activeParticipantCount"),
-      0,
-    );
+    assertEquals(await valueIn(db, "+leagues", badge, "activePlayerCount"), 0);
     assertEquals(await markIds(db), []);
     await expectNoDrift(db, topology);
   });

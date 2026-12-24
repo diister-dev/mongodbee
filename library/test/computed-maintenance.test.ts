@@ -22,34 +22,34 @@ import {
 import { applyComputed, checkComputed } from "../src/computed-apply.ts";
 import { getSessionContext } from "../src/session.ts";
 
-const EXPO = "exposition:expoaaaaa01";
+const LEAGUE = "league:leagaaaaa01";
 
 const Membership = defineType({
   schema: v.object({
-    participantId: withIndex(refId("participant")),
-    organizationId: refId("expo_organization"),
+    playerId: withIndex(refId("player")),
+    clubId: refId("club"),
     status: v.picklist(["active", "removed"]),
   }),
 });
 
-const Participant = defineType({
+const Player = defineType({
   schema: v.object({ name: v.string() }),
   computed: {
-    organizationIds: from("org_membership", Membership)
-      .by((m) => m.participantId)
+    clubIds: from("club_membership", Membership)
+      .by((m) => m.playerId)
       .where((m) => [m.status, "active"])
-      .collect((m) => m.organizationId),
-    membershipCount: from("org_membership", Membership)
-      .by((m) => m.participantId)
+      .collect((m) => m.clubId),
+    membershipCount: from("club_membership", Membership)
+      .by((m) => m.playerId)
       .count(),
   },
 });
 
 const schemas = {
   scopedMultiCollections: {
-    "+expositions": {
-      scope: refId("exposition"),
-      types: { participant: Participant, org_membership: Membership },
+    "+leagues": {
+      scope: refId("league"),
+      types: { player: Player, club_membership: Membership },
     },
   },
 };
@@ -57,36 +57,36 @@ const schemas = {
 async function open(db: Db, inlineLimit?: number) {
   const topology = computedTopology(schemas);
   registerComputed(db, topology, { inlineLimit });
-  const expositions = await scopedMultiCollection(db, "+expositions", {
+  const leagues = await scopedMultiCollection(db, "+leagues", {
     schemaManagement: "auto",
-    scope: refId("exposition"),
-    types: schemas.scopedMultiCollections["+expositions"].types,
+    scope: refId("league"),
+    types: schemas.scopedMultiCollections["+leagues"].types,
   });
-  return { topology, view: expositions.scope(EXPO), raw: expositions };
+  return { topology, view: leagues.scope(LEAGUE), raw: leagues };
 }
 
-const ORGANIZATION = "expo_organization:01aaaaaaaaaaaaaaaaaaaaaaaa";
+const CLUB = "club:01aaaaaaaaaaaaaaaaaaaaaaaa";
 
 test("computed maintenance: concurrent writers on one subject all land, and the subject ends exact", async (t) => {
   await withDatabase(t.name, async (db) => {
     const { topology, view } = await open(db);
-    const participant = await view.insertOne("participant", { name: "Ada" });
+    const player = await view.insertOne("player", { name: "Ada" });
 
     await Promise.all(
       Array.from({ length: 25 }, () =>
-        view.insertOne("org_membership", {
-          participantId: participant,
-          organizationId: ORGANIZATION,
+        view.insertOne("club_membership", {
+          playerId: player,
+          clubId: CLUB,
           status: "active",
         }),
       ),
     );
 
-    const stored = (await view.getById("participant", participant)) as {
-      _computed?: { organizationIds?: string[]; membershipCount?: number };
+    const stored = (await view.getById("player", player)) as {
+      _computed?: { clubIds?: string[]; membershipCount?: number };
     };
     assertEquals(stored._computed?.membershipCount, 25);
-    assertEquals(stored._computed?.organizationIds?.length, 25);
+    assertEquals(stored._computed?.clubIds?.length, 25);
     assertEquals((await checkComputed(db, topology)).drifts, []);
   });
 });
@@ -94,35 +94,35 @@ test("computed maintenance: concurrent writers on one subject all land, and the 
 test("computed maintenance: a full apply running during writes never overwrites a newer value", async (t) => {
   await withDatabase(t.name, async (db) => {
     const { topology, view } = await open(db);
-    const participants = await view.insertMany(
-      "participant",
+    const players = await view.insertMany(
+      "player",
       Array.from({ length: 12 }, (_, index) => ({ name: `P${index}` })),
     );
     const { withSession } = getSessionContext(db.client);
 
     const writers = Array.from({ length: 40 }, (_, index) =>
       withSession(async () => {
-        await view.insertOne("org_membership", {
-          participantId: participants[index % participants.length]!,
-          organizationId: ORGANIZATION,
+        await view.insertOne("club_membership", {
+          playerId: players[index % players.length]!,
+          clubId: CLUB,
           status: index % 3 === 0 ? "removed" : "active",
         });
       }).catch(async () => {
-        await view.insertOne("org_membership", {
-          participantId: participants[index % participants.length]!,
-          organizationId: ORGANIZATION,
+        await view.insertOne("club_membership", {
+          playerId: players[index % players.length]!,
+          clubId: CLUB,
           status: index % 3 === 0 ? "removed" : "active",
         });
       }),
     );
     const appliers = [
-      applyComputed(db, topology, { subject: "participant", batchSize: 3 }),
-      applyComputed(db, topology, { subject: "participant", batchSize: 5 }),
+      applyComputed(db, topology, { subject: "player", batchSize: 3 }),
+      applyComputed(db, topology, { subject: "player", batchSize: 5 }),
     ];
     await Promise.all([...writers, ...appliers]);
 
     assertEquals((await checkComputed(db, topology)).drifts, []);
-    assertEquals(await view.countDocuments("org_membership"), 40);
+    assertEquals(await view.countDocuments("club_membership"), 40);
   });
 });
 
@@ -135,25 +135,21 @@ test("computed maintenance: a topology registered on the client covers every dat
     );
     try {
       for (const target of [db, sibling]) {
-        const expositions = await scopedMultiCollection(
-          target,
-          "+expositions",
-          {
-            schemaManagement: "auto",
-            scope: refId("exposition"),
-            types: schemas.scopedMultiCollections["+expositions"].types,
-          },
-        );
-        const view = expositions.scope(EXPO);
-        const participant = await view.insertOne("participant", {
+        const leagues = await scopedMultiCollection(target, "+leagues", {
+          schemaManagement: "auto",
+          scope: refId("league"),
+          types: schemas.scopedMultiCollections["+leagues"].types,
+        });
+        const view = leagues.scope(LEAGUE);
+        const player = await view.insertOne("player", {
           name: "Ada",
         });
-        await view.insertOne("org_membership", {
-          participantId: participant,
-          organizationId: ORGANIZATION,
+        await view.insertOne("club_membership", {
+          playerId: player,
+          clubId: CLUB,
           status: "active",
         });
-        const stored = (await view.getById("participant", participant)) as {
+        const stored = (await view.getById("player", player)) as {
           _computed?: { membershipCount?: number };
         };
         assertEquals(
@@ -164,17 +160,17 @@ test("computed maintenance: a topology registered on the client covers every dat
       }
 
       registerComputed(db, new ComputedTopology([]));
-      const plain = await scopedMultiCollection(db, "+expositions", {
+      const plain = await scopedMultiCollection(db, "+leagues", {
         schemaManagement: "auto",
-        scope: refId("exposition"),
-        types: schemas.scopedMultiCollections["+expositions"].types,
+        scope: refId("league"),
+        types: schemas.scopedMultiCollections["+leagues"].types,
       });
-      const participant = await plain
-        .scope(EXPO)
-        .insertOne("participant", { name: "Bob" });
-      const stored = (await plain
-        .scope(EXPO)
-        .getById("participant", participant)) as { _computed?: unknown };
+      const player = await plain
+        .scope(LEAGUE)
+        .insertOne("player", { name: "Bob" });
+      const stored = (await plain.scope(LEAGUE).getById("player", player)) as {
+        _computed?: unknown;
+      };
       assertEquals(
         stored._computed,
         undefined,
@@ -190,7 +186,7 @@ test("computed maintenance: a topology registered on the client covers every dat
 
 test("computed maintenance: a node that never registered the topology cannot write computed types", async (t) => {
   await withDatabase(t.name, async (db) => {
-    const unregistered = await collection(db, "people", Participant);
+    const unregistered = await collection(db, "people", Player);
     await assertRejects(
       () => unregistered.insertOne({ name: "Ada" }),
       ComputedNotRegisteredError,
@@ -201,34 +197,34 @@ test("computed maintenance: a node that never registered the topology cannot wri
 test("computed maintenance: a bulk that inserts a document then changes its subject counts it where it ends up", async (t) => {
   await withDatabase(t.name, async (db) => {
     const { topology, view, raw } = await open(db);
-    const first = await view.insertOne("participant", { name: "Ada" });
-    const second = await view.insertOne("participant", { name: "Grace" });
+    const first = await view.insertOne("player", { name: "Ada" });
+    const second = await view.insertOne("player", { name: "Grace" });
 
     await raw.collection.bulkWrite([
       {
         insertOne: {
           document: {
-            _id: "org_membership:moved",
-            _type: "org_membership",
-            _scope: EXPO,
-            participantId: first,
-            organizationId: ORGANIZATION,
+            _id: "club_membership:moved",
+            _type: "club_membership",
+            _scope: LEAGUE,
+            playerId: first,
+            clubId: CLUB,
             status: "active",
           },
         },
       },
       {
         updateOne: {
-          filter: { _id: "org_membership:moved" },
-          update: { $set: { participantId: second } },
+          filter: { _id: "club_membership:moved" },
+          update: { $set: { playerId: second } },
         },
       },
     ]);
 
     assertEquals((await checkComputed(db, topology)).drifts, []);
-    const stored = await view.getById("participant", second);
+    const stored = await view.getById("player", second);
     assertEquals(computedValues(stored._computed), {
-      organizationIds: [ORGANIZATION],
+      clubIds: [CLUB],
       membershipCount: 1,
     });
   });
@@ -239,18 +235,18 @@ test("computed maintenance: a raw bulk op builder is refused on a collection tha
     const Person = defineType({
       schema: v.object({ name: v.string() }),
       computed: {
-        membershipCount: from("org_membership", Membership)
-          .by((m) => m.participantId)
+        membershipCount: from("club_membership", Membership)
+          .by((m) => m.playerId)
           .count(),
       },
     });
     registerComputed(
       db,
       computedTopology({
-        collections: { people: Person, org_membership: Membership },
+        collections: { people: Person, club_membership: Membership },
       }),
     );
-    const memberships = await collection(db, "org_membership", Membership);
+    const memberships = await collection(db, "club_membership", Membership);
     assertThrows(
       () => memberships.collection.initializeOrderedBulkOp(),
       ComputedUnsupportedWriteError,
@@ -265,21 +261,21 @@ test("computed maintenance: a raw bulk op builder is refused on a collection tha
 test("computed maintenance: an update that touches no input of a field leaves the subject alone", async (t) => {
   await withDatabase(t.name, async (db) => {
     const { view } = await open(db);
-    const participant = await view.insertOne("participant", { name: "Ada" });
-    const membership = await view.insertOne("org_membership", {
-      participantId: participant,
-      organizationId: ORGANIZATION,
+    const player = await view.insertOne("player", { name: "Ada" });
+    const membership = await view.insertOne("club_membership", {
+      playerId: player,
+      clubId: CLUB,
       status: "active",
     });
     await db
-      .collection("+expositions")
+      .collection("+leagues")
       .updateOne(
-        { _id: participant as never },
+        { _id: player as never },
         { $set: { "_computed.membershipCount": 99 } },
       );
 
-    await view.updateOne("participant", participant, { name: "Ada Lovelace" });
-    const untouched = (await view.getById("participant", participant)) as {
+    await view.updateOne("player", player, { name: "Ada Lovelace" });
+    const untouched = (await view.getById("player", player)) as {
       _computed?: { membershipCount?: number };
     };
     assertEquals(
@@ -288,20 +284,20 @@ test("computed maintenance: an update that touches no input of a field leaves th
       "a subject's own unrelated update recomputes nothing",
     );
 
-    await view.updateOne("org_membership", membership, { status: "removed" });
-    const recomputed = (await view.getById("participant", participant)) as {
-      _computed?: { membershipCount?: number; organizationIds?: string[] };
+    await view.updateOne("club_membership", membership, { status: "removed" });
+    const recomputed = (await view.getById("player", player)) as {
+      _computed?: { membershipCount?: number; clubIds?: string[] };
     };
     assertEquals(
       computedValues(recomputed._computed),
-      { organizationIds: [], membershipCount: 99 },
+      { clubIds: [], membershipCount: 99 },
       "a status change recomputes the field filtered on status, not the unfiltered count",
     );
 
-    await view.updateOne("org_membership", membership, {
-      participantId: participant,
+    await view.updateOne("club_membership", membership, {
+      playerId: player,
     });
-    const healed = (await view.getById("participant", participant)) as {
+    const healed = (await view.getById("player", player)) as {
       _computed?: { membershipCount?: number };
     };
     assertEquals(

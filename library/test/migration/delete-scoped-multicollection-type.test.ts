@@ -21,7 +21,7 @@ import * as v from "../../src/schema.ts";
 const SCHEMAS = {
   scopedMultiCollections: {
     "+items": {
-      scope: refId("expo"),
+      scope: refId("league"),
       types: {
         keep: { _id: dbId("keep"), label: v.string() },
         drop: { _id: dbId("drop"), note: v.string() },
@@ -38,12 +38,12 @@ function buildPair() {
       b.createScopedMultiCollection("+items");
       b.scopedMultiCollection("+items")
         .type("keep")
-        .seed("expo:a", [{ label: "ka" }])
-        .seed("expo:b", [{ label: "kb" }])
+        .seed("league:a", [{ label: "ka" }])
+        .seed("league:b", [{ label: "kb" }])
         .end()
         .type("drop")
-        .seed("expo:a", [{ note: "da" }])
-        .seed("expo:b", [{ note: "db" }])
+        .seed("league:a", [{ note: "da" }])
+        .seed("league:b", [{ note: "db" }])
         .end();
       return b.compile();
     },
@@ -54,7 +54,7 @@ function buildPair() {
     schemas: {
       scopedMultiCollections: {
         "+items": {
-          scope: refId("expo"),
+          scope: refId("league"),
           types: { keep: SCHEMAS.scopedMultiCollections["+items"].types.keep },
         },
       },
@@ -94,7 +94,7 @@ test("deleteType (scoped): memory applier drops the type across all scopes, sibl
   assertEquals(kept.length, 2);
   assertEquals(
     new Set(kept.map((d) => d._scope)),
-    new Set(["expo:a", "expo:b"]),
+    new Set(["league:a", "league:b"]),
   );
 
   // Irreversible: marked on the migration, and rollback refuses up front.
@@ -136,7 +136,7 @@ test("deleteType (scoped): mongodb applier agrees with the memory semantics", as
     assertEquals(kept.length, 2);
     assertEquals(
       new Set(kept.map((d) => d._scope as string)),
-      new Set(["expo:a", "expo:b"]),
+      new Set(["league:a", "league:b"]),
     );
     assert(kept.every((d) => typeof d.label === "string"));
   });

@@ -15,26 +15,26 @@ import { scopedMultiCollection } from "../src/scoped-multi-collection.ts";
 import * as v from "../src/schema.ts";
 import { refId } from "../src/ids.ts";
 
-const EXPO_A = "exposition:expoaaaaa01";
+const LEAGUE_A = "league:leagaaaaa01";
 
 async function makeCatalog(
   db: Parameters<Parameters<typeof withDatabase>[1]>[0],
 ) {
   return await scopedMultiCollection(db, "catalog", {
     schemaManagement: "auto",
-    scope: refId("exposition"),
+    scope: refId("league"),
     types: {
-      participant: { name: v.string(), seat: v.number() },
+      player: { name: v.string(), seat: v.number() },
     },
   });
 }
 
-/** Seed participants with deterministic, lexicographically-sortable ids. */
+/** Seed players with deterministic, lexicographically-sortable ids. */
 async function seedDeterministic(view: any, count: number): Promise<string[]> {
   const ids: string[] = [];
   for (let i = 0; i < count; i++) {
-    const id = `participant:p${String(i).padStart(2, "0")}`;
-    await view.insertOne("participant", { _id: id, name: `P${i}`, seat: i });
+    const id = `player:p${String(i).padStart(2, "0")}`;
+    await view.insertOne("player", { _id: id, name: `P${i}`, seat: i });
     ids.push(id);
   }
   return ids;
@@ -43,29 +43,28 @@ async function seedDeterministic(view: any, count: number): Promise<string[]> {
 test("paginate: afterId anchoring a now-DELETED doc throws (naming id + scope)", async () => {
   await withDatabase("smc2-pag-anchor-deleted-after", async (db) => {
     const catalog = await makeCatalog(db);
-    const view = catalog.scope(EXPO_A);
+    const view = catalog.scope(LEAGUE_A);
     const ids = await seedDeterministic(view, 10);
 
     // Page 1, then delete its last row — the id a naive caller would page after.
-    const p1 = await view.paginate("participant", undefined, { limit: 5 });
+    const p1 = await view.paginate("player", undefined, { limit: 5 });
     const anchor = p1.data[p1.data.length - 1]._id as string;
-    const removed = await view.deleteId("participant", anchor);
+    const removed = await view.deleteId("player", anchor);
     assertEquals(removed, 1);
 
     // Paging after the vanished anchor must fail loud rather than silently
     // restart at page 1 with a bogus position.
     const err = await assertRejects(
-      () =>
-        view.paginate("participant", undefined, { limit: 5, afterId: anchor }),
+      () => view.paginate("player", undefined, { limit: 5, afterId: anchor }),
       Error,
     );
     assert(err.message.includes(anchor), "error names the missing id");
-    assert(err.message.includes(EXPO_A), "error names the scope");
+    assert(err.message.includes(LEAGUE_A), "error names the scope");
 
     // Sanity: after the delete there are 9 docs and page 1 is unaffected.
     assertEquals(ids.length, 10);
     assertEquals(
-      (await view.paginate("participant", undefined, { limit: 100 })).total,
+      (await view.paginate("player", undefined, { limit: 100 })).total,
       9,
     );
   });
@@ -74,31 +73,30 @@ test("paginate: afterId anchoring a now-DELETED doc throws (naming id + scope)",
 test("paginate: beforeId anchoring a now-DELETED doc throws (naming id + scope)", async () => {
   await withDatabase("smc2-pag-anchor-deleted-before", async (db) => {
     const catalog = await makeCatalog(db);
-    const view = catalog.scope(EXPO_A);
+    const view = catalog.scope(LEAGUE_A);
     await seedDeterministic(view, 10);
 
-    const anchor = "participant:p05";
-    assertEquals(await view.deleteId("participant", anchor), 1);
+    const anchor = "player:p05";
+    assertEquals(await view.deleteId("player", anchor), 1);
 
     const err = await assertRejects(
-      () =>
-        view.paginate("participant", undefined, { limit: 5, beforeId: anchor }),
+      () => view.paginate("player", undefined, { limit: 5, beforeId: anchor }),
       Error,
     );
     assert(err.message.includes(anchor));
-    assert(err.message.includes(EXPO_A));
+    assert(err.message.includes(LEAGUE_A));
   });
 });
 
 test("paginate: beforeId + peek — hasMore reflects rows still before the page, extra row dropped", async () => {
   await withDatabase("smc2-pag-before-peek", async (db) => {
     const catalog = await makeCatalog(db);
-    const view = catalog.scope(EXPO_A);
+    const view = catalog.scope(LEAGUE_A);
     const ids = await seedDeterministic(view, 30); // p00..p29, _id-asc order
 
     // Anchor at p20 → the page BEFORE it (limit 10) is p10..p19, and there ARE
     // rows (p00..p09) still further back, so peek must report hasMore = true.
-    const back = await view.paginate("participant", undefined, {
+    const back = await view.paginate("player", undefined, {
       limit: 10,
       beforeId: ids[20],
       peek: true,
@@ -112,7 +110,7 @@ test("paginate: beforeId + peek — hasMore reflects rows still before the page,
 
     // Anchor near the start: the page before p08 (limit 10) is p00..p07 — only
     // 8 rows, nothing further back → hasMore = false, page not padded.
-    const start = await view.paginate("participant", undefined, {
+    const start = await view.paginate("player", undefined, {
       limit: 10,
       beforeId: ids[8],
       peek: true,
@@ -128,10 +126,10 @@ test("paginate: beforeId + peek — hasMore reflects rows still before the page,
 test("paginate: beforeId + skipTotal — forward-ordered page, total/position omitted", async () => {
   await withDatabase("smc2-pag-before-skiptotal", async (db) => {
     const catalog = await makeCatalog(db);
-    const view = catalog.scope(EXPO_A);
+    const view = catalog.scope(LEAGUE_A);
     const ids = await seedDeterministic(view, 30);
 
-    const back = await view.paginate("participant", undefined, {
+    const back = await view.paginate("player", undefined, {
       limit: 10,
       beforeId: ids[20],
       skipTotal: true,

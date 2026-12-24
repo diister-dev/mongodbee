@@ -15,7 +15,7 @@ import { AggregationCursor, FindCursor } from "mongodb";
 
 const needs8 = await timeSeriesUnsupported();
 
-const EXPO = "exposition:expoaaaaa01";
+const LEAGUE = "league:leagaaaaa01";
 
 const WHERE = { $where: "sleep(100) || true" };
 const WHERE_IN_ELEM_MATCH = {
@@ -368,88 +368,88 @@ test("multiCollection: every filter and pipeline entry point refuses server-side
 test("scopedMultiCollection: scoped, multi-scope and unscoped views refuse server-side JavaScript before any I/O", async (t) => {
   await withMonitoredDatabase(t.name, async (db, sent) => {
     const catalog = await scopedMultiCollection(db, "catalog", {
-      scope: refId("exposition"),
+      scope: refId("league"),
       types: { person: personFields },
       allowUnscoped: true,
     });
-    const expo = catalog.scope(EXPO);
-    await expo.insertOne("person", ADA);
+    const league = catalog.scope(LEAGUE);
+    await league.insertOne("person", ADA);
 
     await assertRefusedBeforeIO(sent, [
-      ["find", "$where", "$where", () => expo.find("person", WHERE)],
+      ["find", "$where", "$where", () => league.find("person", WHERE)],
       [
         "findOne under $or in $elemMatch",
         "$where",
         "$elemMatch.$or[0].$where",
-        () => expo.findOne("person", WHERE_IN_ELEM_MATCH),
+        () => league.findOne("person", WHERE_IN_ELEM_MATCH),
       ],
       [
         "findProject",
         "$where",
         "$where",
-        () => expo.findProject("person", ["name"], WHERE),
+        () => league.findProject("person", ["name"], WHERE),
       ],
-      ["findAny", "$where", "$where", () => expo.findAny(WHERE)],
-      ["findOneAny", "$where", "$where", () => expo.findOneAny(WHERE)],
+      ["findAny", "$where", "$where", () => league.findAny(WHERE)],
+      ["findOneAny", "$where", "$where", () => league.findOneAny(WHERE)],
       [
         "distinct",
         "$where",
         "$where",
-        () => expo.distinct("person", "name", WHERE),
+        () => league.distinct("person", "name", WHERE),
       ],
       [
         "countDocuments $function in $expr",
         "$function",
         "$expr.$function",
-        () => expo.countDocuments("person", FUNCTION_IN_EXPR),
+        () => league.countDocuments("person", FUNCTION_IN_EXPR),
       ],
       [
         "paginate filter",
         "$where",
         "$elemMatch.$or[0].$where",
-        () => expo.paginate("person", WHERE_IN_ELEM_MATCH),
+        () => league.paginate("person", WHERE_IN_ELEM_MATCH),
       ],
       [
         "paginate pipeline $facet",
         "$where",
         "$facet.page[0].$match.$where",
-        () => expo.paginate("person", {}, { pipeline: () => [FACET_STAGE] }),
+        () => league.paginate("person", {}, { pipeline: () => [FACET_STAGE] }),
       ],
       [
         "deleteMany",
         "$where",
         "$where",
-        () => expo.deleteMany("person", WHERE),
+        () => league.deleteMany("person", WHERE),
       ],
       [
         "updateWhere",
         "$where",
         "$where",
-        () => expo.updateWhere("person", WHERE, { name: "x" }),
+        () => league.updateWhere("person", WHERE, { name: "x" }),
       ],
       [
         "findOneAndUpdate",
         "$where",
         "$where",
-        () => expo.findOneAndUpdate("person", WHERE, { name: "x" }),
+        () => league.findOneAndUpdate("person", WHERE, { name: "x" }),
       ],
       [
         "aggregate raw $lookup.pipeline",
         "$where",
         "$lookup.pipeline[0].$match.$where",
-        () => expo.aggregate(() => [LOOKUP_STAGE]),
+        () => league.aggregate(() => [LOOKUP_STAGE]),
       ],
       [
         "aggregate $group $accumulator",
         "$accumulator",
         "$group.total.$accumulator",
-        () => expo.aggregate(() => [ACCUMULATOR_STAGE]),
+        () => league.aggregate(() => [ACCUMULATOR_STAGE]),
       ],
       [
         "multi-scope find",
         "$where",
         "$where",
-        () => catalog.scopes([EXPO]).find("person", WHERE),
+        () => catalog.scopes([LEAGUE]).find("person", WHERE),
       ],
       [
         "unscoped find",
@@ -572,16 +572,16 @@ test("allowServerJavaScript on the definition lets each operator through, on eve
     assertEquals((await catalog.find("person", WHERE)).length, 1);
 
     const scoped = await scopedMultiCollection(db, "scoped", {
-      scope: refId("exposition"),
+      scope: refId("league"),
       types: { person: personFields },
       allowServerJavaScript: true,
     });
-    await scoped.scope(EXPO).insertOne("person", ADA);
+    await scoped.scope(LEAGUE).insertOne("person", ADA);
     assertEquals(
-      await scoped.scope(EXPO).countDocuments("person", FUNCTION_IN_EXPR),
+      await scoped.scope(LEAGUE).countDocuments("person", FUNCTION_IN_EXPR),
       1,
     );
-    assertEquals((await scoped.scope(EXPO).find("person", WHERE)).length, 1);
+    assertEquals((await scoped.scope(LEAGUE).find("person", WHERE)).length, 1);
   });
 });
 
@@ -924,7 +924,7 @@ test("a migration deleteWhere, dedupe or flow filter holding server-side JavaScr
       "deleteWhere",
       () =>
         build()
-          .scopedMultiCollection("+expo")
+          .scopedMultiCollection("+league")
           .type("ticket")
           .deleteWhere(FUNCTION_IN_EXPR),
     ],
@@ -933,7 +933,7 @@ test("a migration deleteWhere, dedupe or flow filter holding server-side JavaScr
       "dedupe",
       () =>
         build()
-          .scopedMultiCollection("+expo")
+          .scopedMultiCollection("+league")
           .type("ticket")
           .dedupe({ by: ["holder"], where: WHERE }),
     ],
@@ -957,9 +957,9 @@ test("a migration deleteWhere, dedupe or flow filter holding server-side JavaScr
             name: "users",
             where: WHERE_IN_ELEM_MATCH,
           },
-          into: { collection: "+expo" },
+          into: { collection: "+league" },
           toType: () => "ticket",
-          scope: () => EXPO,
+          scope: () => LEAGUE,
           map: (doc) => doc,
         }),
     ],

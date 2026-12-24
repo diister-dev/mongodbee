@@ -27,27 +27,25 @@ const USERS = {
   firstname: personal(v.pipe(v.string(), v.minLength(2)), { role: "direct" }),
 };
 
-const EXPO = "exposition:01j5zk0a1b2c3d4e5f6g7h8j9k";
-const OTHER = "exposition:01j5zk0a1b2c3d4e5f6g7h8j9m";
+const LEAGUE = "league:01j5zk0a1b2c3d4e5f6g7h8j9k";
+const OTHER = "league:01j5zk0a1b2c3d4e5f6g7h8j9m";
 const USER = "user:01j5zk3v8n2q4x6y8z0b1c3d5e";
 
 const SCOPED = birth({
   collections: { "+users": USERS },
   scopedMultiCollections: {
-    "+expo": {
-      scope: refId("exposition"),
+    "+league": {
+      scope: refId("league"),
       types: {
-        information: { _id: refId("exposition"), title: v.string() },
-        participant: {
-          _id: personId("participant", { of: ["user"] }),
+        overview: { _id: refId("league"), title: v.string() },
+        player: {
+          _id: personId("player", { of: ["user"] }),
           userId: refId("user"),
         },
         scan: {
           _id: dbId("scan"),
-          participantId: refId("participant"),
-          sourceId: v.optional(
-            withIndex(refId("participant"), { global: true }),
-          ),
+          playerId: refId("player"),
+          sourceId: v.optional(withIndex(refId("player"), { global: true })),
         },
       },
     },
@@ -55,30 +53,30 @@ const SCOPED = birth({
 });
 
 function scopedAnchors(scanScope: string, sourceScope?: string) {
-  const participant = (scope: string, id: string) => ({
+  const player = (scope: string, id: string) => ({
     _id: id,
-    _type: "participant",
+    _type: "player",
     _scope: scope,
     userId: USER,
   });
   return {
     collections: { "+users": [{ _id: USER, firstname: "Ada" }] },
     scopedMultiCollections: {
-      "+expo": [
-        { _id: EXPO, _type: "information", _scope: EXPO, title: "A" },
-        { _id: OTHER, _type: "information", _scope: OTHER, title: "B" },
-        participant(EXPO, "participant:01j5zk9a1b2c3d4e5f6g7h8j01"),
-        participant(OTHER, "participant:01j5zk9a1b2c3d4e5f6g7h8j02"),
+      "+league": [
+        { _id: LEAGUE, _type: "overview", _scope: LEAGUE, title: "A" },
+        { _id: OTHER, _type: "overview", _scope: OTHER, title: "B" },
+        player(LEAGUE, "player:01j5zk9a1b2c3d4e5f6g7h8j01"),
+        player(OTHER, "player:01j5zk9a1b2c3d4e5f6g7h8j02"),
         {
           _id: "scan:01j5zk9a1b2c3d4e5f6g7h8j03",
           _type: "scan",
           _scope: scanScope,
-          participantId: "participant:01j5zk9a1b2c3d4e5f6g7h8j01",
+          playerId: "player:01j5zk9a1b2c3d4e5f6g7h8j01",
           ...(sourceScope !== undefined && {
             sourceId:
-              sourceScope === EXPO
-                ? "participant:01j5zk9a1b2c3d4e5f6g7h8j01"
-                : "participant:01j5zk9a1b2c3d4e5f6g7h8j02",
+              sourceScope === LEAGUE
+                ? "player:01j5zk9a1b2c3d4e5f6g7h8j01"
+                : "player:01j5zk9a1b2c3d4e5f6g7h8j02",
           }),
         },
       ],
@@ -100,7 +98,7 @@ test("seed-at 1: the oracle reports a scoped reference into another scope", asyn
   );
   assertEquals(
     cross.map((x) => [x.target, x.count]),
-    [["scopedMultiCollections/+expo/scan", 1]],
+    [["scopedMultiCollections/+league/scan", 1]],
   );
   assert(!report.ok);
 });
@@ -111,7 +109,7 @@ test("seed-at 1: a reference whose index spans scopes may cross them", async () 
     scenario: {
       name: "global-index",
       birth: SCOPED.id,
-      anchors: scopedAnchors(EXPO, OTHER),
+      anchors: scopedAnchors(LEAGUE, OTHER),
     },
   });
   assertEquals(report.violations, []);
@@ -120,10 +118,10 @@ test("seed-at 1: a reference whose index spans scopes may cross them", async () 
 const MODELS = birth({
   collections: {
     "+users": USERS,
-    expositions: { _id: refId("exposition"), name: v.string() },
+    leagues: { _id: refId("league"), name: v.string() },
   },
   multiModels: {
-    exposition: {
+    league: {
       badge: { _id: dbId("badge"), owner: refId("user") },
       scan: { _id: dbId("scan"), badgeId: refId("badge") },
     },
@@ -139,14 +137,14 @@ test("seed-at 1: the oracle reports a multi-model reference into another instanc
       anchors: {
         collections: {
           "+users": [{ _id: USER, firstname: "Ada" }],
-          expositions: [
-            { _id: EXPO, name: "A" },
+          leagues: [
+            { _id: LEAGUE, name: "A" },
             { _id: OTHER, name: "B" },
           ],
         },
         multiModels: {
-          [EXPO]: {
-            modelType: "exposition",
+          [LEAGUE]: {
+            modelType: "league",
             content: [
               {
                 _id: "badge:01j5zk9a1b2c3d4e5f6g7h8j01",
@@ -156,7 +154,7 @@ test("seed-at 1: the oracle reports a multi-model reference into another instanc
             ],
           },
           [OTHER]: {
-            modelType: "exposition",
+            modelType: "league",
             content: [
               {
                 _id: "scan:01j5zk9a1b2c3d4e5f6g7h8j02",
@@ -171,7 +169,7 @@ test("seed-at 1: the oracle reports a multi-model reference into another instanc
   });
   assertEquals(
     report.violations.map((x) => [x.kind, x.target]),
-    [["cross_scope_reference", "multiModels/exposition/scan"]],
+    [["cross_scope_reference", "multiModels/league/scan"]],
   );
 });
 
@@ -184,15 +182,15 @@ test("seed-at 1: world.pick stays in the current scope unless asked to cross", a
       birth: SCOPED.id,
       shape: {
         "+users": 4,
-        information: 3,
-        participant: { per: "scope", count: 3 },
+        overview: 3,
+        player: { per: "scope", count: 3 },
         scan: { per: "scope", count: 4 },
       },
       rules: {
         scan: {
-          participantId: ({ pick }) => pick("participant")!._id,
+          playerId: ({ pick }) => pick("player")!._id,
           sourceId: ({ pick, scope }) => {
-            const other = pick("participant", (p) => p._scope !== scope, {
+            const other = pick("player", (p) => p._scope !== scope, {
               acrossScopes: true,
             });
             crossed.push(other !== undefined);
@@ -203,12 +201,12 @@ test("seed-at 1: world.pick stays in the current scope unless asked to cross", a
     },
   });
   assert(report.ok, JSON.stringify(report.violations));
-  const docs = state.scopedMultiCollections["+expo"].content;
+  const docs = state.scopedMultiCollections["+league"].content;
   const scopeOf = new Map(
-    docs.filter((d) => d._type === "participant").map((p) => [p._id, p._scope]),
+    docs.filter((d) => d._type === "player").map((p) => [p._id, p._scope]),
   );
   for (const scan of docs.filter((d) => d._type === "scan")) {
-    assertEquals(scopeOf.get(scan.participantId), scan._scope);
+    assertEquals(scopeOf.get(scan.playerId), scan._scope);
   }
   assert(crossed.length > 0 && crossed.every(Boolean));
 });
@@ -310,16 +308,16 @@ test("seed-at 2: a rule on the per path must return the parent's id", async () =
 const SIBLINGS = birth({
   collections: {
     "+users": USERS,
-    expositions: { _id: refId("exposition"), name: v.string() },
-    participants: {
-      _id: personId("participant", { of: ["user"] }),
+    leagues: { _id: refId("league"), name: v.string() },
+    players: {
+      _id: personId("player", { of: ["user"] }),
       userId: refId("user"),
-      expositionId: refId("exposition"),
+      leagueId: refId("league"),
     },
     scans: {
-      _id: personal(dbId("scan"), { of: "participant" }),
-      participantId: refId("participant"),
-      expositionId: refId("exposition"),
+      _id: personal(dbId("scan"), { of: "player" }),
+      playerId: refId("player"),
+      leagueId: refId("league"),
     },
   },
 });
@@ -332,18 +330,18 @@ test("seed-at 2: a per child inherits the parent's reference to the same space",
       birth: SIBLINGS.id,
       shape: {
         "+users": 3,
-        expositions: 4,
-        participants: 6,
-        scans: { per: "participants", count: 3 },
+        leagues: 4,
+        players: 6,
+        scans: { per: "players", count: 3 },
       },
     },
   });
   assert(report.ok, JSON.stringify(report.violations));
   const byId = new Map(
-    state.collections.participants.content.map((p) => [p._id, p]),
+    state.collections.players.content.map((p) => [p._id, p]),
   );
   for (const scan of state.collections.scans.content) {
-    assertEquals(scan.expositionId, byId.get(scan.participantId)!.expositionId);
+    assertEquals(scan.leagueId, byId.get(scan.playerId)!.leagueId);
   }
 });
 
@@ -401,27 +399,27 @@ test("seed-at 5: a deferred finalize of the scope singleton sees the documents g
       birth: SCOPED.id,
       shape: {
         "+users": 3,
-        information: 2,
-        participant: { per: "scope", count: 2 },
+        overview: 2,
+        player: { per: "scope", count: 2 },
       },
       finalize: {
-        information: {
+        overview: {
           deferred: true,
           run: ({ doc, docs }) => ({
             ...doc,
-            title: `${docs("participant").length} participants, ${docs("+users").length} users`,
+            title: `${docs("player").length} players, ${docs("+users").length} users`,
           }),
         },
       },
     },
   });
   assert(report.ok, JSON.stringify(report.violations));
-  const infos = state.scopedMultiCollections["+expo"].content.filter(
-    (d) => d._type === "information",
+  const infos = state.scopedMultiCollections["+league"].content.filter(
+    (d) => d._type === "overview",
   );
   assertEquals(
     infos.map((i) => i.title),
-    ["2 participants, 3 users", "2 participants, 3 users"],
+    ["2 players, 3 users", "2 players, 3 users"],
   );
   for (const info of infos) assertEquals(info._id, info._scope);
 });
@@ -460,8 +458,8 @@ test("seed-at 7: only named targets and what their references need are generated
   assertEquals(state.collections.scans.content.length, 2);
   assertEquals(report.onDemand, {
     "collections/+users/": 1,
-    "collections/expositions/": 1,
-    "collections/participants/": 1,
+    "collections/leagues/": 1,
+    "collections/players/": 1,
   });
   const quiet = await runScenario({
     migrations: [OWNED],
@@ -485,14 +483,14 @@ test("seed-at 7: only named targets and what their references need are generated
 test("seed-at 8: a draft reference finalize removed does not block the oracle", async () => {
   const M = birth({
     scopedMultiCollections: {
-      "+expo": {
-        scope: refId("exposition"),
+      "+league": {
+        scope: refId("league"),
         types: {
-          information: { _id: refId("exposition"), title: v.string() },
-          participant: { _id: dbId("participant"), name: v.string() },
+          overview: { _id: refId("league"), title: v.string() },
+          player: { _id: dbId("player"), name: v.string() },
           badge: {
             _id: dbId("badge"),
-            participantId: v.optional(refId("participant")),
+            playerId: v.optional(refId("player")),
           },
         },
       },
@@ -504,14 +502,14 @@ test("seed-at 8: a draft reference finalize removed does not block the oracle", 
       name: "final-docs",
       birth: M.id,
       shape: {
-        information: 2,
-        participant: 0,
+        overview: 2,
+        player: 0,
         badge: { per: "scope", count: 6 },
       },
-      rules: { badge: { participantId: () => SKIP } },
+      rules: { badge: { playerId: () => SKIP } },
       finalize: {
         badge: ({ doc }) => {
-          const { participantId: _p, ...rest } = doc;
+          const { playerId: _p, ...rest } = doc;
           return rest;
         },
       },
@@ -547,12 +545,12 @@ test("seed-at 10: finalize output with an unknown key is rejected with its path"
 const NOTIF_S1 = {
   collections: { "+users": USERS },
   scopedMultiCollections: {
-    "+expo": {
-      scope: refId("exposition"),
+    "+league": {
+      scope: refId("league"),
       types: {
-        information: { _id: refId("exposition"), title: v.string() },
-        participant: {
-          _id: personId("participant", { of: ["user"] }),
+        overview: { _id: refId("league"), title: v.string() },
+        player: {
+          _id: personId("player", { of: ["user"] }),
           userId: refId("user"),
         },
       },
@@ -564,23 +562,23 @@ const NOTIF_S2 = {
   scopedMultiCollections: {
     ...NOTIF_S1.scopedMultiCollections,
     "+notifications": {
-      scope: refId("exposition"),
+      scope: refId("league"),
       types: {
         notification: {
-          _id: personal(dbId("notification"), { of: "participant" }),
-          participantId: refId("participant"),
+          _id: personal(dbId("notification"), { of: "player" }),
+          playerId: refId("player"),
           text: v.pipe(v.string(), v.minLength(1)),
         },
       },
     },
   },
 };
-const N1 = migrationDefinition("2026_01_01_0900_NOTIF00@base", "base", {
+const N1 = migrationDefinition("2026_01_01_0900_FIRST00@base", "base", {
   parent: null,
   schemas: NOTIF_S1,
   migrate: (b) => b.compile(),
 });
-const N2 = migrationDefinition("2026_02_01_0900_NOTIF01@notif", "notif", {
+const N2 = migrationDefinition("2026_02_01_0900_SECOND0@notif", "notif", {
   parent: N1,
   schemas: NOTIF_S2,
   migrate: (b) =>
@@ -591,12 +589,12 @@ const STAGED: SeedScenario = {
   birth: N1.id,
   shape: {
     "+users": 4,
-    information: 2,
-    participant: { per: "scope", count: 3 },
+    overview: 2,
+    player: { per: "scope", count: 3 },
   },
   stages: {
     [N2.id]: {
-      shape: { notification: { per: "participant", count: 2 } },
+      shape: { notification: { per: "player", count: 2 } },
       rules: { notification: { text: ({ ordinal }) => `hello ${ordinal}` } },
     },
   },
@@ -609,16 +607,16 @@ test("seed-at 9: a stage populates a collection born after the scenario", async 
     at: N2.id,
   });
   assert(late.report.ok, JSON.stringify(late.report.violations));
-  const expo = late.state.scopedMultiCollections["+expo"].content;
-  const participants = expo.filter((d) => d._type === "participant");
-  assertEquals(participants.length, 6);
-  assertEquals(expo.filter((d) => d._type === "information").length, 2);
+  const league = late.state.scopedMultiCollections["+league"].content;
+  const players = league.filter((d) => d._type === "player");
+  assertEquals(players.length, 6);
+  assertEquals(league.filter((d) => d._type === "overview").length, 2);
   const notifications =
     late.state.scopedMultiCollections["+notifications"].content;
   assertEquals(notifications.length, 12);
-  const scopeOf = new Map(participants.map((p) => [p._id, p._scope]));
+  const scopeOf = new Map(players.map((p) => [p._id, p._scope]));
   for (const n of notifications) {
-    assertEquals(scopeOf.get(n.participantId), n._scope);
+    assertEquals(scopeOf.get(n.playerId), n._scope);
   }
   const early = await runScenario({
     migrations: [N1, N2],
@@ -628,8 +626,8 @@ test("seed-at 9: a stage populates a collection born after the scenario", async 
   assert(early.report.ok, JSON.stringify(early.report.violations));
   assertEquals(early.state.scopedMultiCollections["+notifications"], undefined);
   assertEquals(
-    early.state.scopedMultiCollections["+expo"].content.length,
-    expo.length,
+    early.state.scopedMultiCollections["+league"].content.length,
+    league.length,
   );
 });
 

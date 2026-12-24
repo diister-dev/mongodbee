@@ -15,12 +15,12 @@ import {
 import * as v from "../src/schema.ts";
 import { refId } from "../src/ids.ts";
 
-const EXPO = "exposition:expoaaaaa01";
-const OTHER = "exposition:expobbbbb02";
+const LEAGUE = "league:leagaaaaa01";
+const OTHER = "league:leagbbbbb02";
 
 const types = {
-  participant: { name: v.string() },
-  badge: { participantId: v.string(), generatedAt: v.number() },
+  player: { name: v.string() },
+  badge: { playerId: v.string(), generatedAt: v.number() },
 };
 
 async function makeCatalog(
@@ -28,35 +28,35 @@ async function makeCatalog(
 ) {
   return await scopedMultiCollection(db, "catalog", {
     schemaManagement: "auto",
-    scope: refId("exposition"),
+    scope: refId("league"),
     types,
   });
 }
 
 const badgeSortPipeline = (s: ScopedStageBuilder<typeof types>) => [
-  s.lookup("badge", "_id", "participantId", { as: "badgeDocs" }),
+  s.lookup("badge", "_id", "playerId", { as: "badgeDocs" }),
   s.addFields({ badgeDoc: { $first: "$badgeDocs" } }),
 ];
 
 /**
- * Seed 21 participants; those with `i % 3 !== 0` get a badge (14 badged,
+ * Seed 21 players; those with `i % 3 !== 0` get a badge (14 badged,
  * 7 badgeless). `generatedAt` repeats every 4 badges so the `_id` tie-breaker
  * is exercised on top of the joined sort key.
  */
 async function seed(
   catalog: any,
 ): Promise<{ ids: string[]; badgeless: Set<string> }> {
-  const view = catalog.scope(EXPO);
+  const view = catalog.scope(LEAGUE);
   const ids: string[] = [];
   const badgeless = new Set<string>();
   for (let i = 0; i < 21; i++) {
-    const id = await view.insertOne("participant", {
+    const id = await view.insertOne("player", {
       name: `P${String(i).padStart(2, "0")}`,
     });
     ids.push(id);
     if (i % 3 !== 0) {
       await view.insertOne("badge", {
-        participantId: id,
+        playerId: id,
         generatedAt: 1000 + (i % 4) * 100,
       });
     } else {
@@ -72,7 +72,7 @@ async function walkAll(view: any, sort: Record<string, 1 | -1>, limit: number) {
   const pages: { total?: number; position?: number; size: number }[] = [];
   let afterId: string | undefined = undefined;
   for (let guard = 0; guard < 1000; guard++) {
-    const page = await view.paginate("participant", undefined, {
+    const page = await view.paginate("player", undefined, {
       limit,
       sort,
       afterId,
@@ -98,7 +98,7 @@ async function walkAll(view: any, sort: Record<string, 1 | -1>, limit: number) {
  */
 async function groundTruth(view: any, dir: 1 | -1): Promise<string[]> {
   const rows = await view.aggregate((s: ScopedStageBuilder<typeof types>) => [
-    s.match("participant", {}),
+    s.match("player", {}),
     ...badgeSortPipeline(s),
     s.sort({ "badgeDoc.generatedAt": dir, _id: dir }),
   ]);
@@ -109,13 +109,13 @@ test("sortPipeline ASC: page walk == MongoDB's joined-field order, once each", a
   await withDatabase("smc-sortpipe-asc", async (db) => {
     const catalog = await makeCatalog(db);
     await seed(catalog);
-    const view = catalog.scope(EXPO);
+    const view = catalog.scope(LEAGUE);
 
     const { all } = await walkAll(view, { "badgeDoc.generatedAt": 1 }, 4);
     const walked = all.map((d) => d._id as string);
     const truth = await groundTruth(view, 1);
 
-    assertEquals(walked.length, 21, "every participant returned exactly once");
+    assertEquals(walked.length, 21, "every player returned exactly once");
     assertEquals(new Set(walked).size, 21, "no duplicates across pages");
     assertEquals(walked, truth, "walk == raw $sort on the joined field");
   });
@@ -125,7 +125,7 @@ test("sortPipeline DESC with missing joined docs: badgeless parents survive page
   await withDatabase("smc-sortpipe-desc-missing", async (db) => {
     const catalog = await makeCatalog(db);
     const { badgeless } = await seed(catalog);
-    const view = catalog.scope(EXPO);
+    const view = catalog.scope(LEAGUE);
 
     const { all } = await walkAll(view, { "badgeDoc.generatedAt": -1 }, 4);
     const walked = all.map((d) => d._id as string);
@@ -133,7 +133,7 @@ test("sortPipeline DESC with missing joined docs: badgeless parents survive page
 
     // DESC puts the null/missing sort keys LAST — precisely where a
     // query-operator cursor would silently drop them from page 2 onward.
-    assertEquals(walked.length, 21, "badgeless participants must not vanish");
+    assertEquals(walked.length, 21, "badgeless players must not vanish");
     assertEquals(new Set(walked).size, 21);
     assertEquals(walked, truth);
     const returnedBadgeless = walked.filter((id) => badgeless.has(id));
@@ -150,7 +150,7 @@ test("sortPipeline: total + position stay consistent across pages", async () => 
   await withDatabase("smc-sortpipe-position", async (db) => {
     const catalog = await makeCatalog(db);
     await seed(catalog);
-    const view = catalog.scope(EXPO);
+    const view = catalog.scope(LEAGUE);
 
     const { pages } = await walkAll(view, { "badgeDoc.generatedAt": -1 }, 4);
     let offset = 0;
@@ -167,14 +167,14 @@ test("sortPipeline: beforeId walks backward over the same order", async () => {
   await withDatabase("smc-sortpipe-before", async (db) => {
     const catalog = await makeCatalog(db);
     await seed(catalog);
-    const view = catalog.scope(EXPO);
+    const view = catalog.scope(LEAGUE);
     const sort = { "badgeDoc.generatedAt": -1 as const };
     const truth = await groundTruth(view, -1);
 
     // Anchor on the 9th doc: the backward page must be exactly the 4 docs
     // preceding it, in forward order, with the matching absolute position.
     const anchor = truth[8];
-    const page = await view.paginate("participant", undefined, {
+    const page = await view.paginate("player", undefined, {
       limit: 4,
       sort,
       beforeId: anchor,
@@ -192,17 +192,17 @@ test("sortPipeline: beforeId walks backward over the same order", async () => {
 test("sortPipeline: joined docs from another scope never feed the sort", async () => {
   await withDatabase("smc-sortpipe-scope", async (db) => {
     const catalog = await makeCatalog(db);
-    const view = catalog.scope(EXPO);
+    const view = catalog.scope(LEAGUE);
     const other = catalog.scope(OTHER);
 
-    const a = await view.insertOne("participant", { name: "A" });
-    const b = await view.insertOne("participant", { name: "B" });
-    await view.insertOne("badge", { participantId: a, generatedAt: 100 });
+    const a = await view.insertOne("player", { name: "A" });
+    const b = await view.insertOne("player", { name: "B" });
+    await view.insertOne("badge", { playerId: a, generatedAt: 100 });
     // Cross-scope badge for B with a HUGE sort value: if scope safety leaked,
     // B would sort after A. It must behave as badgeless (null → first, ASC).
-    await other.insertOne("badge", { participantId: b, generatedAt: 9999 });
+    await other.insertOne("badge", { playerId: b, generatedAt: 9999 });
 
-    const page = await view.paginate("participant", undefined, {
+    const page = await view.paginate("player", undefined, {
       limit: 10,
       sort: { "badgeDoc.generatedAt": 1 },
       sortPipeline: badgeSortPipeline,
@@ -218,11 +218,11 @@ test("sortPipeline: sort key produced by `pipeline` throws, pointing at sortPipe
   await withDatabase("smc-sortpipe-verrou", async (db) => {
     const catalog = await makeCatalog(db);
     await seed(catalog);
-    const view = catalog.scope(EXPO);
+    const view = catalog.scope(LEAGUE);
 
     await assertRejects(
       () =>
-        view.paginate("participant", undefined, {
+        view.paginate("player", undefined, {
           limit: 4,
           sort: { "badgeDoc.generatedAt": 1 },
           // Join placed in the AFTER-sort slot — the sort cannot see it.
@@ -238,16 +238,16 @@ test("sortPipeline: anchor dropped by the sort pipeline fails loud", async () =>
   await withDatabase("smc-sortpipe-dropped-anchor", async (db) => {
     const catalog = await makeCatalog(db);
     const { ids } = await seed(catalog);
-    const view = catalog.scope(EXPO);
+    const view = catalog.scope(LEAGUE);
 
     await assertRejects(
       () =>
-        view.paginate("participant", undefined, {
+        view.paginate("player", undefined, {
           limit: 4,
           sort: { "badgeDoc.generatedAt": 1 },
           afterId: ids[0], // P00 — excluded by the $match below
           sortPipeline: (s) => [
-            s.match("participant", { name: { $ne: "P00" } }),
+            s.match("player", { name: { $ne: "P00" } }),
             ...badgeSortPipeline(s),
           ],
         }),

@@ -25,23 +25,23 @@ export const users = {
   _id: personId("user"),
   login: withIndex(personal(v.string(), { role: "direct" }), { unique: true }),
 };
-export const participantV1 = { _id: personId("participant", { of: ["user"] }), userId: refId("user") };
-export const participantV2 = { ...participantV1, versionId: personal(v.string(), { role: "technical" }) };
+export const playerV1 = { _id: personId("player", { of: ["user"] }), userId: refId("user") };
+export const playerV2 = { ...playerV1, versionId: personal(v.string(), { role: "technical" }) };
 `;
 
 function migrationFile(
   id: string,
   parentFile: string | null,
-  participant: "participantV1" | "participantV2",
+  player: "playerV1" | "playerV2",
   body: string,
 ): string {
   return `
 import { migrationDefinition } from "${SRC}migration/definition.ts";
-import { users, ${participant} } from "../lib.ts";
+import { users, ${player} } from "../lib.ts";
 ${parentFile ? `import parent from "./${parentFile}";` : ""}
 export default migrationDefinition(${JSON.stringify(id)}, "step", {
   parent: ${parentFile ? "parent" : "null"},
-  schemas: { collections: { users, participants: ${participant} } },
+  schemas: { collections: { users, players: ${player} } },
   migrate: (b) => ${body},
 });
 `;
@@ -56,7 +56,7 @@ async function writeProject(dir: string, withVersion: boolean): Promise<void> {
   await writeFile(`${dir}/lib.ts`, SHARED);
   await writeFile(
     `${dir}/migrations/${BIRTH}.ts`,
-    migrationFile(BIRTH, null, "participantV1", "b.compile()"),
+    migrationFile(BIRTH, null, "playerV1", "b.compile()"),
   );
   if (withVersion) {
     await writeFile(
@@ -64,8 +64,8 @@ async function writeProject(dir: string, withVersion: boolean): Promise<void> {
       migrationFile(
         VERSION,
         `${BIRTH}.ts`,
-        "participantV2",
-        `b.collection("participants").transform({
+        "playerV2",
+        `b.collection("players").transform({
           up: (doc, ctx) => ({ ...doc, versionId: ctx.newId() }),
           down: (doc) => { const { versionId: _v, ...rest } = doc; return rest; },
         }).end().compile()`,
@@ -100,8 +100,8 @@ test({
           .collection<Raw>("users")
           .insertOne({ _id: userId, login: "alice" });
         await src
-          .collection<Raw>("participants")
-          .insertOne({ _id: `participant:${newId()}`, userId });
+          .collection<Raw>("players")
+          .insertOne({ _id: `player:${newId()}`, userId });
         await markMigrationAsAdopted(src, BIRTH, "step");
         let refused = false;
         try {
@@ -116,13 +116,13 @@ test({
           refused = true;
         }
         if (!refused) {
-          const [participant] = await client
+          const [player] = await client
             .db(target)
-            .collection("participants")
+            .collection("players")
             .find({})
             .toArray();
           assert(
-            typeof participant.versionId === "string",
+            typeof player.versionId === "string",
             "source ledger is at BIRTH, target ledger says VERSION, but VERSION never ran on the data",
           );
         }

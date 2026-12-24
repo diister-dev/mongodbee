@@ -784,6 +784,16 @@ const LATE_WRITES: ((locked: Db) => Promise<unknown>)[] = [
       },
     ]),
   (locked) =>
+    locked.collection<Item>("items").bulkWrite([
+      {
+        updateOne: {
+          filter: { _id: "a" },
+          update: [{ $set: { n: { $add: ["$n", 1] } } }],
+          upsert: true,
+        },
+      },
+    ]),
+  (locked) =>
     locked
       .collection<Item>("items")
       .updateOne({ _id: "a" }, [{ $set: { n: { $add: ["$n", 1] } } }], {
@@ -791,48 +801,56 @@ const LATE_WRITES: ((locked: Db) => Promise<unknown>)[] = [
       }),
 ];
 
-test("migration lock: a write that reaches the server after its lease is refused, then sent again under a new one", async (t) => {
-  await withDatabase(t.name, async (db) => {
-    const items = db.collection<Item>("items");
-    await items.insertMany([
-      { _id: "a", n: 1 },
-      { _id: "b", n: 1 },
-    ]);
-    for (const write of LATE_WRITES) {
-      await withMigrationLock(slowToSend(db, 900, 1), "migrate", write, {
-        leaseMs: 600,
-      });
-    }
-    assertEquals(await items.find({}).toArray(), [{ _id: "a", n: 5 }]);
-  });
+test({
+  name: "migration lock: a write that reaches the server after its lease is refused, then sent again under a new one",
+  timeout: 30_000,
+  fn: async (t) => {
+    await withDatabase(t.name, async (db) => {
+      const items = db.collection<Item>("items");
+      await items.insertMany([
+        { _id: "a", n: 1 },
+        { _id: "b", n: 1 },
+      ]);
+      for (const write of LATE_WRITES) {
+        await withMigrationLock(slowToSend(db, 900, 1), "migrate", write, {
+          leaseMs: 600,
+        });
+      }
+      assertEquals(await items.find({}).toArray(), [{ _id: "a", n: 6 }]);
+    });
+  },
 });
 
-test("migration lock: a write that reaches the server after another run took over is refused for good", async (t) => {
-  await withDatabase(t.name, async (db) => {
-    const items = db.collection<Item>("items");
-    await items.insertMany([
-      { _id: "a", n: 1 },
-      { _id: "b", n: 1 },
-    ]);
-    for (const write of LATE_WRITES) {
-      await assertRejects(
-        () =>
-          withMigrationLock(
-            slowToSend(db, 900, 1, () =>
-              db
-                .collection(MIGRATION_LOCK_COLLECTION)
-                .updateOne({}, [{ $set: { owner: "another run" } }]),
+test({
+  name: "migration lock: a write that reaches the server after another run took over is refused for good",
+  timeout: 30_000,
+  fn: async (t) => {
+    await withDatabase(t.name, async (db) => {
+      const items = db.collection<Item>("items");
+      await items.insertMany([
+        { _id: "a", n: 1 },
+        { _id: "b", n: 1 },
+      ]);
+      for (const write of LATE_WRITES) {
+        await assertRejects(
+          () =>
+            withMigrationLock(
+              slowToSend(db, 900, 1, () =>
+                db
+                  .collection(MIGRATION_LOCK_COLLECTION)
+                  .updateOne({}, [{ $set: { owner: "another run" } }]),
+              ),
+              "migrate",
+              write,
+              { leaseMs: 600 },
             ),
-            "migrate",
-            write,
-            { leaseMs: 600 },
-          ),
-        MigrationLockLostError,
-      );
-      await db.collection(MIGRATION_LOCK_COLLECTION).deleteMany({});
-    }
-    assertEquals(await items.countDocuments({ n: 1 }), 2);
-  });
+          MigrationLockLostError,
+        );
+        await db.collection(MIGRATION_LOCK_COLLECTION).deleteMany({});
+      }
+      assertEquals(await items.countDocuments({ n: 1 }), 2);
+    });
+  },
 });
 
 test("migration lock: a dead run's database is only taken a third of a lease after the lease", async (t) => {

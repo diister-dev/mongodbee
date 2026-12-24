@@ -26,7 +26,7 @@ export type ScopedMetaField = "_id" | "_type" | "_scope";
  * @example
  * ```typescript
  * import type { OmitScopedMeta } from "@diister/mongodbee/types";
- * type ParticipantInput = OmitScopedMeta<ParticipantDoc>;
+ * type ArtworkInput = OmitScopedMeta<ArtworkDoc>;
  * ```
  */
 export type OmitScopedMeta<T> = Omit<T, ScopedMetaField>;

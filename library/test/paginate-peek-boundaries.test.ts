@@ -263,10 +263,10 @@ test("peek: scoped surface across the null boundary", async (t) => {
   await withDatabase(t.name, async (db) => {
     const catalog = await scopedMultiCollection(db, "catalog", {
       schemaManagement: "auto",
-      scope: refId("exposition"),
+      scope: refId("league"),
       types: { item: { w: v.optional(v.number()) } },
     });
-    const view = catalog.scope("exposition:expoaaaaa01");
+    const view = catalog.scope("league:leagaaaaa01");
     for (const w of [undefined, undefined, 1, 1, 2, 3, undefined, 4]) {
       await view.insertOne("item", (w === undefined ? {} : { w }) as never);
     }

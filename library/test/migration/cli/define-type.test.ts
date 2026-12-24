@@ -51,8 +51,8 @@ export const schemas = {
     audit_event: AuditEvent,
   },
   scopedMultiCollections: {
-    "+expositions": {
-      scope: refId("exposition"),
+    "+leagues": {
+      scope: refId("league"),
       types: { user_role: UserRole },
     },
   },
@@ -69,7 +69,7 @@ export default migrationDefinition("2026_01_01_0000_DEFTYPE01", "initial", {
   migrate(migration) {
     migration.createCollection("users");
     migration.createCollection("audit_event");
-    migration.createScopedMultiCollection("+expositions");
+    migration.createScopedMultiCollection("+leagues");
     return migration.compile();
   },
 });
@@ -110,16 +110,16 @@ test({
         await migrateCommand({ cwd: tempDir, force: true });
         assertEquals((await getAppliedMigrationIds(db)).length, 1);
 
-        const expoIndexes = (await db.collection("+expositions").indexes()).map(
+        const leagueIndexes = (await db.collection("+leagues").indexes()).map(
           (i) => i.name,
         );
         assert(
-          expoIndexes.includes("_scope__type_user_role__idx_active_role"),
-          `missing active_role: ${expoIndexes.join(", ")}`,
+          leagueIndexes.includes("_scope__type_user_role__idx_active_role"),
+          `missing active_role: ${leagueIndexes.join(", ")}`,
         );
         assert(
-          expoIndexes.includes("_scope__type_user_role__idx_roster"),
-          `missing roster: ${expoIndexes.join(", ")}`,
+          leagueIndexes.includes("_scope__type_user_role__idx_roster"),
+          `missing roster: ${leagueIndexes.join(", ")}`,
         );
 
         const auditIndexes = (await db.collection("audit_event").indexes()).map(
@@ -134,29 +134,26 @@ test({
         const assignment: StoredRow = {
           _id: "user_role:a1",
           _type: "user_role",
-          _scope: "exposition:e1",
+          _scope: "league:e1",
           userId: "user:u1",
-          roleId: "role:ORGANIZER",
+          roleId: "role:CAPTAIN",
           status: "active",
           addedAt: new Date("2026-09-01T10:00:00Z"),
         };
-        const expositions = db.collection<StoredRow>("+expositions");
-        await expositions.insertOne(assignment);
+        const leagues = db.collection<StoredRow>("+leagues");
+        await leagues.insertOne(assignment);
         await assertRejects(
-          () => expositions.insertOne({ ...assignment, _id: "user_role:a2" }),
+          () => leagues.insertOne({ ...assignment, _id: "user_role:a2" }),
           Error,
           "E11000",
           "the migrated composite unique must reject the duplicate assignment",
         );
-        await expositions.insertOne({
+        await leagues.insertOne({
           ...assignment,
           _id: "user_role:a3",
           status: "revoked",
         });
-        assertEquals(
-          await expositions.countDocuments({ _type: "user_role" }),
-          2,
-        );
+        assertEquals(await leagues.countDocuments({ _type: "user_role" }), 2);
 
         const healthy = await checkMigrationStatus({
           cwd: tempDir,

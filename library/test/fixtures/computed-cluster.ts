@@ -9,11 +9,11 @@ import { computedTopology } from "../../src/computed-topology.ts";
 import { registerComputed } from "../../src/computed-maintenance.ts";
 
 export const CLUSTER_SCOPES = [
-  "exposition:expoaaaaa01",
-  "exposition:expobbbbb02",
+  "league:leagaaaaa01",
+  "league:leagbbbbb02",
 ] as const;
 
-const Organization = defineType({
+const Club = defineType({
   schema: v.object({
     name: v.string(),
     status: v.picklist(["pending", "validated"]),
@@ -22,26 +22,26 @@ const Organization = defineType({
 
 const Membership = defineType({
   schema: v.object({
-    participantId: withIndex(refId("participant")),
-    organizationId: withIndex(refId("expo_organization")),
+    playerId: withIndex(refId("player")),
+    clubId: withIndex(refId("club")),
     status: v.picklist(["active", "removed"]),
   }),
 });
 
-const Participant = defineType({
+const Player = defineType({
   schema: v.object({ name: v.string() }),
   computed: {
-    organizationIds: from("org_membership", Membership)
-      .by((m) => m.participantId)
+    clubIds: from("club_membership", Membership)
+      .by((m) => m.playerId)
       .where((m) => [m.status, "active"])
-      .collect((m) => m.organizationId),
-    membershipCount: from("org_membership", Membership)
-      .by((m) => m.participantId)
+      .collect((m) => m.clubId),
+    membershipCount: from("club_membership", Membership)
+      .by((m) => m.playerId)
       .count(),
-    validatedOrganizationIds: from("org_membership", Membership)
-      .by((m) => m.participantId)
+    validatedClubIds: from("club_membership", Membership)
+      .by((m) => m.playerId)
       .where((m) => [m.status, "active"])
-      .through("expo_organization", Organization, (m) => m.organizationId)
+      .through("club", Club, (m) => m.clubId)
       .where((o) => [o.status, "validated"])
       .collect((o) => o._id),
   },
@@ -49,12 +49,12 @@ const Participant = defineType({
 
 export const clusterSchemas = {
   scopedMultiCollections: {
-    "+expositions": {
-      scope: refId("exposition"),
+    "+leagues": {
+      scope: refId("league"),
       types: {
-        participant: Participant,
-        org_membership: Membership,
-        expo_organization: Organization,
+        player: Player,
+        club_membership: Membership,
+        club: Club,
       },
     },
   },
@@ -63,12 +63,12 @@ export const clusterSchemas = {
 export async function openCluster(db: Db, inlineLimit: number) {
   const topology = computedTopology(clusterSchemas);
   registerComputed(db, topology, { inlineLimit });
-  const expositions = await scopedMultiCollection(db, "+expositions", {
+  const leagues = await scopedMultiCollection(db, "+leagues", {
     schemaManagement: "auto",
-    scope: refId("exposition"),
-    types: clusterSchemas.scopedMultiCollections["+expositions"].types,
+    scope: refId("league"),
+    types: clusterSchemas.scopedMultiCollections["+leagues"].types,
   });
-  return { topology, expositions };
+  return { topology, leagues };
 }
 
 export function mulberry32(seed: number): () => number {

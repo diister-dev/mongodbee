@@ -20,11 +20,11 @@ type Stage = Record<string, unknown>;
 
 const badgeModel = defineModel("registry", {
   schema: {
-    participant: {
+    player: {
       name: v.string(),
     },
     badge: {
-      participantId: withIndex(v.string()),
+      playerId: withIndex(v.string()),
       label: v.string(),
     },
   },
@@ -40,15 +40,15 @@ test("lookup: aggregate + paginate builders join on the lookup's own fields, _ty
     const mc = await multiCollection(db, "registry", badgeModel, {
       schemaManagement: "auto",
     });
-    const pid = await mc.insertOne("participant", { name: "Alice" });
-    await mc.insertOne("badge", { participantId: pid, label: "b" });
+    const pid = await mc.insertOne("player", { name: "Alice" });
+    await mc.insertOne("badge", { playerId: pid, label: "b" });
 
     let viaAggregate: Stage[] = [];
     await mc.aggregate((stage) => {
       viaAggregate = [
-        stage.match("participant", {}),
-        stage.lookup("badge", "_id", "participantId", "badges"),
-        stage.lookup("badge", "_id", "participantId", {
+        stage.match("player", {}),
+        stage.lookup("badge", "_id", "playerId", "badges"),
+        stage.lookup("badge", "_id", "playerId", {
           as: "badgesOpts",
           pipeline: (s) => [s.sort({ label: 1 })],
         }),
@@ -58,14 +58,12 @@ test("lookup: aggregate + paginate builders join on the lookup's own fields, _ty
 
     let viaPaginate: Stage[] = [];
     await mc.paginate(
-      "participant",
+      "player",
       {},
       {
         limit: 10,
         pipeline: (stage) => {
-          viaPaginate = [
-            stage.lookup("badge", "_id", "participantId", "badges"),
-          ];
+          viaPaginate = [stage.lookup("badge", "_id", "playerId", "badges")];
           return viaPaginate;
         },
       },
@@ -78,7 +76,7 @@ test("lookup: aggregate + paginate builders join on the lookup's own fields, _ty
         let: Record<string, unknown>;
       };
       assertEquals(lookup.localField, "_id");
-      assertEquals(lookup.foreignField, "participantId");
+      assertEquals(lookup.foreignField, "playerId");
       assertEquals(lookup.let, { localValue: "$_id" });
       assertEquals(subMatch(stage), { _type: "badge" });
     }
@@ -93,15 +91,15 @@ test("lookup: planner uses the withIndex-created partial index", async (t) => {
 
     const N = 50;
     for (let i = 0; i < N; i++) {
-      const pid = await mc.insertOne("participant", { name: `p-${i}` });
-      await mc.insertOne("badge", { participantId: pid, label: `b-${i}` });
+      const pid = await mc.insertOne("player", { name: `p-${i}` });
+      await mc.insertOne("badge", { playerId: pid, label: `b-${i}` });
     }
 
     let captured: Stage[] = [];
     await mc.aggregate((stage) => {
       captured = [
-        stage.match("participant", {}),
-        stage.lookup("badge", "_id", "participantId", "badges"),
+        stage.match("player", {}),
+        stage.lookup("badge", "_id", "playerId", "badges"),
       ];
       return captured;
     });
@@ -113,7 +111,7 @@ test("lookup: planner uses the withIndex-created partial index", async (t) => {
     const stage = (explain as any).stages?.find((s: any) => s.$lookup);
     assert(stage, "expected a $lookup stage in explain output");
     assert(
-      (stage.indexesUsed ?? []).includes("badge_participantId"),
+      (stage.indexesUsed ?? []).includes("badge_playerId"),
       `expected the withIndex partial index to be used, got ${JSON.stringify(
         stage.indexesUsed,
       )}`,

@@ -60,10 +60,10 @@ const person = { _id: refId("person"), name: v.string() };
 
 async function people(db: Db) {
   const scoped = await scopedMultiCollection(db, "+people", {
-    scope: refId("expo"),
+    scope: refId("league"),
     types: { person },
   });
-  return scoped.scope("expo:a");
+  return scoped.scope("league:a");
 }
 
 function modes(seen: readonly Seen[]): string[] {
@@ -72,23 +72,23 @@ function modes(seen: readonly Seen[]): string[] {
 
 test("read preference context: every read of a scoped collection inside it carries it", async () => {
   await withObservedDatabase(async (db, seen) => {
-    const expo = await people(db);
-    const id = await expo.insertOne("person", { name: "Ada" });
+    const league = await people(db);
+    const id = await league.insertOne("person", { name: "Ada" });
     seen();
 
     await withReadPreference("secondaryPreferred", async () => {
-      await expo.getById("person", id);
-      await expo.findOne("person", { name: "Ada" });
-      await expo.find("person", {});
-      await expo.findProject("person", ["name"], {});
-      await expo.aggregate(() => [{ $match: { _type: "person" } }]);
-      await expo.countDocuments("person", {});
+      await league.getById("person", id);
+      await league.findOne("person", { name: "Ada" });
+      await league.find("person", {});
+      await league.findProject("person", ["name"], {});
+      await league.aggregate(() => [{ $match: { _type: "person" } }]);
+      await league.countDocuments("person", {});
     });
     const inside = seen();
     assertEquals(inside.length >= 6, true);
     assertEquals(modes(inside), ["secondaryPreferred"]);
 
-    await expo.find("person", {});
+    await league.find("person", {});
     assertEquals(modes(seen()), ["primary"]);
   });
 });
@@ -150,16 +150,16 @@ test("read preference context: it overrides the collection's own preference", as
 
 test("read preference context: reads inside a transaction stay on the primary", async () => {
   await withObservedDatabase(async (db, seen, client) => {
-    const expo = await people(db);
-    const id = await expo.insertOne("person", { name: "Ada" });
+    const league = await people(db);
+    const id = await league.insertOne("person", { name: "Ada" });
     const { withSession } = getSessionContext(client);
     seen();
 
     await withReadPreference("secondaryPreferred", async () => {
       await withSession(async () => {
-        await expo.getById("person", id);
-        await expo.find("person", {});
-        await expo.updateOne("person", id, { name: "Grace" });
+        await league.getById("person", id);
+        await league.find("person", {});
+        await league.updateOne("person", id, { name: "Grace" });
       });
     });
     assertEquals(modes(seen()), ["primary"]);
@@ -216,18 +216,18 @@ test("read preference context: nested contexts restore the outer one", async () 
 
 test("read preference context: the request memo keeps primary and secondary reads apart", async () => {
   await withObservedDatabase(async (db, seen) => {
-    const expo = await people(db);
-    await expo.insertOne("person", { name: "Ada" });
+    const league = await people(db);
+    await league.insertOne("person", { name: "Ada" });
     seen();
 
     await withRequestContext(
       async () => {
-        await expo.find("person", {});
+        await league.find("person", {});
         await withReadPreference("secondaryPreferred", async () => {
-          await expo.find("person", {});
-          await expo.find("person", {});
+          await league.find("person", {});
+          await league.find("person", {});
         });
-        await expo.find("person", {});
+        await league.find("person", {});
       },
       { memoizeReads: true },
     );

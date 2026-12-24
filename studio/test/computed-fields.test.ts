@@ -9,59 +9,55 @@ import { diffDocument, editableOf, parseEditable } from "../src/ui/lib/edit.ts";
 
 const Membership = defineType({
   schema: v.object({
-    participantId: refId("participant"),
-    organizationId: refId("organization"),
+    playerId: refId("player"),
+    clubId: refId("club"),
     status: v.picklist(["active", "removed"]),
   }),
 });
 
-const Participant = defineType({
+const Player = defineType({
   schema: v.object({ name: v.string() }),
   computed: {
-    organizationIds: from("membership", Membership)
-      .by((m) => m.participantId)
+    clubIds: from("membership", Membership)
+      .by((m) => m.playerId)
       .where((m) => [m.status, "active"])
-      .collect((m) => m.organizationId),
+      .collect((m) => m.clubId),
     membershipCount: from("membership", Membership)
-      .by((m) => m.participantId)
+      .by((m) => m.playerId)
       .count(),
   },
 });
 
 test("typeFields marks _computed and its revision as system fields", () => {
-  const fields = typeFields(Participant);
+  const fields = typeFields(Player);
   const root = fields._computed;
   assert(root !== undefined);
   assertEquals(root.system, "computed");
   assertEquals(fields.name.system, undefined);
   const entries = root.entries ?? {};
   assertEquals(entries._rev.system, "revision");
-  assertEquals(entries.organizationIds.system, "computed");
+  assertEquals(entries.clubIds.system, "computed");
   assertEquals(
-    entries.organizationIds.computed,
-    "organizationId of membership by participantId where status = active",
+    entries.clubIds.computed,
+    "clubId of membership by playerId where status = active",
   );
   assertEquals(
     entries.membershipCount.computed,
-    "count of membership by participantId",
+    "count of membership by playerId",
   );
 });
 
 test("typeFields leaves a type without computed fields untouched", () => {
   const fields = typeFields(Membership);
   assertEquals(fields._computed, undefined);
-  assertEquals(Object.keys(fields), [
-    "participantId",
-    "organizationId",
-    "status",
-  ]);
+  assertEquals(Object.keys(fields), ["playerId", "clubId", "status"]);
 });
 
 test("the editor never offers _computed for editing", () => {
   const stored = {
-    _id: "participant:1",
+    _id: "player:1",
     name: "Ada",
-    _computed: { organizationIds: ["organization:1"], _rev: 3 },
+    _computed: { clubIds: ["club:1"], _rev: 3 },
   };
   assertEquals(editableOf(stored), { name: "Ada" });
   const change = diffDocument(stored, { name: "Ada Lovelace" });

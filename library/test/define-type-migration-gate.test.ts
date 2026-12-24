@@ -27,7 +27,7 @@ function withUnique(entries = baseEntries()) {
 function schemasWith(types: Record<string, unknown>): SchemasDefinition {
   return {
     scopedMultiCollections: {
-      "+expositions": { scope: refId("exposition"), types },
+      "+leagues": { scope: refId("league"), types },
     },
   } as unknown as SchemasDefinition;
 }

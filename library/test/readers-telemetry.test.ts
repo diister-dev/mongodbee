@@ -20,7 +20,7 @@ const Member = defineType({
   }),
 });
 
-const schemas = { multiCollections: { "+entreprises": { member: Member } } };
+const schemas = { multiCollections: { "+sponsors": { member: Member } } };
 
 const membershipsOf = reader(
   "telemetry-memberships",
@@ -43,13 +43,13 @@ test("readers telemetry: one span per call, with its outcome, nested under the c
       telemetry,
     });
     try {
-      const entreprises = await multiCollection(
+      const sponsors = await multiCollection(
         db,
-        "+entreprises",
+        "+sponsors",
         { member: Member },
         { schemaManagement: "auto" },
       );
-      await entreprises.insertOne("member", {
+      await sponsors.insertOne("member", {
         userId: "user:secretada",
         tenantId: "tenant:a",
         status: "active",
@@ -106,7 +106,7 @@ test("readers telemetry: one span per call, with its outcome, nested under the c
         inner?.parentSpanContext?.spanId,
         outer?.spanContext().spanId,
       );
-      assertEquals(inner?.attributes[A.COLLECTION_NAME], "+entreprises");
+      assertEquals(inner?.attributes[A.COLLECTION_NAME], "+sponsors");
       assert(!dumpSpans(exporter).includes("secretada"));
     } finally {
       unregisterReaders(db);

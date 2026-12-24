@@ -213,9 +213,9 @@ export interface TimeSeriesView<
    *
    * @example
    * ```typescript
-   * const ofExposition = scans.withMeta({ exposition: expositionId });
-   * await ofExposition.insertOne({ at, meta: { point }, scanId });
-   * await ofExposition.find({ at: { $gte: from, $lt: to } }).toArray();
+   * const ofWarehouse = scans.withMeta({ warehouse: warehouseId });
+   * await ofWarehouse.insertOne({ at, meta: { dock }, scanId });
+   * await ofWarehouse.find({ at: { $gte: from, $lt: to } }).toArray();
    * ```
    */
   withMeta<const P extends Partial<TimeSeriesMeta<S, M>>>(
@@ -279,10 +279,10 @@ const RAW_WRITES: ReadonlySet<string> = new Set([
  *
  * @example
  * ```typescript
- * const scans = await timeSeriesCollection(db, "badge_scans", defineTimeSeries({
+ * const scans = await timeSeriesCollection(db, "parcel_scans", defineTimeSeries({
  *   schema: v.object({
  *     at: v.date(),
- *     meta: v.object({ exposition: v.string(), point: v.string() }),
+ *     meta: v.object({ warehouse: v.string(), dock: v.string() }),
  *     scanId: v.string(),
  *   }),
  *   timeField: "at",
@@ -291,8 +291,8 @@ const RAW_WRITES: ReadonlySet<string> = new Set([
  *   indexes: (f) => [index(f.scanId)],
  * }));
  *
- * await scans.insertOne({ at: new Date(), meta: { exposition, point }, scanId });
- * const last = await scans.withMeta({ exposition })
+ * await scans.insertOne({ at: new Date(), meta: { warehouse, dock }, scanId });
+ * const last = await scans.withMeta({ warehouse })
  *   .find({ at: { $gte: since } }).sort({ at: -1 }).limit(50).toArray();
  * ```
  */

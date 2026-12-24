@@ -131,10 +131,10 @@ test("paginate sort forms: shared normalization reaches the scoped surface", asy
   await withDatabase("paginate-sort-forms-scoped", async (db) => {
     const catalog = await scopedMultiCollection(db, "catalog", {
       schemaManagement: "auto",
-      scope: refId("exposition"),
+      scope: refId("league"),
       types: { item: { name: v.string() } },
     });
-    const view = catalog.scope("exposition:expoaaaaa01");
+    const view = catalog.scope("league:leagaaaaa01");
     for (const name of NAMES) await view.insertOne("item", { name });
 
     const rows = await db

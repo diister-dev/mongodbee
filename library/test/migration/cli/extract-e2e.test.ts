@@ -108,7 +108,7 @@ async function withSourceAndTarget(
 }
 
 e2e(
-  "extract: multi-model instances keep their transformed documents under a remapped name that still joins its exposition",
+  "extract: multi-model instances keep their transformed documents under a remapped name that still joins its league",
   async () => {
     await withSourceAndTarget(
       async ({ dir, client, source, target, world, schemas }) => {
@@ -123,7 +123,7 @@ e2e(
         const expectedNames = world.instanceNames.map((n) =>
           remapId(SECRET, n, defaultTimeShiftMs(SECRET)),
         );
-        const names = await discoverMultiCollectionInstances(out, "exposition");
+        const names = await discoverMultiCollectionInstances(out, "league");
         assertEquals(names, [...expectedNames].sort());
         for (const name of world.instanceNames) {
           assertEquals(
@@ -133,19 +133,19 @@ e2e(
           );
         }
 
-        const expoIds = (
-          await rawCollection(out, "expositions").find({}).toArray()
+        const leagueIds = (
+          await rawCollection(out, "leagues").find({}).toArray()
         )
           .map((d) => d._id)
           .sort();
         assertEquals(
-          expoIds,
+          leagueIds,
           [...expectedNames].sort(),
-          "instance names join the remapped exposition ids",
+          "instance names join the remapped league ids",
         );
 
-        const model = defineModel("exposition", {
-          schema: schemas.multiModels?.exposition ?? {},
+        const model = defineModel("league", {
+          schema: schemas.multiModels?.league ?? {},
         });
         const instance = await multiCollection(out, expectedNames[0], model, {
           schemaManagement: "managed",
@@ -245,8 +245,8 @@ e2e(
         listing.cursor.firstBatch[0].options?.validator,
         undefined,
       );
-      const scanIndexes = await out.collection("scans").indexes();
-      assert(scanIndexes.some((i) => i.key._type === 1));
+      const sightingIndexes = await out.collection("sightings").indexes();
+      assert(sightingIndexes.some((i) => i.key._type === 1));
     });
   },
 );
@@ -255,7 +255,7 @@ e2e(
   "extract: schema collections without documents are still created with their indexes",
   async () => {
     await withSourceAndTarget(async ({ dir, client, source, target }) => {
-      await client.db(source).collection("expo").deleteMany({});
+      await client.db(source).collection("league").deleteMany({});
       await extractCommand({
         cwd: dir,
         fromDb: source,
@@ -266,7 +266,7 @@ e2e(
       const names = (await client.db(target).listCollections().toArray()).map(
         (c) => c.name,
       );
-      assert(names.includes("expo"), `expo missing among ${names}`);
+      assert(names.includes("league"), `league missing among ${names}`);
     });
   },
 );
@@ -635,11 +635,11 @@ e2e(
       );
       const summary = JSON.parse(output);
       assertEquals(summary.skipped, {
-        "multiCollections/scans": { ghost: 1, _hidden: 1 },
-        "multiModels/exposition": { _audit: 2 },
+        "multiCollections/sightings": { ghost: 1, _hidden: 1 },
+        "multiModels/league": { _audit: 2 },
       });
       assertEquals(
-        await client.db(target).collection("scans").countDocuments({
+        await client.db(target).collection("sightings").countDocuments({
           _type: "ghost",
         }),
         0,
@@ -659,7 +659,7 @@ e2e(
           fromDb: source,
           dryRun: true,
           secret: SECRET,
-          scope: world.expositionIds[0],
+          scope: world.leagueIds[0],
           json: true,
         }),
       );
@@ -667,7 +667,7 @@ e2e(
       const dangling = summary.violations;
       assertEquals(dangling.length, 1);
       assertEquals(dangling[0].kind, "owner_unresolved");
-      assertEquals(dangling[0].target, "multiCollections/scans/note");
+      assertEquals(dangling[0].target, "multiCollections/sightings/note");
     });
   },
 );
@@ -714,7 +714,7 @@ e2e(
   async () => {
     await withSourceAndTarget(async ({ dir, client, source, target }) => {
       const names = (database: string) =>
-        rawCollection(client.db(database), "expositions")
+        rawCollection(client.db(database), "leagues")
           .find({})
           .toArray()
           .then((docs) => docs.map((d) => String(d.name)));
@@ -729,7 +729,7 @@ e2e(
       );
       for (const name of await names(target)) {
         assert(
-          !(REAL.expositionNames as readonly string[]).includes(name),
+          !(REAL.leagueNames as readonly string[]).includes(name),
           "an undeclared string must not survive the default posture",
         );
       }
@@ -746,7 +746,7 @@ e2e(
       );
       assertEquals(
         (await names(personalTarget)).sort(),
-        [...REAL.expositionNames].sort(),
+        [...REAL.leagueNames].sort(),
       );
       await client.db(personalTarget).dropDatabase();
     });
@@ -832,7 +832,7 @@ e2e(
   "extract: the --json summary echoes the remapped scope, never the source one",
   async () => {
     await withSourceAndTarget(async ({ dir, source, world }) => {
-      const scope = world.expositionIds[0];
+      const scope = world.leagueIds[0];
       const { output } = await captureOutput(() =>
         extractCommand({
           cwd: dir,

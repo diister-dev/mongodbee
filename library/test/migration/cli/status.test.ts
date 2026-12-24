@@ -13,12 +13,14 @@
 import { test } from "../../+harness.ts";
 import process from "node:process";
 import { writeFile } from "node:fs/promises";
-import { assertEquals } from "../../+assert.ts";
+import { assert, assertEquals } from "../../+assert.ts";
 import { MongoClient } from "../../../src/mongodb.ts";
 import { initCommand } from "../../../src/migration/cli/commands/init.ts";
 import { generateCommand } from "../../../src/migration/cli/commands/generate.ts";
 import { migrateCommand } from "../../../src/migration/cli/commands/migrate.ts";
 import { statusCommand } from "../../../src/migration/cli/commands/status.ts";
+import { syncCommand } from "../../../src/migration/cli/commands/sync.ts";
+import { closing } from "../../../src/migration/validator-guard.ts";
 import { getAppliedMigrationIds } from "../../../src/migration/state.ts";
 import { delay, withTempDir } from "./shared.ts";
 
@@ -249,6 +251,56 @@ test({
     });
   },
 });
+
+for (const migrations of [0, 1]) {
+  test(`status - names a collection left closed, and sync opens it again, with ${migrations} migration(s)`, async () => {
+    await withTempDir(async (tempDir) => {
+      await withTestDb(async (db, _client, dbName) => {
+        await initCommand({ cwd: tempDir });
+        await setupTestConfig(tempDir, dbName);
+        if (migrations > 0) {
+          await generateCommand({ name: "first", cwd: tempDir });
+          await migrateCommand({ cwd: tempDir, force: true });
+        }
+        await db.createCollection("inbox");
+        await db.command({
+          collMod: "inbox",
+          ...closing({
+            validator: { text: { $type: "string" } },
+            validationLevel: "moderate",
+            validationAction: "warn",
+          }),
+        });
+        const printed = async (work: () => Promise<void>) => {
+          const lines: string[] = [];
+          const { log } = console;
+          console.log = (...args: unknown[]) => lines.push(args.join(" "));
+          try {
+            await work();
+          } finally {
+            console.log = log;
+          }
+          return lines.join("\n");
+        };
+        const status = () => printed(() => statusCommand({ cwd: tempDir }));
+
+        const closed = await status();
+        assert(closed.includes("every write is refused by: inbox"), closed);
+        assert(closed.includes("`mongodbee sync` to open them again"), closed);
+        assert(!closed.includes("up to date!"), closed);
+
+        await printed(() => syncCommand({ cwd: tempDir }));
+        assert(!(await status()).includes("every write is refused"));
+        const [info] = await db.listCollections({ name: "inbox" }).toArray();
+        assertEquals((info as { options?: object }).options, {
+          validator: { text: { $type: "string" } },
+          validationLevel: "moderate",
+          validationAction: "warn",
+        });
+      });
+    });
+  });
+}
 
 test("status - works after migrations are rolled back", async () => {
   await withTempDir(async (tempDir) => {

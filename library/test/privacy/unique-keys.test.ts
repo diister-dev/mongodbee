@@ -11,20 +11,20 @@ import { defineType } from "../../src/type-definition.ts";
 import { assertEquals } from "../+assert.ts";
 import { test } from "../+harness.ts";
 
-const PARTITION = { instance: "", scope: "exposition:a" };
+const PARTITION = { instance: "", scope: "league:a" };
 
 test("unique keys: field-level and composite keys are read from one place", () => {
   const source = defineType({
     schema: v.object({
       email: withIndex(v.string(), { unique: true, insensitive: true }),
       slug: withIndex(v.string(), { unique: true, global: true }),
-      expositionId: refId("exposition"),
+      leagueId: refId("league"),
       badge: v.number(),
       items: v.array(
         v.object({ code: withIndex(v.string(), { unique: true }) }),
       ),
     }),
-    indexes: (f) => [unique(f.expositionId, f.badge)],
+    indexes: (f) => [unique(f.leagueId, f.badge)],
   });
   const keys = uniqueKeysOf(source);
   assertEquals(
@@ -33,7 +33,7 @@ test("unique keys: field-level and composite keys are read from one place", () =
       [["email"], false, true],
       [["slug"], true, false],
       [["items.code"], false, false],
-      [["expositionId", "badge"], false, false],
+      [["leagueId", "badge"], false, false],
     ],
   );
   assertEquals(uniqueMembership(keys, "badge"), {

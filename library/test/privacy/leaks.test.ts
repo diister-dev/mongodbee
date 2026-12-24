@@ -41,8 +41,8 @@ const REAL = {
   street: "12 rue des Kumquats",
   city: "Ornans-sur-Loue",
   company: "Ornithorynque Industries",
-  exposition: "Salon Ornithorynque 2026",
-  freeText: "rappeler Zebulon Quixotique au sujet de sa facture",
+  league: "Salon Ornithorynque 2026",
+  freeText: "rappeler Zebulon Quixotique au sujet de son match",
   birthDay: "1985-03-14",
   lastSeenAt: "2026-05-04T13:37:42.123Z",
   postalCode: 75012,
@@ -52,7 +52,7 @@ const REAL = {
 const BIRTH_DATE = new Date(Date.UTC(1985, 2, 14));
 const USER_ULID = "01j5zk3v8n2q4x6y8z0b1c3d5e";
 const USER_ID = `user:${USER_ULID}`;
-const EXPOSITION_ID = "exposition:01j5zk3v8n2q4x6y8z0b1c3d5g";
+const LEAGUE_ID = "league:01j5zk3v8n2q4x6y8z0b1c3d5g";
 const SECRET = "leak-audit";
 
 function stringsOf(value: unknown, out: string[] = []): string[] {
@@ -159,8 +159,8 @@ test({
           contactFirstname: v.string(),
           contactEmail: v.string(),
         },
-        expositions: {
-          _id: dbId("exposition"),
+        leagues: {
+          _id: dbId("league"),
           name: v.pipe(v.string(), v.minLength(1)),
           createdBy: mention(refId("user")),
         },
@@ -187,10 +187,10 @@ test({
             contactEmail: REAL.email,
           },
         ],
-        expositions: [
+        leagues: [
           {
-            _id: EXPOSITION_ID,
-            name: REAL.exposition,
+            _id: LEAGUE_ID,
+            name: REAL.league,
             createdBy: USER_ID,
           },
         ],
@@ -205,7 +205,7 @@ test({
       REAL.siret,
       REAL.firstname,
       REAL.email,
-      REAL.exposition,
+      REAL.league,
     ]);
   },
 });
@@ -674,7 +674,7 @@ test("guard: unknown keys of loose, nested and rest objects never reach the outp
           extra: { kind: "a", city: REAL.city },
           tuple: [1, REAL.lastname],
           lazy: { label: REAL.company },
-          both: { a: REAL.exposition, b: 1 },
+          both: { a: REAL.league, b: 1 },
           [REAL.siret]: REAL.freeText,
         },
       ],
@@ -688,7 +688,7 @@ test("guard: unknown keys of loose, nested and rest objects never reach the outp
     REAL.city,
     REAL.lastname,
     REAL.company,
-    REAL.exposition,
+    REAL.league,
     REAL.siret,
     REAL.freeText,
   ]);
@@ -768,7 +768,7 @@ test({
     const schemas: SchemasDefinition = {
       collections: { "+users": USERS },
       multiModels: {
-        exposition: {
+        league: {
           badge: {
             _id: personId("badge", { of: ["user"] }),
             userId: refId("user"),
@@ -781,8 +781,8 @@ test({
         { _id: USER_ID, email: REAL.email, firstname: REAL.firstname },
       ],
     });
-    state.multiModels[EXPOSITION_ID] = {
-      modelType: "exposition",
+    state.multiModels[LEAGUE_ID] = {
+      modelType: "league",
       content: [
         {
           _id: "badge:01j5zk3v8n2q4x6y8z0b1c3d5h",
@@ -793,7 +793,7 @@ test({
     };
     const result = extract(schemas, state);
     assertNoLeak(Object.keys(result.state.multiModels), [
-      EXPOSITION_ID.split(":")[1],
+      LEAGUE_ID.split(":")[1],
     ]);
   },
 });
@@ -1066,7 +1066,7 @@ export const schemas = {
     catalog: { product: { _id: dbId("product"), label: v.string() } },
   },
   multiModels: {
-    exposition: {
+    league: {
       badge: { _id: personId("badge", { of: ["user"] }), userId: refId("user") },
     },
   },
@@ -1107,11 +1107,11 @@ async function seedStrictSource(client: MongoClient, source: string) {
     },
     { _id: "draft:1", _type: "_draft", note: REAL.freeText },
   ] as never);
-  await db.collection(EXPOSITION_ID).insertMany([
+  await db.collection(LEAGUE_ID).insertMany([
     {
       _id: "_information",
       _type: "_information",
-      collectionType: "exposition",
+      collectionType: "league",
       createdAt: INSTANCE_CREATED_AT,
     },
     {
@@ -1195,7 +1195,7 @@ function strictCli(): Promise<StrictRun> {
 
 function instanceOf(run: StrictRun): Record<string, unknown>[] {
   const name = Object.keys(run.collections).find((n) =>
-    n.startsWith("exposition:"),
+    n.startsWith("league:"),
   );
   assert(name !== undefined, "the multi-model instance was written");
   return run.collections[name];
@@ -1215,7 +1215,7 @@ test({
         REAL.company,
         REAL.freeText,
         USER_ULID,
-        EXPOSITION_ID.split(":")[1],
+        LEAGUE_ID.split(":")[1],
       ],
     );
   },
@@ -1228,13 +1228,7 @@ test({
     const run = await strictCli();
     assertNoLeak(
       [Object.keys(run.collections), run.definitions],
-      [
-        REAL.email,
-        REAL.company,
-        REAL.city,
-        USER_ULID,
-        EXPOSITION_ID.split(":")[1],
-      ],
+      [REAL.email, REAL.company, REAL.city, USER_ULID, LEAGUE_ID.split(":")[1]],
     );
   },
 });
@@ -1512,7 +1506,7 @@ test({
           cwd: dir,
           fromDb: source,
           dryRun: true,
-          scope: EXPOSITION_ID,
+          scope: LEAGUE_ID,
           allowViolations: true,
           json: true,
         });
@@ -1523,6 +1517,6 @@ test({
       await client.db(source).dropDatabase();
       await client.close();
     }
-    assertNoLeak(lines.join("\n"), [EXPOSITION_ID.split(":")[1]]);
+    assertNoLeak(lines.join("\n"), [LEAGUE_ID.split(":")[1]]);
   },
 });

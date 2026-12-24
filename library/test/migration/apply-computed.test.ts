@@ -12,23 +12,23 @@ import { defineType } from "../../src/type-definition.ts";
 import { from } from "../../src/computed.ts";
 import * as v from "../../src/schema.ts";
 
-const EXPO_A = "exposition:expoaaaaa01";
-const EXPO_B = "exposition:expobbbbb02";
+const LEAGUE_A = "league:leagaaaaa01";
+const LEAGUE_B = "league:leagbbbbb02";
 
 const membership = {
-  participantId: withIndex(v.string()),
-  organizationId: v.string(),
+  playerId: withIndex(v.string()),
+  clubId: v.string(),
   status: v.picklist(["active", "withdrawn"]),
 };
 
-const participant = { name: v.string() };
+const player = { name: v.string() };
 
 const BEFORE = {
   collections: {},
   scopedMultiCollections: {
-    expo: {
-      scope: refId("exposition"),
-      types: { participant, membership },
+    league: {
+      scope: refId("league"),
+      types: { player, membership },
     },
   },
 };
@@ -36,16 +36,16 @@ const BEFORE = {
 const AFTER = {
   collections: {},
   scopedMultiCollections: {
-    expo: {
-      scope: refId("exposition"),
+    league: {
+      scope: refId("league"),
       types: {
-        participant: defineType({
-          schema: v.object(participant),
+        player: defineType({
+          schema: v.object(player),
           computed: {
-            organizationIds: from("membership", membership)
-              .by((row) => row.participantId)
+            clubIds: from("membership", membership)
+              .by((row) => row.playerId)
               .where((row) => [row.status, "active"])
-              .collect((row) => row.organizationId),
+              .collect((row) => row.clubId),
           },
         }),
         membership,
@@ -54,28 +54,28 @@ const AFTER = {
   },
 };
 
-const BULK_PARTICIPANTS = 600;
+const BULK_PLAYERS = 600;
 
 function bulkRows() {
-  const participants = Array.from({ length: BULK_PARTICIPANTS }, (_, i) => ({
-    _id: `participant:bulk${String(i).padStart(4, "0")}`,
+  const players = Array.from({ length: BULK_PLAYERS }, (_, i) => ({
+    _id: `player:bulk${String(i).padStart(4, "0")}`,
     name: `Bulk ${i}`,
   }));
-  const memberships = participants.flatMap((row, i) => [
+  const memberships = players.flatMap((row, i) => [
     {
       _id: `membership:bulk${String(i).padStart(4, "0")}a`,
-      participantId: row._id,
-      organizationId: `organization:first${i}`,
+      playerId: row._id,
+      clubId: `club:first${i}`,
       status: "active" as const,
     },
     {
       _id: `membership:bulk${String(i).padStart(4, "0")}b`,
-      participantId: row._id,
-      organizationId: `organization:second${i}`,
+      playerId: row._id,
+      clubId: `club:second${i}`,
       status: "active" as const,
     },
   ]);
-  return { participants, memberships };
+  return { players, memberships };
 }
 
 function seedMigration(bulk: boolean) {
@@ -85,48 +85,48 @@ function seedMigration(bulk: boolean) {
     schemas: BEFORE,
     migrate: (b) =>
       b
-        .createScopedMultiCollection("expo")
-        .type("participant")
-        .seed(EXPO_A, [
-          { _id: "participant:ada", name: "Ada" },
-          { _id: "participant:bob", name: "Bob" },
-          ...(bulk ? rows.participants : []),
+        .createScopedMultiCollection("league")
+        .type("player")
+        .seed(LEAGUE_A, [
+          { _id: "player:ada", name: "Ada" },
+          { _id: "player:bob", name: "Bob" },
+          ...(bulk ? rows.players : []),
         ])
-        .seed(EXPO_B, [{ _id: "participant:cyd", name: "Cyd" }])
+        .seed(LEAGUE_B, [{ _id: "player:cyd", name: "Cyd" }])
         .end()
         .type("membership")
-        .seed(EXPO_A, [
+        .seed(LEAGUE_A, [
           {
             _id: "membership:m2",
-            participantId: "participant:ada",
-            organizationId: "organization:two",
+            playerId: "player:ada",
+            clubId: "club:two",
             status: "active",
           },
           {
             _id: "membership:m1",
-            participantId: "participant:ada",
-            organizationId: "organization:one",
+            playerId: "player:ada",
+            clubId: "club:one",
             status: "active",
           },
           {
             _id: "membership:m3",
-            participantId: "participant:ada",
-            organizationId: "organization:gone",
+            playerId: "player:ada",
+            clubId: "club:gone",
             status: "withdrawn",
           },
           {
             _id: "membership:m4",
-            participantId: "participant:cyd",
-            organizationId: "organization:elsewhere",
+            playerId: "player:cyd",
+            clubId: "club:elsewhere",
             status: "active",
           },
           ...(bulk ? rows.memberships : []),
         ])
-        .seed(EXPO_B, [
+        .seed(LEAGUE_B, [
           {
             _id: "membership:m9",
-            participantId: "participant:cyd",
-            organizationId: "organization:nine",
+            playerId: "player:cyd",
+            clubId: "club:nine",
             status: "active",
           },
         ])
@@ -137,40 +137,38 @@ function seedMigration(bulk: boolean) {
 }
 
 function computeMigration(parent: ReturnType<typeof migrationDefinition>) {
-  return migrationDefinition("002", "organization-ids", {
+  return migrationDefinition("002", "club-ids", {
     parent,
     schemas: AFTER,
     migrate: (b) =>
       b
-        .scopedMultiCollection("expo")
-        .type("participant")
-        .applyComputed("organizationIds")
+        .scopedMultiCollection("league")
+        .type("player")
+        .applyComputed("clubIds")
         .end()
         .end()
         .compile(),
   });
 }
 
-function organizationIds(docs: readonly Record<string, unknown>[]) {
+function clubIds(docs: readonly Record<string, unknown>[]) {
   return Object.fromEntries(
     docs
       .filter(
         (doc) =>
-          doc._type === "participant" &&
-          !String(doc._id).startsWith("participant:bulk"),
+          doc._type === "player" && !String(doc._id).startsWith("player:bulk"),
       )
       .map((doc) => [
         String(doc._id),
-        (doc._computed as { organizationIds?: unknown } | undefined)
-          ?.organizationIds,
+        (doc._computed as { clubIds?: unknown } | undefined)?.clubIds,
       ]),
   );
 }
 
 const EXPECTED = {
-  "participant:ada": ["organization:one", "organization:two"],
-  "participant:bob": [],
-  "participant:cyd": ["organization:nine"],
+  "player:ada": ["club:one", "club:two"],
+  "player:bob": [],
+  "player:cyd": ["club:nine"],
 };
 
 function operationsOf(migration: ReturnType<typeof migrationDefinition>) {
@@ -185,8 +183,8 @@ function operationsOf(migration: ReturnType<typeof migrationDefinition>) {
 test("applyComputed: the builder refuses a field the migration does not declare", () => {
   assertThrows(() =>
     migrationBuilder({ schemas: AFTER })
-      .scopedMultiCollection("expo")
-      .type("participant")
+      .scopedMultiCollection("league")
+      .type("player")
       .applyComputed("missing"),
   );
 });
@@ -206,21 +204,18 @@ test("applyComputed (memory): fills the field from its sources, scope by scope, 
     "up",
   );
 
-  assertEquals(
-    organizationIds(state.scopedMultiCollections.expo.content),
-    EXPECTED,
-  );
+  assertEquals(clubIds(state.scopedMultiCollections.league.content), EXPECTED);
 
   await createMemoryApplier(compute).applyMigration(
     state,
     operationsOf(compute),
     "down",
   );
-  const participants = state.scopedMultiCollections.expo.content.filter(
-    (doc) => doc._type === "participant",
+  const players = state.scopedMultiCollections.league.content.filter(
+    (doc) => doc._type === "player",
   );
   assertEquals(
-    participants.filter((doc) => "_computed" in doc),
+    players.filter((doc) => "_computed" in doc),
     [],
   );
 });
@@ -237,25 +232,22 @@ test("applyComputed (mongodb): matches the simulation, has no sibling cap, and r
     }).applyMigration(operationsOf(compute), "up");
 
     const docs = (await db
-      .collection("expo")
+      .collection("league")
       .find({} as never)
       .toArray()) as Record<string, unknown>[];
-    assertEquals(organizationIds(docs), EXPECTED);
-    const bulk = docs.filter(
-      (doc) => String(doc._id) === "participant:bulk0599",
-    );
+    assertEquals(clubIds(docs), EXPECTED);
+    const bulk = docs.filter((doc) => String(doc._id) === "player:bulk0599");
     assertEquals(
-      (bulk[0]?._computed as { organizationIds?: unknown } | undefined)
-        ?.organizationIds,
-      ["organization:first599", "organization:second599"],
+      (bulk[0]?._computed as { clubIds?: unknown } | undefined)?.clubIds,
+      ["club:first599", "club:second599"],
     );
 
     await createMongodbApplier(db, compute, {
       currentMigrationId: compute.id,
     }).applyMigration(operationsOf(compute), "down");
     const reverted = await db
-      .collection("expo")
-      .find({ _type: "participant", _computed: { $exists: true } } as never)
+      .collection("league")
+      .find({ _type: "player", _computed: { $exists: true } } as never)
       .toArray();
     assertEquals(reverted.length, 0);
   });
@@ -265,7 +257,7 @@ test("applyComputed: the simulation bumps each subject's revision like the mongo
   const revisions = (docs: readonly Record<string, unknown>[]) =>
     Object.fromEntries(
       docs
-        .filter((doc) => doc._type === "participant")
+        .filter((doc) => doc._type === "player")
         .map((doc) => [
           String(doc._id),
           (doc._computed as { _rev?: number } | undefined)?._rev,
@@ -286,7 +278,7 @@ test("applyComputed: the simulation bumps each subject's revision like the mongo
     operationsOf(compute),
     "up",
   );
-  const simulated = revisions(state.scopedMultiCollections.expo.content);
+  const simulated = revisions(state.scopedMultiCollections.league.content);
 
   await withDatabase("apply-computed-revision", async (db) => {
     await createMongodbApplier(db, seed, {
@@ -296,7 +288,7 @@ test("applyComputed: the simulation bumps each subject's revision like the mongo
       currentMigrationId: compute.id,
     }).applyMigration(operationsOf(compute), "up");
     const docs = (await db
-      .collection("expo")
+      .collection("league")
       .find({} as never)
       .toArray()) as Record<string, unknown>[];
     assertEquals(simulated, revisions(docs));

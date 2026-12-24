@@ -1,9 +1,9 @@
 /**
  * A scoped transform declaring `lookups` receives, per document, the document
  * of another physical collection its key names, and a lookup can follow the
- * previous one: a participant names its session, the session names its link
+ * previous one: a player names its booking, the booking names its voucher
  * by code. A key that matches nothing yields `undefined` instead of failing,
- * so a repair over data whose references expired leaves those documents as
+ * so a repair over data whose references are gone leaves those documents as
  * they are. Verified on both appliers, across batches.
  */
 import { test } from "../+harness.ts";
@@ -21,77 +21,77 @@ import type {
 import { refId } from "../../src/ids.ts";
 import * as v from "../../src/schema.ts";
 
-const EXPO = "exposition:expoaaaaa01";
+const LEAGUE = "league:leagaaaaa01";
 
 const SCHEMAS = {
   collections: {
-    sessions: { invitationCode: v.optional(v.string()) },
-    links: { code: v.string(), ownerId: v.string() },
+    bookings: { voucherCode: v.optional(v.string()) },
+    vouchers: { code: v.string(), ownerId: v.string() },
   },
   scopedMultiCollections: {
-    expo: {
-      scope: refId("exposition"),
+    league: {
+      scope: refId("league"),
       types: {
-        participant: {
-          sessionId: v.optional(v.string()),
-          linkOwner: v.optional(v.string()),
+        player: {
+          bookingId: v.optional(v.string()),
+          voucherOwner: v.optional(v.string()),
         },
       },
     },
   },
 };
 
-const SESSIONS = [
-  { _id: "session:s1", invitationCode: "CODE-A" },
-  { _id: "session:s2", invitationCode: "CODE-B" },
-  { _id: "session:s3" },
-  { _id: "session:s4", invitationCode: "CODE-GONE" },
+const BOOKINGS = [
+  { _id: "booking:s1", voucherCode: "CODE-A" },
+  { _id: "booking:s2", voucherCode: "CODE-B" },
+  { _id: "booking:s3" },
+  { _id: "booking:s4", voucherCode: "CODE-GONE" },
 ];
 
-const LINKS = [
-  { _id: "link:l1", code: "CODE-A", ownerId: "org:1" },
-  { _id: "link:l2", code: "CODE-B", ownerId: "org:2" },
+const VOUCHERS = [
+  { _id: "voucher:l1", code: "CODE-A", ownerId: "club:1" },
+  { _id: "voucher:l2", code: "CODE-B", ownerId: "club:2" },
 ];
 
-const PARTICIPANTS = [
-  { sessionId: "session:s1" },
-  { sessionId: "session:s2" },
-  { sessionId: "session:s3" },
-  { sessionId: "session:s4" },
-  { sessionId: "session:expired" },
+const PLAYERS = [
+  { bookingId: "booking:s1" },
+  { bookingId: "booking:s2" },
+  { bookingId: "booking:s3" },
+  { bookingId: "booking:s4" },
+  { bookingId: "booking:expired" },
   {},
 ];
 
 const EXPECTED_OWNERS = [
   ["-", null],
-  ["session:expired", null],
-  ["session:s1", "org:1"],
-  ["session:s2", "org:2"],
-  ["session:s3", null],
-  ["session:s4", null],
+  ["booking:expired", null],
+  ["booking:s1", "club:1"],
+  ["booking:s2", "club:2"],
+  ["booking:s3", null],
+  ["booking:s4", null],
 ];
 
 const LOOKUPS: readonly TransformLookup[] = [
   {
-    as: "session",
-    collection: "sessions",
+    as: "booking",
+    collection: "bookings",
     key: (doc) =>
-      typeof doc.sessionId === "string" ? doc.sessionId : undefined,
+      typeof doc.bookingId === "string" ? doc.bookingId : undefined,
   },
   {
-    as: "link",
-    collection: "links",
+    as: "voucher",
+    collection: "vouchers",
     field: "code",
     key: (_doc, found) => {
-      const code = found.session?.invitationCode;
+      const code = found.booking?.voucherCode;
       return typeof code === "string" ? code : undefined;
     },
   },
 ];
 
-function withLinkOwner(doc: Record<string, unknown>, scope: TransformScope) {
-  const owner = scope.found.link?.ownerId;
-  return typeof owner === "string" ? { ...doc, linkOwner: owner } : doc;
+function withVoucherOwner(doc: Record<string, unknown>, scope: TransformScope) {
+  const owner = scope.found.voucher?.ownerId;
+  return typeof owner === "string" ? { ...doc, voucherOwner: owner } : doc;
 }
 
 function migrationV1() {
@@ -100,13 +100,13 @@ function migrationV1() {
     schemas: SCHEMAS,
     migrate: (b) =>
       b
-        .createCollection("sessions")
+        .createCollection("bookings")
         .end()
-        .createCollection("links")
+        .createCollection("vouchers")
         .end()
-        .createScopedMultiCollection("expo")
-        .type("participant")
-        .seed(EXPO, PARTICIPANTS)
+        .createScopedMultiCollection("league")
+        .type("player")
+        .seed(LEAGUE, PLAYERS)
         .end()
         .end()
         .compile(),
@@ -114,17 +114,17 @@ function migrationV1() {
 }
 
 function migrationV2(parent: ReturnType<typeof migrationDefinition>) {
-  return migrationDefinition("002", "participant-link-owner", {
+  return migrationDefinition("002", "player-voucher-owner", {
     parent,
     schemas: SCHEMAS,
     migrate: (b) =>
       b
-        .scopedMultiCollection("expo")
-        .type("participant")
+        .scopedMultiCollection("league")
+        .type("player")
         .transform({
           lookups: LOOKUPS,
-          up: withLinkOwner,
-          down: ({ linkOwner: _drop, ...doc }) => doc,
+          up: withVoucherOwner,
+          down: ({ voucherOwner: _drop, ...doc }) => doc,
         })
         .end()
         .end()
@@ -132,10 +132,10 @@ function migrationV2(parent: ReturnType<typeof migrationDefinition>) {
   });
 }
 
-function ownersBySession(docs: readonly Record<string, unknown>[]) {
+function ownersByBooking(docs: readonly Record<string, unknown>[]) {
   return docs
-    .filter((d) => d._type === "participant")
-    .map((d) => [String(d.sessionId ?? "-"), d.linkOwner ?? null])
+    .filter((d) => d._type === "player")
+    .map((d) => [String(d.bookingId ?? "-"), d.voucherOwner ?? null])
     .sort((a, b) => String(a[0]).localeCompare(String(b[0])));
 }
 
@@ -148,22 +148,22 @@ test("memory: a lookup follows the previous one, and a missing reference leaves 
     m1.migrate(migrationBuilder({ schemas: SCHEMAS })).operations,
     "up",
   );
-  state.collections.sessions.content.push(...SESSIONS);
-  state.collections.links.content.push(...LINKS);
+  state.collections.bookings.content.push(...BOOKINGS);
+  state.collections.vouchers.content.push(...VOUCHERS);
 
   const ops2 = m2.migrate(
     migrationBuilder({ schemas: SCHEMAS, parentSchemas: SCHEMAS }),
   ).operations;
   await createMemoryApplier(m2).applyMigration(state, ops2, "up");
   assertEquals(
-    ownersBySession(state.scopedMultiCollections.expo.content),
+    ownersByBooking(state.scopedMultiCollections.league.content),
     EXPECTED_OWNERS,
   );
 
   await createMemoryApplier(m2).applyMigration(state, ops2, "down");
   assertEquals(
-    ownersBySession(state.scopedMultiCollections.expo.content),
-    EXPECTED_OWNERS.map(([session]) => [session, null]),
+    ownersByBooking(state.scopedMultiCollections.league.content),
+    EXPECTED_OWNERS.map(([booking]) => [booking, null]),
   );
 });
 
@@ -177,8 +177,8 @@ test("mongodb: a lookup follows the previous one across batches, and a missing r
       m1.migrate(migrationBuilder({ schemas: SCHEMAS })).operations,
       "up",
     );
-    await db.collection("sessions").insertMany(SESSIONS as never);
-    await db.collection("links").insertMany(LINKS as never);
+    await db.collection("bookings").insertMany(BOOKINGS as never);
+    await db.collection("vouchers").insertMany(VOUCHERS as never);
 
     const ops2 = m2.migrate(
       migrationBuilder({ schemas: SCHEMAS, parentSchemas: SCHEMAS }),
@@ -189,10 +189,10 @@ test("mongodb: a lookup follows the previous one across batches, and a missing r
     }).applyMigration(ops2, "up");
 
     const docs = (await db
-      .collection("expo")
+      .collection("league")
       .find({} as never)
       .toArray()) as Record<string, unknown>[];
-    assertEquals(ownersBySession(docs), EXPECTED_OWNERS);
+    assertEquals(ownersByBooking(docs), EXPECTED_OWNERS);
   });
 });
 
@@ -209,8 +209,8 @@ test("a transform without lookups gets an empty found", async () => {
     schemas: SCHEMAS,
     migrate: (b) =>
       b
-        .scopedMultiCollection("expo")
-        .type("participant")
+        .scopedMultiCollection("league")
+        .type("player")
         .transform({
           up: (doc, scope) => ({
             ...doc,
@@ -228,7 +228,7 @@ test("a transform without lookups gets an empty found", async () => {
       .operations,
     "up",
   );
-  for (const doc of state.scopedMultiCollections.expo.content) {
+  for (const doc of state.scopedMultiCollections.league.content) {
     assertEquals(doc.foundKeys, []);
   }
 });
@@ -242,9 +242,9 @@ function migrationWithLookups(
     schemas: SCHEMAS,
     migrate: (b) =>
       b
-        .scopedMultiCollection("expo")
-        .type("participant")
-        .transform({ lookups, up: withLinkOwner, down: (doc) => doc })
+        .scopedMultiCollection("league")
+        .type("player")
+        .transform({ lookups, up: withVoucherOwner, down: (doc) => doc })
         .end()
         .end()
         .compile(),
@@ -254,7 +254,7 @@ function migrationWithLookups(
 test("two lookups under one name are refused when the migration is built", () => {
   const m2 = migrationWithLookups(migrationV1(), [
     LOOKUPS[0],
-    { ...LOOKUPS[1], as: "session" },
+    { ...LOOKUPS[1], as: "booking" },
   ]);
   assertThrows(
     () =>
@@ -262,7 +262,7 @@ test("two lookups under one name are refused when the migration is built", () =>
         migrationBuilder({ schemas: SCHEMAS, parentSchemas: SCHEMAS }),
       ),
     Error,
-    'two lookups are named "session"',
+    'two lookups are named "booking"',
   );
 });
 
@@ -276,10 +276,10 @@ test("a key that throws names its lookup and the document it was computing", asy
   );
   const m2 = migrationWithLookups(m1, [
     {
-      as: "session",
-      collection: "sessions",
+      as: "booking",
+      collection: "bookings",
       key: () => {
-        throw new Error("no session field");
+        throw new Error("no booking field");
       },
     },
   ]);
@@ -291,14 +291,14 @@ test("a key that throws names its lookup and the document it was computing", asy
       await createMemoryApplier(m2).applyMigration(state, ops2, "up");
     },
     Error,
-    'lookup "session" could not compute a key for document',
+    'lookup "booking" could not compute a key for document',
   );
-  assertEquals(error.message.endsWith("no session field"), true);
+  assertEquals(error.message.endsWith("no booking field"), true);
 });
 
 test("a lookup into the collection the transform rewrites is refused when the migration is built", () => {
   const m2 = migrationWithLookups(migrationV1(), [
-    { as: "other", collection: "expo", key: () => undefined },
+    { as: "other", collection: "league", key: () => undefined },
   ]);
   assertThrows(
     () =>
@@ -306,7 +306,7 @@ test("a lookup into the collection the transform rewrites is refused when the mi
         migrationBuilder({ schemas: SCHEMAS, parentSchemas: SCHEMAS }),
       ),
     Error,
-    'lookup "other" reads "expo"',
+    'lookup "other" reads "league"',
   );
 });
 
@@ -319,15 +319,15 @@ test("mongodb, not strict: a document whose key fails is skipped, the others are
       m1.migrate(migrationBuilder({ schemas: SCHEMAS })).operations,
       "up",
     );
-    await db.collection("sessions").insertMany(SESSIONS as never);
-    await db.collection("links").insertMany(LINKS as never);
+    await db.collection("bookings").insertMany(BOOKINGS as never);
+    await db.collection("vouchers").insertMany(VOUCHERS as never);
     const m2 = migrationWithLookups(m1, [
       {
-        as: "session",
-        collection: "sessions",
+        as: "booking",
+        collection: "bookings",
         key: (doc) => {
-          if (doc.sessionId === "session:s2") return { not: "a key" } as never;
-          return typeof doc.sessionId === "string" ? doc.sessionId : undefined;
+          if (doc.bookingId === "booking:s2") return { not: "a key" } as never;
+          return typeof doc.bookingId === "string" ? doc.bookingId : undefined;
         },
       },
       LOOKUPS[1],
@@ -341,11 +341,11 @@ test("mongodb, not strict: a document whose key fails is skipped, the others are
       "up",
     );
     const docs = (await db
-      .collection("expo")
+      .collection("league")
       .find({} as never)
       .toArray()) as Record<string, unknown>[];
-    const owners = Object.fromEntries(ownersBySession(docs));
-    assertEquals(owners["session:s1"], "org:1");
-    assertEquals(owners["session:s2"], null);
+    const owners = Object.fromEntries(ownersByBooking(docs));
+    assertEquals(owners["booking:s1"], "club:1");
+    assertEquals(owners["booking:s2"], null);
   });
 });

@@ -22,8 +22,10 @@ import { migrationDefinition } from "../../src/migration/definition.ts";
 import { migrationBuilder } from "../../src/migration/builder.ts";
 import { createMongodbApplier } from "../../src/migration/appliers/mongodb.ts";
 import { markMigrationAsApplied } from "../../src/migration/state.ts";
+import type { MigrationRule } from "../../src/migration/types.ts";
 import {
   getValidatorSuspension,
+  namesOfClosedCollections,
   recordValidatorSuspension,
   VALIDATOR_GUARD_COLLECTION,
 } from "../../src/migration/validator-guard.ts";
@@ -160,6 +162,114 @@ test("validator guard: an interrupted run is found and repaired explicitly", asy
     assertEquals(await repairSuspendedValidators(db, [m], () => {}), false);
   });
 });
+
+/** The database of a run killed as it drops `name`: nothing it sends after that
+ *  reaches the server. */
+function killedAtTheDropOf(db: Db, name: string): Db {
+  let dead = false;
+  const mortal = <T extends object>(target: T): T =>
+    new Proxy(target, {
+      get(target, property) {
+        const value = Reflect.get(target, property, target);
+        if (typeof value !== "function") return value;
+        return (...args: unknown[]) => {
+          dead ||=
+            property === "drop" &&
+            Reflect.get(target, "collectionName") === name;
+          if (dead) throw new Error("killed");
+          const result = Reflect.apply(value, target, args);
+          return property === "collection" ? mortal(result) : result;
+        };
+      },
+    });
+  return mortal(db);
+}
+
+for (const head of ["none", "undeclared", "declared"] as const) {
+  test(`validator guard: a source closed by a run that died accepts writes again (${head} at the applied head)`, async () => {
+    await withDatabase(`vguard-closed-${head}`, async (db) => {
+      const before = migrationDefinition("001", "before", {
+        parent: null,
+        schemas: {
+          collections: {
+            ...(head === "declared" && {
+              inbox: { _id: v.string(), text: v.string() },
+            }),
+          },
+        },
+        migrate: (b) =>
+          head === "declared"
+            ? b.createCollection("inbox").end().compile()
+            : b.compile(),
+      });
+      const consuming = migrationDefinition("002", "consuming", {
+        parent: before,
+        schemas: { collections: {} },
+        migrate: (b) => b.compile(),
+      });
+      if (head === "declared") {
+        const { operations } = before.migrate(
+          migrationBuilder({ schemas: before.schemas }),
+        );
+        await createMongodbApplier(db, before).applyMigration(operations, "up");
+      } else {
+        await db.createCollection("inbox", {
+          validator: { text: { $type: "string" } },
+          validationLevel: "moderate",
+          validationAction: "warn",
+        });
+      }
+      if (head !== "none") {
+        await markMigrationAsApplied(db, before.id, before.name, 0);
+      }
+      const inbox = db.collection<{ _id: string; text: string }>("inbox");
+      const optionsOf = async () =>
+        (await db.listCollections({ name: "inbox" }).toArray()).map(
+          (info) => (info as { options?: object }).options,
+        );
+      const options = await optionsOf();
+      await inbox.insertOne({ _id: "a", text: "first" });
+
+      const dying = createMongodbApplier(
+        killedAtTheDropOf(db, "inbox"),
+        consuming,
+      );
+      const operations: MigrationRule[] = [
+        {
+          type: "flow_to_scope",
+          from: { kind: "collection", name: "inbox" },
+          into: { collection: "archive" },
+          scope: () => "tenant:1",
+          toType: () => "note",
+          sourceDisposition: "consume",
+        },
+      ];
+      await assertRejects(() => dying.applyMigration(operations, "up"));
+      await assertRejects(
+        () => inbox.insertOne({ _id: "b", text: "refused" }),
+        Error,
+        "Document failed validation",
+      );
+      assertEquals(await namesOfClosedCollections(db), ["inbox"]);
+
+      const lines: string[] = [];
+      const migrations = head === "none" ? [] : [before];
+      assert(
+        await repairSuspendedValidators(db, migrations, (line) =>
+          lines.push(line),
+        ),
+      );
+      assert(lines[0].includes("every write is refused by: inbox"), lines[0]);
+      assertEquals(await optionsOf(), options);
+      await inbox.insertOne({ _id: "b", text: "accepted" });
+      assertEquals(await getValidatorSuspension(db), null);
+      assertEquals(
+        await repairSuspendedValidators(db, migrations, () => {}),
+        false,
+      );
+    });
+  });
+}
 
 test("validator guard: a normal migration does not report its own restore as a leftover", async () => {
   await withDatabase("vguard-quiet", async (db) => {

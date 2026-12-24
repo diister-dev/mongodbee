@@ -11,12 +11,12 @@ import { getSessionContext, outsideTransaction } from "../src/session.ts";
 import { afterCommit, insideTransaction } from "../src/transaction-scope.ts";
 import { increment, pull, push } from "../src/update-operators.ts";
 
-const EXPO = "exposition:expoaaaaa01";
+const LEAGUE = "league:leagaaaaa01";
 
 const board = (db: Db) =>
   scopedMultiCollection(db, "board", {
     schemaManagement: "auto",
-    scope: refId("exposition"),
+    scope: refId("league"),
     types: {
       post: {
         title: v.string(),
@@ -48,23 +48,23 @@ const post = (title: string, rank: number) => ({
 test("outsideTransaction: a typed write inside it survives the caller's rollback", async (t) => {
   await withDatabase(t.name, async (db) => {
     const catalog = await board(db);
-    const expo = catalog.scope(EXPO);
-    const id = await expo.insertOne("post", post("a", 1));
-    const claim = await expo.insertOne("post", post("claim", 1));
+    const league = catalog.scope(LEAGUE);
+    const id = await league.insertOne("post", post("a", 1));
+    const claim = await league.insertOne("post", post("claim", 1));
     const { withSession, getSession } = getSessionContext(db.client);
     let ranImmediately = false;
 
     await assertRejects(
       () =>
         withSession(async () => {
-          await expo.updateOne("post", id, { rank: increment(1) });
+          await league.updateOne("post", id, { rank: increment(1) });
           await outsideTransaction(async () => {
             assertEquals(getSession(), undefined);
             assertEquals(insideTransaction(), false);
             await afterCommit(() => {
               ranImmediately = true;
             });
-            await expo.updateOne("post", claim, {
+            await league.updateOne("post", claim, {
               "lifecycle.count": increment(1),
             });
           });
@@ -75,8 +75,8 @@ test("outsideTransaction: a typed write inside it survives the caller's rollback
       "abort",
     );
 
-    assertEquals((await expo.getById("post", id)).rank, 1);
-    assertEquals((await expo.getById("post", claim)).lifecycle.count, 1);
+    assertEquals((await league.getById("post", id)).rank, 1);
+    assertEquals((await league.getById("post", claim)).lifecycle.count, 1);
     assertEquals(ranImmediately, true);
   });
 });
@@ -84,8 +84,8 @@ test("outsideTransaction: a typed write inside it survives the caller's rollback
 test("outsideTransaction: a withSession inside it is a transaction of its own", async (t) => {
   await withDatabase(t.name, async (db) => {
     const catalog = await board(db);
-    const expo = catalog.scope(EXPO);
-    const id = await expo.insertOne("post", post("a", 1));
+    const league = catalog.scope(LEAGUE);
+    const id = await league.insertOne("post", post("a", 1));
     const { withSession } = getSessionContext(db.client);
 
     await assertRejects(
@@ -94,7 +94,7 @@ test("outsideTransaction: a withSession inside it is a transaction of its own", 
           await outsideTransaction(() =>
             withSession(async (inner) => {
               assert(inner !== undefined && inner !== outer);
-              await expo.updateOne("post", id, { rank: increment(5) });
+              await league.updateOne("post", id, { rank: increment(5) });
             }),
           );
           throw new Error("abort");
@@ -102,18 +102,18 @@ test("outsideTransaction: a withSession inside it is a transaction of its own", 
       Error,
       "abort",
     );
-    assertEquals((await expo.getById("post", id)).rank, 6);
+    assertEquals((await league.getById("post", id)).rank, 6);
   });
 });
 
 test("findOneAndUpdate: sort picks the head, upsert creates and returns", async (t) => {
   await withDatabase(t.name, async (db) => {
-    const expo = (await board(db)).scope(EXPO);
-    await expo.insertOne("post", post("late", 3));
-    await expo.insertOne("post", post("head", 1));
-    await expo.insertOne("post", post("middle", 2));
+    const league = (await board(db)).scope(LEAGUE);
+    await league.insertOne("post", post("late", 3));
+    await league.insertOne("post", post("head", 1));
+    await league.insertOne("post", post("middle", 2));
 
-    const promoted = await expo.findOneAndUpdate(
+    const promoted = await league.findOneAndUpdate(
       "post",
       { status: "waitlisted" },
       { status: "confirmed" },
@@ -122,7 +122,7 @@ test("findOneAndUpdate: sort picks the head, upsert creates and returns", async 
     assertEquals(promoted?.title, "head");
     assertEquals(promoted?.status, "confirmed");
 
-    const created = await expo.findOneAndUpdate(
+    const created = await league.findOneAndUpdate(
       "post",
       { title: "fresh" },
       { rank: increment(4) },
@@ -137,7 +137,7 @@ test("findOneAndUpdate: sort picks the head, upsert creates and returns", async 
     );
     assertEquals(created?.title, "fresh");
     assertEquals(created?.rank, 4);
-    assertEquals(created?._scope, EXPO);
+    assertEquals(created?._scope, LEAGUE);
   });
 });
 
@@ -171,10 +171,10 @@ test("multiCollection findOneAndUpdate: sort and upsert", async (t) => {
 
 test("arrayFilters: positional paths update the matching items, checked against the item schema", async (t) => {
   await withDatabase(t.name, async (db) => {
-    const expo = (await board(db)).scope(EXPO);
-    const id = await expo.insertOne("post", post("a", 1));
+    const league = (await board(db)).scope(LEAGUE);
+    const id = await league.insertOne("post", post("a", 1));
 
-    await expo.updateOne(
+    await league.updateOne(
       "post",
       id,
       {
@@ -183,14 +183,14 @@ test("arrayFilters: positional paths update the matching items, checked against 
       },
       { arrayFilters: [{ "c.id": "c1" }] },
     );
-    await expo.updateWhere(
+    await league.updateWhere(
       "post",
       { _id: id },
       { "comments.$[c].reactions": pull("seen") },
       { arrayFilters: [{ "c.id": "c2" }] },
     );
 
-    const stored = await expo.getById("post", id);
+    const stored = await league.getById("post", id);
     assertEquals(stored.comments, [
       { id: "c1", text: "edited", reactions: ["like"] },
       { id: "c2", text: "second", reactions: [] },
@@ -198,7 +198,7 @@ test("arrayFilters: positional paths update the matching items, checked against 
 
     await assertRejects(
       () =>
-        expo.updateOne(
+        league.updateOne(
           "post",
           id,
           { "comments.$[c].text": 3 as never },
@@ -208,7 +208,7 @@ test("arrayFilters: positional paths update the matching items, checked against 
     );
     await assertRejects(
       () =>
-        expo.updateOne(
+        league.updateOne(
           "post",
           id,
           { "comments.$[c].reactions": push(7 as never) },
@@ -251,21 +251,21 @@ test("multiCollection arrayFilters on updateOne and findOneAndUpdate", async (t)
 
 test("scoped dot paths are typed in updates and filters", async (t) => {
   await withDatabase(t.name, async (db) => {
-    const expo = (await board(db)).scope(EXPO);
-    const id = await expo.insertOne("post", post("a", 1));
-    await expo.updateOne("post", id, { "lifecycle.phase": "live" });
-    const live = await expo.find("post", { "lifecycle.phase": "live" });
+    const league = (await board(db)).scope(LEAGUE);
+    const id = await league.insertOne("post", post("a", 1));
+    await league.updateOne("post", id, { "lifecycle.phase": "live" });
+    const live = await league.find("post", { "lifecycle.phase": "live" });
     assertEquals(live.length, 1);
-    await expo.updateWhere(
+    await league.updateWhere(
       "post",
       { "lifecycle.phase": "live" },
       { "lifecycle.count": increment(2) },
     );
-    assertEquals((await expo.getById("post", id)).lifecycle.count, 2);
+    assertEquals((await league.getById("post", id)).lifecycle.count, 2);
 
     const typed = () =>
       // @ts-expect-error a number on a string dot path
-      expo.updateOne("post", id, { "lifecycle.phase": 3 });
+      league.updateOne("post", id, { "lifecycle.phase": 3 });
     await typed().catch(() => undefined);
   });
 });
@@ -273,10 +273,10 @@ test("scoped dot paths are typed in updates and filters", async (t) => {
 test("findProject: nested dot paths return the nested shape", async (t) => {
   await withDatabase(t.name, async (db) => {
     const catalog = await board(db);
-    const expo = catalog.scope(EXPO);
-    const id = await expo.insertOne("post", post("a", 1));
+    const league = catalog.scope(LEAGUE);
+    const id = await league.insertOne("post", post("a", 1));
 
-    const rows = await expo.findProject("post", [
+    const rows = await league.findProject("post", [
       "lifecycle.phase",
       "comments.id",
     ]);
@@ -288,7 +288,7 @@ test("findProject: nested dot paths return the nested shape", async (t) => {
       {
         _id: id,
         _type: "post",
-        _scope: EXPO,
+        _scope: LEAGUE,
         lifecycle: { phase: "draft" },
         comments: [{ id: "c1" }, { id: "c2" }],
       },

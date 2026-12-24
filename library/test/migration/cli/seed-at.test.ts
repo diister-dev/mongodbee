@@ -28,7 +28,7 @@ const BROKEN = "2026_03_01_0900_SEEDAT3@broken";
 
 const ITEMS_V1 = `{ _id: dbId("item"), code: withIndex(v.pipe(v.string(), v.minLength(1)), { unique: true }), label: v.string() }`;
 const ITEMS_V2 = `{ _id: dbId("item"), code: withIndex(v.pipe(v.string(), v.minLength(1)), { unique: true }), title: v.string() }`;
-const EXPOSITIONS = `{ _id: refId("exposition"), name: v.string() }`;
+const LEAGUES = `{ _id: refId("league"), name: v.string() }`;
 const BADGE_V1 = `{ _id: dbId("badge"), label: withIndex(v.pipe(v.string(), v.minLength(1)), { unique: true }) }`;
 const BADGE_V2 = `{ _id: dbId("badge"), label: withIndex(v.pipe(v.string(), v.minLength(1)), { unique: true }), shout: v.string() }`;
 
@@ -36,7 +36,7 @@ const MOVE_BODY = `b.collection("items").transform({
     up: (doc) => { const { label, ...rest } = doc; return { ...rest, title: String(label).toUpperCase() }; },
     down: (doc) => { const { title, ...rest } = doc; return { ...rest, label: String(title).toLowerCase() }; },
   }).end()
-  .multiModelInstances("exposition").type("badge").transform({
+  .multiModelInstances("league").type("badge").transform({
     up: (doc) => ({ ...doc, shout: String(doc.label).toUpperCase() }),
     down: (doc) => { const { shout, ...rest } = doc; return rest; },
   }).end().end()
@@ -68,8 +68,8 @@ export default migrationDefinition(${JSON.stringify(id)}, ${JSON.stringify(id.sp
 `;
 }
 
-const V1 = `{ collections: { items: ${ITEMS_V1}, archive: { _id: dbId("archive"), n: v.number() }, expositions: ${EXPOSITIONS} }, multiModels: { exposition: { badge: ${BADGE_V1} } } }`;
-const V2 = `{ collections: { items: ${ITEMS_V2}, archive_v2: { _id: dbId("archive"), n: v.number() }, expositions: ${EXPOSITIONS} }, multiModels: { exposition: { badge: ${BADGE_V2} } } }`;
+const V1 = `{ collections: { items: ${ITEMS_V1}, archive: { _id: dbId("archive"), n: v.number() }, leagues: ${LEAGUES} }, multiModels: { league: { badge: ${BADGE_V1} } } }`;
+const V2 = `{ collections: { items: ${ITEMS_V2}, archive_v2: { _id: dbId("archive"), n: v.number() }, leagues: ${LEAGUES} }, multiModels: { league: { badge: ${BADGE_V2} } } }`;
 
 interface ProjectOptions {
   readonly withBroken?: boolean;
@@ -113,8 +113,7 @@ export const schemas = ${V2};
   await writeFile(
     `${dir}/scenario.ts`,
     `export const scenario = { name: "seed-at", birth: ${JSON.stringify(BIRTH)}, shape: ${
-      options.scenarioShape ??
-      "{ items: 4, archive: 3, expositions: 2, badge: 3 }"
+      options.scenarioShape ?? "{ items: 4, archive: 3, leagues: 2, badge: 3 }"
     }${options.scenarioStages ? `, stages: ${options.scenarioStages}` : ""} };`,
   );
 }
@@ -170,10 +169,7 @@ test({
         at: BIRTH,
         json: true,
       });
-      const instances = await discoverMultiCollectionInstances(
-        db,
-        "exposition",
-      );
+      const instances = await discoverMultiCollectionInstances(db, "league");
       assertEquals(instances.length, 2);
       for (const name of instances) {
         const history = await getMultiCollectionMigrations(db, name);
@@ -336,7 +332,7 @@ test({
     await withProject({}, async (dir, db) => {
       await writeFile(
         `${dir}/scenario.ts`,
-        `export const scenario = { name: "dup", birth: ${JSON.stringify(BIRTH)}, shape: { items: 3, archive: 0, expositions: 1, badge: 1 }, rules: { items: { code: () => "same" } } };`,
+        `export const scenario = { name: "dup", birth: ${JSON.stringify(BIRTH)}, shape: { items: 3, archive: 0, leagues: 1, badge: 1 }, rules: { items: { code: () => "same" } } };`,
       );
       await assertRejects(
         () =>
@@ -408,7 +404,7 @@ test({
     await withProject({ withBroken: true }, async (dir, db) => {
       await writeFile(
         `${dir}/scenario.ts`,
-        `export const scenario = { name: "real", birth: ${JSON.stringify(BIRTH)}, shape: { items: 3, archive: 1, expositions: 1, badge: 1 }, rules: { items: { code: (c) => "real-" + c.index } } };`,
+        `export const scenario = { name: "real", birth: ${JSON.stringify(BIRTH)}, shape: { items: 3, archive: 1, leagues: 1, badge: 1 }, rules: { items: { code: (c) => "real-" + c.index } } };`,
       );
       await assertRejects(
         () =>

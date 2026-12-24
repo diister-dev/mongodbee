@@ -5,22 +5,19 @@ import { notPersonal, personal, personId } from "../../src/privacy/mod.ts";
 import { dbId, refId } from "../../src/ids.ts";
 
 test("extractIdPrefix reads the space through privacy wrappers on a refId or dbId", () => {
-  assertEquals(extractIdPrefix(refId("exposition")), "exposition");
+  assertEquals(extractIdPrefix(refId("league")), "league");
   assertEquals(
-    extractIdPrefix(notPersonal(refId("exposition"), "event")),
-    "exposition",
+    extractIdPrefix(notPersonal(refId("league"), "event")),
+    "league",
   );
   assertEquals(
-    extractIdPrefix(personal(refId("business_scan"), { of: "participant" })),
-    "business_scan",
+    extractIdPrefix(personal(refId("sighting"), { of: "player" })),
+    "sighting",
   );
   assertEquals(
-    extractIdPrefix(personal(dbId("badge"), { of: "participantId" })),
+    extractIdPrefix(personal(dbId("badge"), { of: "playerId" })),
     "badge",
   );
   assertEquals(extractIdPrefix(personId("user")), "user");
-  assertEquals(
-    extractIdPrefix(personId("participant", { of: ["user"] })),
-    "participant",
-  );
+  assertEquals(extractIdPrefix(personId("player", { of: ["user"] })), "player");
 });

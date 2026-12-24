@@ -39,15 +39,15 @@ const personPhone = <T extends Schema>(schema: T) =>
 const idString = <T extends Schema>(schema: T) =>
   personal(schema, { role: "technical", treatment: { extract: "remap" } });
 const vocabulary = <T extends Schema>(schema: T) =>
-  notPersonal(schema, "platform vocabulary, joins on its value");
-const personRefId = <T extends Schema>(schema: T) =>
+  notPersonal(schema, "fixed vocabulary, joins on its value");
+const holderId = <T extends Schema>(schema: T) =>
   v.pipe(schema, v.metadata({ [PRIVACY_SYMBOL]: { kind: "person", of: [] } }));
 
-const FieldValueSchema = v.object({
-  t: vocabulary(v.string()),
-  v: v.unknown(),
-  o: v.object({
-    source: v.picklist(["flow", "dashboard", "import", "system"]),
+const AnswerSchema = v.object({
+  kind: vocabulary(v.string()),
+  value: v.unknown(),
+  by: v.object({
+    channel: v.picklist(["form", "coach", "file", "robot"]),
     ref: v.string(),
   }),
 });
@@ -70,89 +70,89 @@ export const SCHEMAS = {
         ),
       ),
     },
-    "+emails": {
-      _id: dbId("email"),
-      templateId: vocabulary(v.string()),
-      expositionId: v.nullable(idString(v.string())),
+    "+letters": {
+      _id: dbId("letter"),
+      letter: vocabulary(v.string()),
+      leagueId: v.nullable(idString(v.string())),
       to: personEmail(EmailSchema),
-      recipientUserId: v.nullable(idString(v.string())),
-      status: v.picklist(["PENDING", "SENT"]),
-      idempotencyKey: withIndex(v.string(), { unique: true }),
-      devSnapshot: v.optional(
+      toUserId: v.nullable(idString(v.string())),
+      status: v.picklist(["queued", "sent"]),
+      dedupeKey: withIndex(v.string(), { unique: true }),
+      preview: v.optional(
         v.object({ subject: v.string(), html: v.string(), text: v.string() }),
       ),
       createdAt: v.date(),
     },
   },
   multiCollections: {
-    "+entreprises": {
-      entreprise: {
-        _id: dbId("entreprise"),
+    "+sponsors": {
+      sponsor: {
+        _id: dbId("sponsor"),
         identity: v.object({
           displayName: v.string(),
-          legalName: v.nullable(v.string()),
+          registeredName: v.nullable(v.string()),
         }),
         contact: v.object({
           email: personEmail(EmailSchema),
           phone: v.nullable(v.string()),
         }),
-        createdByUserId: refId("user"),
+        foundedBy: refId("user"),
       },
-      member: {
-        _id: personal(dbId("member"), { of: "userId" }),
-        tenantId: refId("entreprise"),
+      delegate: {
+        _id: personal(dbId("delegate"), { of: "userId" }),
+        sponsorId: refId("sponsor"),
         userId: refId("user"),
         role: vocabulary(v.string()),
       },
     },
   },
   scopedMultiCollections: {
-    "+expositions": {
-      scope: refId("exposition"),
+    "+leagues": {
+      scope: refId("league"),
       types: {
-        information: {
-          _id: refId("exposition"),
+        overview: {
+          _id: refId("league"),
           name: v.pipe(v.string(), v.minLength(3)),
-          createdBy: refId("user"),
-          entreprise: refId("entreprise"),
+          openedBy: refId("user"),
+          mainSponsor: refId("sponsor"),
         },
-        field_definition: {
-          _id: dbId("field_definition"),
+        question: {
+          _id: dbId("question"),
           key: vocabulary(v.string()),
-          typeId: vocabulary(v.string()),
+          answerKind: vocabulary(v.string()),
           label: v.record(v.string(), v.string()),
         },
-        expo_organization: {
-          _id: refId("expo_organization"),
-          entrepriseId: v.optional(refId("entreprise")),
+        club: {
+          _id: refId("club"),
+          sponsorId: v.optional(refId("sponsor")),
           displayName: v.string(),
         },
-        accountless_identity: {
-          _id: personRefId(refId("accountless_identity")),
+        guest_profile: {
+          _id: holderId(refId("guest_profile")),
           email: personEmail(EmailSchema),
           firstname: personName(v.string(), "firstname"),
           lastname: personName(v.string(), "lastname"),
           phone: v.optional(personPhone(v.string())),
         },
-        participant: {
-          _id: personId("participant", {
-            of: ["user", "accountless_identity"],
+        player: {
+          _id: personId("player", {
+            of: ["user", "guest_profile"],
           }),
-          personRef: v.variant("kind", [
+          holder: v.variant("kind", [
             v.object({ kind: v.literal("user"), userId: refId("user") }),
             v.object({
-              kind: v.literal("accountless"),
-              accountlessIdentityId: refId("accountless_identity"),
+              kind: v.literal("guest"),
+              guestProfileId: refId("guest_profile"),
             }),
           ]),
           status: v.picklist(["pending", "active", "withdrawn"]),
-          fields: dynamic(v.record(v.string(), FieldValueSchema)),
+          fields: dynamic(v.record(v.string(), AnswerSchema)),
           updatedAt: v.date(),
         },
-        exhibitor_contact: {
-          _id: personal(dbId("exhibitor_contact"), { of: "participantId" }),
-          exhibitorId: refId("expo_organization"),
-          participantId: refId("participant"),
+        scout_note: {
+          _id: personal(dbId("scout_note"), { of: "playerId" }),
+          scoutId: refId("club"),
+          playerId: refId("player"),
           comments: v.array(
             v.object({
               from: refId("user"),
@@ -162,14 +162,14 @@ export const SCHEMAS = {
         },
       },
     },
-    "+scans": {
-      scope: refId("exposition"),
+    "+sightings": {
+      scope: refId("league"),
       types: {
-        business_scan: {
-          _id: personal(dbId("business_scan"), { of: "participantId" }),
-          participantId: refId("participant"),
-          scannedBy: refId("user"),
-          exhibitorId: refId("expo_organization"),
+        sighting: {
+          _id: personal(dbId("sighting"), { of: "playerId" }),
+          playerId: refId("player"),
+          seenBy: refId("user"),
+          scoutId: refId("club"),
           at: v.date(),
         },
       },
@@ -178,7 +178,7 @@ export const SCHEMAS = {
 };
 
 const origin = {
-  "o.ref": { role: "technical", treatment: { extract: "remap" } },
+  "by.ref": { role: "technical", treatment: { extract: "remap" } },
 } satisfies DynamicResolution;
 
 const NAME_KEYS: Readonly<Record<string, "firstname" | "lastname">> = {
@@ -189,28 +189,28 @@ const KEPT_TYPES: ReadonlySet<string> = new Set([
   "number",
   "boolean",
   "date",
-  "enum_single",
-  "enum_multi",
+  "choice",
+  "choices",
 ]);
 
-function isFieldValue(value: unknown): value is { t: string } {
+function isAnswer(value: unknown): value is { kind: string } {
   return (
     typeof value === "object" &&
     value !== null &&
-    typeof (value as { t?: unknown }).t === "string"
+    typeof (value as { kind?: unknown }).kind === "string"
   );
 }
 
 export function resolveDynamic(
   unit: DynamicUnit,
 ): DynamicResolution | typeof SKIP_DYNAMIC {
-  if (!isFieldValue(unit.value)) return SKIP_DYNAMIC;
-  const type = unit.value.t;
+  if (!isAnswer(unit.value)) return SKIP_DYNAMIC;
+  const type = unit.value.kind;
   const name = NAME_KEYS[unit.key];
   if (type === "email") {
     return {
       ...origin,
-      v: {
+      value: {
         role: "direct",
         space: "email",
         consistent: "person",
@@ -221,7 +221,7 @@ export function resolveDynamic(
   if (type === "phone") {
     return {
       ...origin,
-      v: {
+      value: {
         role: "direct",
         space: "phone",
         consistent: "person",
@@ -232,7 +232,7 @@ export function resolveDynamic(
   if (type === "text" && name !== undefined) {
     return {
       ...origin,
-      v: {
+      value: {
         role: "direct",
         space: name,
         consistent: "person",
@@ -240,14 +240,14 @@ export function resolveDynamic(
       },
     };
   }
-  if (KEPT_TYPES.has(type)) return { ...origin, v: { role: "technical" } };
-  if (type === "ref_participant") {
+  if (KEPT_TYPES.has(type)) return { ...origin, value: { role: "technical" } };
+  if (type === "player_link") {
     return {
       ...origin,
-      v: { role: "technical", treatment: { extract: "remap" } },
+      value: { role: "technical", treatment: { extract: "remap" } },
     };
   }
-  return { ...origin, v: { role: "content", schema: v.string() } };
+  return { ...origin, value: { role: "content", schema: v.string() } };
 }
 
 const FIRSTNAMES = [
@@ -319,17 +319,17 @@ function ulidAt(time: number, random: () => number): string {
 
 export interface World {
   readonly users: Record<string, unknown>[];
-  readonly emails: Record<string, unknown>[];
-  readonly entreprises: Record<string, unknown>[];
-  readonly expositions: Record<string, unknown>[];
-  readonly scans: Record<string, unknown>[];
+  readonly letters: Record<string, unknown>[];
+  readonly sponsors: Record<string, unknown>[];
+  readonly leagues: Record<string, unknown>[];
+  readonly sightings: Record<string, unknown>[];
 }
 
 export const SIZES = {
-  expositions: 5,
+  leagues: 5,
   users: 200,
-  accountless: 50,
-  scans: 2000,
+  guest: 50,
+  sightings: 2000,
 } as const;
 
 export function buildWorld(seed = 1): World {
@@ -363,34 +363,34 @@ export function buildWorld(seed = 1): World {
       notes: [
         {
           authorId: users[0]._id,
-          body: `Appelé ${user.firstname} ${user.lastname} au sujet de sa facture`,
+          body: `Appelé ${user.firstname} ${user.lastname} au sujet de son match`,
           createdAt: at(),
         },
       ],
     });
   }
 
-  const entreprises: Record<string, unknown>[] = [];
+  const sponsors: Record<string, unknown>[] = [];
   for (let i = 0; i < 10; i++) {
     const owner = users[i];
-    const tenant = id("entreprise");
-    entreprises.push({
-      _id: tenant,
-      _type: "entreprise",
+    const sponsorId = id("sponsor");
+    sponsors.push({
+      _id: sponsorId,
+      _type: "sponsor",
       identity: {
         displayName: `Ateliers ${owner.lastname} ${i}`,
-        legalName: null,
+        registeredName: null,
       },
       contact: {
         email: owner.email,
         phone: `+3361234${String(i).padStart(4, "0")}`,
       },
-      createdByUserId: owner._id,
+      foundedBy: owner._id,
     });
-    entreprises.push({
-      _id: id("member"),
-      _type: "member",
-      tenantId: tenant,
+    sponsors.push({
+      _id: id("delegate"),
+      _type: "delegate",
+      sponsorId,
       userId: owner._id,
       role: "admin",
     });
@@ -402,103 +402,101 @@ export function buildWorld(seed = 1): World {
     lastname: pick(LASTNAMES),
     phone: `+3370000${String(i).padStart(4, "0")}`,
   }));
-  const expositions: Record<string, unknown>[] = [];
-  const scans: Record<string, unknown>[] = [];
-  const emails: Record<string, unknown>[] = [];
-  const expoIds = Array.from({ length: SIZES.expositions }, () =>
-    id("exposition"),
-  );
-  let accountlessLeft = SIZES.accountless;
-  expoIds.forEach((expo, e) => {
+  const leagues: Record<string, unknown>[] = [];
+  const sightings: Record<string, unknown>[] = [];
+  const letters: Record<string, unknown>[] = [];
+  const leagueIds = Array.from({ length: SIZES.leagues }, () => id("league"));
+  let guestLeft = SIZES.guest;
+  leagueIds.forEach((league, e) => {
     const push = (
       type: string,
       doc: Record<string, unknown>,
     ): Record<string, unknown> => {
-      const full = { ...doc, _type: type, _scope: expo };
-      expositions.push(full);
+      const full = { ...doc, _type: type, _scope: league };
+      leagues.push(full);
       return full;
     };
-    push("information", {
-      _id: expo,
-      name: `Salon ${e + 1} des métiers`,
-      createdBy: users[e]._id,
-      entreprise: entreprises[0]._id,
+    push("overview", {
+      _id: league,
+      name: `Ligue ${e + 1} du dimanche`,
+      openedBy: users[e]._id,
+      mainSponsor: sponsors[0]._id,
     });
-    for (const [key, typeId] of [
+    for (const [key, answerKind] of [
       ["firstname", "text"],
       ["lastname", "text"],
       ["email", "email"],
       ["phone", "phone"],
     ]) {
-      push("field_definition", {
-        _id: id("field_definition"),
+      push("question", {
+        _id: id("question"),
         key,
-        typeId,
+        answerKind,
         label: { fr: key },
       });
     }
-    const orgs = Array.from({ length: 6 }, (_, o) =>
-      push("expo_organization", {
-        _id: id("expo_organization"),
-        entrepriseId: entreprises[(o % 10) * 2]._id,
-        displayName: `Stand ${o} ${pick(LASTNAMES)}`,
+    const clubs = Array.from({ length: 6 }, (_, o) =>
+      push("club", {
+        _id: id("club"),
+        sponsorId: sponsors[(o % 10) * 2]._id,
+        displayName: `Club ${o} ${pick(LASTNAMES)}`,
       }),
     );
-    const participants: Record<string, unknown>[] = [];
+    const players: Record<string, unknown>[] = [];
     const fieldsOf = (
       person: { email: unknown; firstname: unknown; lastname: unknown },
       i: number,
     ) => {
-      const o = { source: "dashboard", ref: users[i % 20]._id as string };
+      const by = { channel: "coach", ref: users[i % 20]._id as string };
       const fields: Record<string, unknown> = {
-        firstname: { t: "text", v: person.firstname, o },
-        lastname: { t: "text", v: person.lastname, o },
-        email: { t: "email", v: person.email, o },
+        firstname: { kind: "text", value: person.firstname, by },
+        lastname: { kind: "text", value: person.lastname, by },
+        email: { kind: "email", value: person.email, by },
       };
       if (i % 3 === 0) {
         Object.assign(fields, {
-          job_title: {
-            t: "text",
-            v: `Responsable achats chez ${pick(LASTNAMES)} SA`,
-            o,
+          position: {
+            kind: "text",
+            value: `Ailier chez les ${pick(LASTNAMES)}`,
+            by,
           },
-          newsletter: { t: "boolean", v: i % 2 === 0, o },
-          visit_date: { t: "date", v: `2025-03-1${i % 9}`, o },
-          interests: { t: "enum_multi", v: ["robotique", "iot"], o },
+          captain: { kind: "boolean", value: i % 2 === 0, by },
+          first_game: { kind: "date", value: `2025-03-1${i % 9}`, by },
+          strokes: { kind: "choices", value: ["forehand", "volley"], by },
           bio: {
-            t: "textarea",
-            v: `Je suis ${person.firstname}, joignable au ${person.email}`,
-            o,
+            kind: "paragraph",
+            value: `Je suis ${person.firstname}, joignable au ${person.email}`,
+            by,
           },
         });
       }
-      if (i % 3 === 0 && participants.length > 0) {
-        fields.referrer = { t: "ref_participant", v: participants[0]._id, o };
+      if (i % 3 === 0 && players.length > 0) {
+        fields.referrer = { kind: "player_link", value: players[0]._id, by };
       }
       return fields;
     };
     users.forEach((user, i) => {
       if (random() > 0.95) return;
-      const participant = push("participant", {
-        _id: id("participant"),
-        personRef: { kind: "user", userId: user._id },
+      const player = push("player", {
+        _id: id("player"),
+        holder: { kind: "user", userId: user._id },
         status: "active",
         fields: fieldsOf(user, i),
         updatedAt: at(),
       });
-      participants.push(participant);
+      players.push(player);
       if (i % 2 === 0) {
-        emails.push({
-          _id: id("email"),
-          templateId: "core:participant_welcome",
-          expositionId: expo,
+        letters.push({
+          _id: id("letter"),
+          letter: "player_welcome",
+          leagueId: league,
           to: user.email,
-          recipientUserId: user._id,
-          status: "SENT",
-          idempotencyKey: `welcome:${participant._id}`,
-          devSnapshot: {
+          toUserId: user._id,
+          status: "sent",
+          dedupeKey: `welcome:${player._id}`,
+          preview: {
             subject: `Bienvenue ${user.firstname}`,
-            html: `<p>Bonjour ${user.firstname} ${user.lastname}, votre badge (${user.email}) est prêt.</p>`,
+            html: `<p>Bonjour ${user.firstname} ${user.lastname}, votre licence (${user.email}) est prête.</p>`,
             text: `Bonjour ${user.firstname} ${user.lastname}`,
           },
           createdAt: at(),
@@ -506,73 +504,73 @@ export function buildWorld(seed = 1): World {
       }
     });
     const share =
-      e === expoIds.length - 1
-        ? accountlessLeft
-        : Math.floor(SIZES.accountless / expoIds.length);
-    accountlessLeft -= share;
+      e === leagueIds.length - 1
+        ? guestLeft
+        : Math.floor(SIZES.guest / leagueIds.length);
+    guestLeft -= share;
     for (let a = 0; a < share; a++) {
       const person = persons[(e * 7 + a) % persons.length];
-      const identity = push("accountless_identity", {
-        _id: id("accountless_identity"),
+      const identity = push("guest_profile", {
+        _id: id("guest_profile"),
         ...person,
       });
-      participants.push(
-        push("participant", {
-          _id: id("participant"),
-          personRef: {
-            kind: "accountless",
-            accountlessIdentityId: identity._id,
+      players.push(
+        push("player", {
+          _id: id("player"),
+          holder: {
+            kind: "guest",
+            guestProfileId: identity._id,
           },
           status: "pending",
           fields: {
             ...fieldsOf(person, a),
             phone: {
-              t: "phone",
-              v: person.phone,
-              o: { source: "flow", ref: "flow_session:x" },
+              kind: "phone",
+              value: person.phone,
+              by: { channel: "form", ref: "form_entry:x" },
             },
           },
           updatedAt: at(),
         }),
       );
     }
-    participants.slice(0, 30).forEach((participant, c) => {
-      push("exhibitor_contact", {
-        _id: id("exhibitor_contact"),
-        exhibitorId: orgs[c % orgs.length]._id,
-        participantId: participant._id,
+    players.slice(0, 30).forEach((player, c) => {
+      push("scout_note", {
+        _id: id("scout_note"),
+        scoutId: clubs[c % clubs.length]._id,
+        playerId: player._id,
         comments: [
           {
             from: users[c]._id,
-            content: `Rappeler ${(participant.fields as Record<string, { v: unknown }>).firstname.v} mardi`,
+            content: `Rappeler ${(player.fields as Record<string, { value: unknown }>).firstname.value} mardi`,
           },
         ],
       });
     });
-    const perExpo = SIZES.scans / SIZES.expositions;
-    for (let s = 0; s < perExpo; s++) {
-      scans.push({
-        _id: id("business_scan"),
-        _type: "business_scan",
-        _scope: expo,
-        participantId: pick(participants)._id,
-        scannedBy: pick(users)._id,
-        exhibitorId: pick(orgs)._id,
+    const perLeague = SIZES.sightings / SIZES.leagues;
+    for (let s = 0; s < perLeague; s++) {
+      sightings.push({
+        _id: id("sighting"),
+        _type: "sighting",
+        _scope: league,
+        playerId: pick(players)._id,
+        seenBy: pick(users)._id,
+        scoutId: pick(clubs)._id,
         at: at(),
       });
     }
   });
   for (const user of users.slice(0, 100)) {
-    emails.push({
-      _id: id("email"),
-      templateId: "system:password_reset",
-      expositionId: null,
+    letters.push({
+      _id: id("letter"),
+      letter: "password_reset",
+      leagueId: null,
       to: user.email,
-      recipientUserId: user._id,
-      status: "PENDING",
-      idempotencyKey: `reset:${user._id}`,
+      toUserId: user._id,
+      status: "queued",
+      dedupeKey: `reset:${user._id}`,
       createdAt: at(),
     });
   }
-  return { users, emails, entreprises, expositions, scans };
+  return { users, letters, sponsors, leagues, sightings };
 }

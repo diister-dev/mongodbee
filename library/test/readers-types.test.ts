@@ -8,32 +8,32 @@ import { defineModel } from "../src/multi-collection-model.ts";
 import { from, scoped } from "../src/computed.ts";
 import { reader } from "../src/readers.ts";
 
-const Participant = defineType({
+const Player = defineType({
   schema: v.object({
     status: v.picklist(["active", "pending"]),
-    personRef: v.variant("kind", [
+    holder: v.variant("kind", [
       v.object({ kind: v.literal("user"), userId: v.string() }),
-      v.object({ kind: v.literal("accountless"), identityId: v.string() }),
+      v.object({ kind: v.literal("guest"), identityId: v.string() }),
     ]),
     secret: v.string(),
   }),
-  indexes: (f) => [index(f.personRef.userId)],
+  indexes: (f) => [index(f.holder.userId)],
 });
 
-const Model = defineModel("typed", { schema: { participant: Participant } });
+const Model = defineModel("typed", { schema: { player: Player } });
 const Typed = scoped(Model, refId("typed"));
 
 const participations = reader(
   "typed-participations",
-  from(Typed, "participant")
-    .by((p) => p.personRef.userId)
+  from(Typed, "player")
+    .by((p) => p.holder.userId)
     .where((p) => [p.status, ["active", "pending"]])
     .select(["status"]),
 );
 
 const single = reader(
   "typed-single",
-  from(Typed, "participant").one().select(["status"]),
+  from(Typed, "player").one().select(["status"]),
 );
 
 export async function typeChecks(): Promise<void> {
@@ -56,15 +56,11 @@ export async function typeChecks(): Promise<void> {
   // @ts-expect-error only a singleton reader can be primed
   await participations.primeFrom(async () => 1);
 
-  from(Typed, "participant")
+  from(Typed, "player")
     // @ts-expect-error a where value must be a value of its field
     .where((p) => [p.status, "actve"]);
 
-  const hop = from(Typed, "participant").through(
-    "participant",
-    Participant,
-    (p) => p.status,
-  );
+  const hop = from(Typed, "player").through("player", Player, (p) => p.status);
   // @ts-expect-error a reader reads one source, not through another
   hop.select(["status"]);
 

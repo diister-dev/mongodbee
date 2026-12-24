@@ -74,7 +74,7 @@ function richItem(label: string) {
 
 async function items(db: Db) {
   return await scopedMultiCollection(db, "+items", {
-    scope: refId("expo"),
+    scope: refId("league"),
     types: { item: richSchema },
   });
 }
@@ -88,13 +88,13 @@ function sameValue(a: unknown, b: unknown) {
 
 test("request memo: a memoized read is indistinguishable from a direct one", async () => {
   await withCountedDatabase(async (db) => {
-    const expo = (await items(db)).scope("expo:a");
-    const id = await expo.insertOne("item", richItem("one"));
-    await expo.insertOne("item", richItem("two"));
+    const league = (await items(db)).scope("league:a");
+    const id = await league.insertOne("item", richItem("one"));
+    await league.insertOne("item", richItem("two"));
 
-    const direct = await expo.getById("item", id);
-    const directList = await expo.find("item", {});
-    const directAggregate = await expo.aggregate(() => [
+    const direct = await league.getById("item", id);
+    const directList = await league.find("item", {});
+    const directAggregate = await league.aggregate(() => [
       { $match: { _type: "item" } },
       { $sort: { label: 1 } },
     ]);
@@ -102,16 +102,16 @@ test("request memo: a memoized read is indistinguishable from a direct one", asy
     await withRequestContext(
       async () => {
         for (let round = 0; round < 2; round++) {
-          const got = await expo.getById("item", id);
+          const got = await league.getById("item", id);
           sameValue(got, direct);
           assert(got.at instanceof Date);
           assert(got.ref instanceof BSON.ObjectId);
           assert(got.amount instanceof BSON.Decimal128);
           assert(got.blob instanceof BSON.Binary);
           assert(Object.is(got.nested.list[1].n, -0));
-          sameValue(await expo.find("item", {}), directList);
+          sameValue(await league.find("item", {}), directList);
           sameValue(
-            await expo.aggregate(() => [
+            await league.aggregate(() => [
               { $match: { _type: "item" } },
               { $sort: { label: 1 } },
             ]),
@@ -131,26 +131,26 @@ test("request memo: a memoized read is indistinguishable from a direct one", asy
 
 test("request memo: the first caller's mutations never reach a concurrent caller", async () => {
   await withCountedDatabase(async (db, reads) => {
-    const expo = (await items(db)).scope("expo:a");
-    const id = await expo.insertOne("item", richItem("one"));
+    const league = (await items(db)).scope("league:a");
+    const id = await league.insertOne("item", richItem("one"));
 
     const before = reads();
     await withRequestContext(
       async () => {
         const [first, second] = await Promise.all([
-          expo.getById("item", id).then((doc) => {
+          league.getById("item", id).then((doc) => {
             doc.label = "mutated";
             doc.nested.list.push({ n: 9, when: new Date() });
             doc.at.setFullYear(1999);
             return doc;
           }),
-          expo.getById("item", id),
+          league.getById("item", id),
         ]);
         assert(first !== second);
         assertEquals(second.label, "one");
         assertEquals(second.nested.list.length, 2);
         assertEquals(second.at.toISOString(), "2026-09-29T10:00:00.123Z");
-        const third = await expo.getById("item", id);
+        const third = await league.getById("item", id);
         assertEquals(third.label, "one");
         assertEquals(third.at.getUTCFullYear(), 2026);
       },
@@ -212,17 +212,17 @@ test("request memo: values that serialize alike but query differently stay apart
 
 test("request memo: the read recorder sees the rows of a loaded read", async () => {
   await withCountedDatabase(async (db) => {
-    const expo = (await items(db)).scope("expo:a");
-    const id = await expo.insertOne("item", richItem("one"));
+    const league = (await items(db)).scope("league:a");
+    const id = await league.insertOne("item", richItem("one"));
     const recorded: RecordedRead[] = [];
     await withRequestContext(
       () =>
         recordingReads(
           (read) => recorded.push(read),
           async () => {
-            await expo.getById("item", id);
-            await expo.getById("item", id);
-            await expo.find("item", {});
+            await league.getById("item", id);
+            await league.getById("item", id);
+            await league.find("item", {});
           },
         ),
       { memoizeReads: true },

@@ -129,10 +129,10 @@ test("delegation to a space that is not a person is an error", () => {
   const plan = buildPrivacyPlan({
     schemas: {
       collections: {
-        entreprises: { _id: dbId("entreprise"), name: v.string() },
+        sponsors: { _id: dbId("sponsor"), name: v.string() },
         staff: {
-          _id: personId("staff", { of: "entreprise" }),
-          entrepriseId: refId("entreprise"),
+          _id: personId("staff", { of: "sponsor" }),
+          sponsorId: refId("sponsor"),
           email: EmailSchema,
         },
       },
@@ -228,7 +228,7 @@ test("owner declared on a space that no field references is an error", () => {
   );
 });
 
-const EXPOSITION = {
+const LEAGUE = {
   collections: {
     "+users": {
       _id: personId("user"),
@@ -241,50 +241,50 @@ const EXPOSITION = {
       tags: notPersonal(v.array(v.string()), "admin vocabulary"),
       marketing: v.boolean(),
     },
-    "+accountless": {
-      _id: personId("accountless_identity"),
+    "+guest": {
+      _id: personId("guest_profile"),
       email: EmailSchema,
       firstname: v.string(),
     },
   },
   scopedMultiCollections: {
-    exposition: {
-      scope: refId("exposition"),
+    league: {
+      scope: refId("league"),
       types: {
-        information: {
-          _id: refId("exposition"),
+        overview: {
+          _id: refId("league"),
           title: v.string(),
           createdBy: refId("user"),
         },
-        participant: {
-          _id: personId("participant", {
-            of: ["user", "accountless_identity"],
+        player: {
+          _id: personId("player", {
+            of: ["user", "guest_profile"],
           }),
-          personRef: v.variant("kind", [
+          holder: v.variant("kind", [
             v.object({ kind: v.literal("user"), userId: refId("user") }),
             v.object({
-              kind: v.literal("accountless"),
-              accountlessIdentityId: refId("accountless_identity"),
+              kind: v.literal("guest"),
+              guestProfileId: refId("guest_profile"),
             }),
           ]),
           fields: v.record(
             v.string(),
-            v.object({ t: v.string(), v: v.unknown() }),
+            v.object({ kind: v.string(), value: v.unknown() }),
           ),
-          invitedBy: v.optional(refId("participant")),
+          invitedBy: v.optional(refId("player")),
         },
-        scan_history: {
-          _id: personal(dbId("scan_history"), { of: "participant" }),
-          participantId: refId("participant"),
-          scannedBy: v.nullable(refId("user")),
+        sighting_log: {
+          _id: personal(dbId("sighting_log"), { of: "player" }),
+          playerId: refId("player"),
+          seenBy: v.nullable(refId("user")),
           label: v.picklist(["security", "business"]),
           at: v.date(),
         },
-        badge: { participantId: refId("participant"), number: v.string() },
-        exhibitor_contact: {
-          _id: personal(dbId("exhibitor_contact"), { of: "participantId" }),
-          participantId: refId("participant"),
-          ownerId: v.optional(refId("participant")),
+        badge: { playerId: refId("player"), number: v.string() },
+        scout_note: {
+          _id: personal(dbId("scout_note"), { of: "playerId" }),
+          playerId: refId("player"),
+          ownerId: v.optional(refId("player")),
           comments: v.array(
             v.object({
               from: refId("user"),
@@ -297,16 +297,16 @@ const EXPOSITION = {
   },
 };
 
-test("exposition: persons, delegation, inference and declared owners across a scoped collection", () => {
-  const plan = buildPrivacyPlan({ schemas: EXPOSITION });
+test("league: persons, delegation, inference and declared owners across a scoped collection", () => {
+  const plan = buildPrivacyPlan({ schemas: LEAGUE });
   assertEquals([...plan.persons.keys()].sort(), [
-    "accountless_identity",
-    "participant",
+    "guest_profile",
+    "player",
     "user",
   ]);
-  assertEquals(plan.persons.get("participant")!.delegatesTo, [
+  assertEquals(plan.persons.get("player")!.delegatesTo, [
     "user",
-    "accountless_identity",
+    "guest_profile",
   ]);
 
   const users = "collections/+users/";
@@ -323,41 +323,36 @@ test("exposition: persons, delegation, inference and declared owners across a sc
   assertEquals(pathOf(plan, users, "tags").note, "admin vocabulary");
   assertEquals(pathOf(plan, users, "marketing").role, "technical");
 
-  const participant = "scopedMultiCollections/exposition/participant";
-  assertEquals(plan.targets.get(participant)!.owner.kind, "self");
+  const player = "scopedMultiCollections/league/player";
+  assertEquals(plan.targets.get(player)!.owner.kind, "self");
+  assertEquals(pathOf(plan, player, "holder.userId").relation, "delegation");
   assertEquals(
-    pathOf(plan, participant, "personRef.userId").relation,
+    pathOf(plan, player, "holder.guestProfileId").relation,
     "delegation",
   );
-  assertEquals(
-    pathOf(plan, participant, "personRef.accountlessIdentityId").relation,
-    "delegation",
-  );
-  assertEquals(pathOf(plan, participant, "personRef.kind").role, "technical");
-  assertEquals(pathOf(plan, participant, "invitedBy").relation, "mention");
-  assertEquals(pathOf(plan, participant, "fields.*.t").tier, "unknown");
-  assertEquals(pathOf(plan, participant, "fields.*.v").tier, "unknown");
+  assertEquals(pathOf(plan, player, "holder.kind").role, "technical");
+  assertEquals(pathOf(plan, player, "invitedBy").relation, "mention");
+  assertEquals(pathOf(plan, player, "fields.*.kind").tier, "unknown");
+  assertEquals(pathOf(plan, player, "fields.*.value").tier, "unknown");
 
-  const scan = plan.targets.get(
-    "scopedMultiCollections/exposition/scan_history",
+  const sighting = plan.targets.get(
+    "scopedMultiCollections/league/sighting_log",
   )!;
-  assertEquals(scan.owner.kind, "declared");
-  assertEquals(scan.owner.via, ["participantId"]);
-  assertEquals(scan.owner.chain, ["participant"]);
-  assertEquals(pathOf(plan, scan.key, "scannedBy").relation, "mention");
-  assertEquals(pathOf(plan, scan.key, "at").role, "technical");
+  assertEquals(sighting.owner.kind, "declared");
+  assertEquals(sighting.owner.via, ["playerId"]);
+  assertEquals(sighting.owner.chain, ["player"]);
+  assertEquals(pathOf(plan, sighting.key, "seenBy").relation, "mention");
+  assertEquals(pathOf(plan, sighting.key, "at").role, "technical");
 
-  const badge = plan.targets.get("scopedMultiCollections/exposition/badge")!;
+  const badge = plan.targets.get("scopedMultiCollections/league/badge")!;
   assertEquals(badge.space, "badge");
   assertEquals(badge.owner.kind, "inferred");
-  assertEquals(badge.owner.via, ["participantId"]);
+  assertEquals(badge.owner.via, ["playerId"]);
   assertEquals(pathOf(plan, badge.key, "number").tier, "unknown");
 
-  const contact = plan.targets.get(
-    "scopedMultiCollections/exposition/exhibitor_contact",
-  )!;
+  const contact = plan.targets.get("scopedMultiCollections/league/scout_note")!;
   assertEquals(contact.owner.kind, "declared");
-  assertEquals(contact.owner.via, ["participantId"]);
+  assertEquals(contact.owner.via, ["playerId"]);
   assertEquals(pathOf(plan, contact.key, "ownerId").relation, "mention");
   assertEquals(
     pathOf(plan, contact.key, "comments.*.from").relation,
@@ -365,11 +360,9 @@ test("exposition: persons, delegation, inference and declared owners across a sc
   );
   assertEquals(pathOf(plan, contact.key, "comments.*.content").role, "content");
 
-  const information = plan.targets.get(
-    "scopedMultiCollections/exposition/information",
-  )!;
-  assertEquals(information.owner.kind, "inferred");
-  assertEquals(information.owner.via, ["createdBy"]);
+  const overview = plan.targets.get("scopedMultiCollections/league/overview")!;
+  assertEquals(overview.owner.kind, "inferred");
+  assertEquals(overview.owner.via, ["createdBy"]);
 
   assertEquals(
     plan.findings.filter((f) => f.level === "error"),
@@ -410,20 +403,20 @@ test("exempt document: typed identifiers become none, person references stay men
     schemas: {
       collections: {
         users: { _id: personId("user"), email: EmailSchema },
-        entreprises: {
-          _id: notPersonal(dbId("entreprise"), "legal person"),
+        sponsors: {
+          _id: notPersonal(dbId("sponsor"), "legal person"),
           email: EmailSchema,
           createdBy: refId("user"),
         },
       },
     },
   });
-  const entreprises = plan.targets.get("collections/entreprises/")!;
-  assertEquals(entreprises.owner.kind, "exempt");
-  assertEquals(pathOf(plan, entreprises.key, "email").tier, "none");
-  assertEquals(pathOf(plan, entreprises.key, "createdBy").relation, "mention");
+  const sponsors = plan.targets.get("collections/sponsors/")!;
+  assertEquals(sponsors.owner.kind, "exempt");
+  assertEquals(pathOf(plan, sponsors.key, "email").tier, "none");
+  assertEquals(pathOf(plan, sponsors.key, "createdBy").relation, "mention");
   assertEquals(
-    pathOf(plan, entreprises.key, "createdBy").treatment.extract,
+    pathOf(plan, sponsors.key, "createdBy").treatment.extract,
     "remap",
   );
   assertEquals(
@@ -469,13 +462,13 @@ test("polymorphic reference: only the person option counts for ownership", () =>
     schemas: {
       collections: {
         users: { _id: personId("user"), email: EmailSchema },
-        entreprises: {
-          _id: notPersonal(dbId("entreprise"), "legal person"),
+        sponsors: {
+          _id: notPersonal(dbId("sponsor"), "legal person"),
           name: v.string(),
         },
         assets: {
           _id: dbId("asset"),
-          ownerRef: v.union([refId("user"), refId("entreprise")]),
+          ownerRef: v.union([refId("user"), refId("sponsor")]),
           size: v.number(),
         },
       },
@@ -485,7 +478,7 @@ test("polymorphic reference: only the person option counts for ownership", () =>
   assertEquals(assets.owner.kind, "inferred");
   assertEquals(assets.owner.spaces, ["user"]);
   const ref = pathOf(plan, assets.key, "ownerRef");
-  assertEquals(ref.spaces, ["user", "entreprise"]);
+  assertEquals(ref.spaces, ["user", "sponsor"]);
   assertEquals(ref.note, "polymorphic reference");
   assertEquals(ref.relation, "owner");
 });
@@ -517,12 +510,12 @@ test("treatment per direction: an audit reference is remapped on extract and kep
 });
 
 test("report: renders persons, owners, unknowns and findings", () => {
-  const plan = buildPrivacyPlan({ schemas: EXPOSITION });
+  const plan = buildPrivacyPlan({ schemas: LEAGUE });
   const text = renderPrivacyReport(plan);
   assertStringIncludes(text, "persons");
-  assertStringIncludes(text, "participant");
-  assertStringIncludes(text, "delegates to user | accountless_identity");
-  assertStringIncludes(text, "owner participant (declared via participantId)");
+  assertStringIncludes(text, "player");
+  assertStringIncludes(text, "delegates to user | guest_profile");
+  assertStringIncludes(text, "owner player (declared via playerId)");
   assertStringIncludes(text, "statusReason");
   assertStringIncludes(text, "UNKNOWN");
   assertStringIncludes(text, "summary");
@@ -645,9 +638,9 @@ test("dynamic: a data-driven subtree is delegated to a resolver, its static sign
             v.record(
               v.string(),
               v.object({
-                t: v.string(),
-                v: v.unknown(),
-                o: v.optional(v.picklist(["flow", "dashboard"])),
+                kind: v.string(),
+                value: v.unknown(),
+                by: v.optional(v.picklist(["form", "coach"])),
               }),
             ),
           ),
@@ -657,16 +650,16 @@ test("dynamic: a data-driven subtree is delegated to a resolver, its static sign
   });
   const root = pathOf(plan, "collections/forms/", "fields");
   assertEquals([root.tier, root.role], ["declared", "dynamic"]);
-  const value = pathOf(plan, "collections/forms/", "fields.*.v");
+  const value = pathOf(plan, "collections/forms/", "fields.*.value");
   assertEquals(
     [value.tier, value.dynamicRoot, value.treatment.extract],
     ["dynamic", "fields", "drop"],
   );
   assertEquals(
-    pathOf(plan, "collections/forms/", "fields.*.t").tier,
+    pathOf(plan, "collections/forms/", "fields.*.kind").tier,
     "dynamic",
   );
-  const origin = pathOf(plan, "collections/forms/", "fields.*.o");
+  const origin = pathOf(plan, "collections/forms/", "fields.*.by");
   assertEquals(
     [origin.tier, origin.role, origin.dynamicRoot],
     ["inferred", "technical", "fields"],
@@ -704,18 +697,18 @@ test("delegation: a polymorphic reference that can point elsewhere is a mention,
     schemas: {
       collections: {
         users: { _id: personId("user"), email: EmailSchema },
-        flow_sessions: { _id: dbId("flow_session"), step: v.number() },
-        participants: {
-          _id: personId("participant", { of: ["user"] }),
+        form_entries: { _id: dbId("form_entry"), step: v.number() },
+        players: {
+          _id: personId("player", { of: ["user"] }),
           userId: refId("user"),
           source: v.object({
-            ref: v.union([refId("flow_session"), refId("user")]),
+            ref: v.union([refId("form_entry"), refId("user")]),
           }),
         },
       },
     },
   });
-  const target = plan.targets.get("collections/participants/")!;
+  const target = plan.targets.get("collections/players/")!;
   assertEquals(target.owner.via, ["userId"]);
   assertEquals(pathOf(plan, target.key, "userId").relation, "delegation");
   assertEquals(pathOf(plan, target.key, "source.ref").relation, "mention");

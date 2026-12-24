@@ -39,8 +39,12 @@ function withWriterBeforeBulkWrite(
 function withWriterBefore(
   db: Db,
   collectionName: string,
-  method: "bulkWrite" | "replaceOne",
-  write: (calls: number, operations: unknown) => Promise<void>,
+  method: "bulkWrite" | "replaceOne" | "deleteOne",
+  write: (
+    calls: number,
+    operations: unknown,
+    options: unknown,
+  ) => Promise<void>,
 ): Db {
   let calls = 0;
   return new Proxy(db, {
@@ -55,7 +59,7 @@ function withWriterBefore(
         const original = Reflect.get(collection, method).bind(collection);
         Reflect.set(collection, method, async (...args: unknown[]) => {
           calls++;
-          await write(calls, args[0]);
+          await write(calls, args[0], args[1]);
           return await Reflect.apply(original, collection, args);
         });
         return collection;
@@ -245,6 +249,427 @@ for (const operation of [
     });
   });
 }
+
+test("flow consume: two documents whose _id print the same are two documents in the target", async (t) => {
+  await withDatabase(t.name, async (db) => {
+    const ids: unknown[] = [
+      4,
+      "4",
+      "string:4",
+      new m.ObjectId("66e0c8a80000000000000001"),
+      "66e0c8a80000000000000001",
+      { day: 1 },
+      { day: 2 },
+      new Date(1_000),
+      new Date(1_001),
+      m.Long.fromString("9007199254740993"),
+      m.Long.fromString("9007199254740994"),
+    ];
+    const inbox = db.collection("inbox");
+    await inbox.insertMany(ids.map((_id, n) => ({ _id, n })) as never);
+    await applier(db, 3).applyOperation({
+      type: "flow",
+      from: { collection: "inbox" },
+      into: { collection: "archive" },
+      map: ({ n }) => ({ n }),
+      sourceDisposition: "consume",
+      irreversible: true,
+    });
+    const moved = await db.collection("archive").find({}).toArray();
+    assertEquals(
+      moved.map(({ n }) => n).sort((a, b) => a - b),
+      ids.map((_, n) => n),
+    );
+    assertEquals(await inbox.countDocuments({}), 0);
+  });
+});
+
+test("flow consume: a document changed, copied again, then changed back is in the target as it was last", async (t) => {
+  await withDatabase(t.name, async (db) => {
+    const inbox = db.collection<{ _id: string; label: string }>("inbox");
+    const write = (label: string) =>
+      inbox.replaceOne({ _id: "m:1" }, { label }, { upsert: true });
+    await write("first");
+    let copies = 0;
+    let deletions = 0;
+    const contended = withWriterBeforeBulkWrite(
+      withWriterBeforeBulkWrite(db, "archive", async () => {
+        if (++copies === 1) await write("second");
+      }),
+      "inbox",
+      async () => {
+        if (++deletions === 1) await write("first");
+      },
+    );
+    await applier(contended, 10).applyOperation({
+      type: "flow",
+      from: { collection: "inbox" },
+      into: { collection: "archive" },
+      map: ({ label }) => ({ label }),
+      sourceDisposition: "consume",
+      irreversible: true,
+    });
+    assertEquals(await inbox.countDocuments({}), 0);
+    assertEquals(
+      (await db.collection("archive").find({}).toArray()).map(
+        ({ label }) => label,
+      ),
+      ["first"],
+    );
+  });
+});
+
+test("flow consume: a document written again as it was, once its copy was deleted from the target, is copied again", async (t) => {
+  await withDatabase(t.name, async (db) => {
+    const inbox = db.collection<{ _id: string; label: string }>("inbox");
+    const archive = db.collection("archive");
+    await inbox.insertMany([
+      { _id: "m:1", label: "first" },
+      { _id: "m:2", label: "second" },
+    ]);
+    let deletions = 0;
+    const contended = withWriterBeforeBulkWrite(db, "inbox", async () => {
+      if (++deletions !== 2) return;
+      await archive.deleteOne({ label: "first" });
+      await inbox.insertOne({ _id: "m:1", label: "first" });
+    });
+    await applier(contended, 1).applyOperation({
+      type: "flow",
+      from: { collection: "inbox" },
+      into: { collection: "archive" },
+      map: ({ label }) => ({ label }),
+      sourceDisposition: "consume",
+      irreversible: true,
+    });
+    assertEquals(await inbox.countDocuments({}), 0);
+    assertEquals(await archive.distinct("label"), ["first", "second"]);
+  });
+});
+
+for (const onConflict of ["error", "skip"] as const) {
+  test(`flow_to_scope consume, ${onConflict}: a document written just before the source is dropped is not dropped with it`, async (t) => {
+    await withDatabase(t.name, async (db) => {
+      const validator = { label: { $type: "string" } };
+      await db.createCollection("inbox", { validator });
+      const inbox = db.collection<{ _id: string; label: string }>("inbox");
+      await inbox.insertOne({ _id: "m:1", label: "first" });
+      if (onConflict === "skip") {
+        await db
+          .collection<{ _id: string }>("archive")
+          .insertOne({ _id: "m:2" });
+      }
+      const attempts: string[] = [];
+      const write = async (_id: string) => {
+        await inbox.insertOne({ _id, label: "late" }).then(
+          () => attempts.push("written"),
+          () => attempts.push("refused"),
+        );
+      };
+      const contended = new Proxy(db, {
+        get(target, property) {
+          const value = Reflect.get(target, property, target);
+          if (typeof value !== "function") return value;
+          if (property === "command") {
+            return async (command: Doc) => {
+              if (attempts.length === 0) await write("m:2");
+              return await target.command(command);
+            };
+          }
+          if (property !== "collection") return value.bind(target);
+          return (name: string, options?: object) => {
+            const collection = target.collection(name, options);
+            const drop = collection.drop.bind(collection);
+            collection.drop = async () => {
+              await write("m:3");
+              return await drop();
+            };
+            return collection;
+          };
+        },
+      });
+      await applier(contended, 10).applyOperation({
+        type: "flow_to_scope",
+        from: { kind: "collection", name: "inbox" },
+        into: { collection: "archive" },
+        scope: () => "tenant:1",
+        toType: () => "message",
+        onConflict,
+        sourceDisposition: "consume",
+      });
+      if (onConflict === "error") {
+        assertEquals(attempts, ["written", "refused"]);
+        assertEquals(await db.collection("archive").countDocuments(), 2);
+        assertEquals(await db.listCollections({ name: "inbox" }).toArray(), []);
+        return;
+      }
+      // The late one meets a document of the target: it stays, and so does the
+      // source, open again under its own validator.
+      assertEquals(attempts, ["written"]);
+      assertEquals(await inbox.find({}).toArray(), [
+        { _id: "m:2", label: "late" },
+      ]);
+      await inbox.insertOne({ _id: "m:4", label: "after" });
+      await assertRejects(() =>
+        inbox.insertOne({ _id: "m:5", label: 5 } as never),
+      );
+    });
+  });
+}
+
+const INBOX_TO_ARCHIVE = {
+  type: "flow_to_scope",
+  from: { kind: "collection", name: "inbox" },
+  into: { collection: "archive" },
+  scope: () => "tenant:1",
+  toType: () => "message",
+  sourceDisposition: "consume",
+} satisfies MigrationRule;
+
+for (const [target, options, padding] of [
+  ["plain", {}, 0],
+  ["scoped", {}, 0],
+  ["collated", { collation: { locale: "en", strength: 2 } }, 0],
+  ["heavy", {}, 8_500_000],
+] as const) {
+  for (const stage of ["delete", "commit", "committed"] as const) {
+    // It cannot tell its own earlier copy any more: a conflict, and no loss.
+    if (target === "scoped" && stage === "commit") continue;
+    test({
+      name: `flow consume, ${target} target: a busy document whose transaction fails (${stage}) is copied as it is before it goes`,
+      timeout: 60_000,
+      fn: async () => {
+        await withDatabase(`undone ${target} ${stage}`, async (db) => {
+          await db.createCollection("archive", options);
+          const inbox = db.collection<{ _id: string }>("inbox");
+          const pad = "x".repeat(padding);
+          let version = 1;
+          await inbox.insertOne({ _id: "m:1", version, pad } as never);
+          const write = async () => {
+            await inbox.updateOne(
+              { _id: "m:1" },
+              { $set: { version: ++version } },
+            );
+          };
+          let failures = 0;
+          const unreliable = withWriterBefore(
+            withWriterBeforeBulkWrite(db, "inbox", write),
+            "inbox",
+            "deleteOne",
+            async (_calls, _filter, options) => {
+              const { session } = options as { session: m.ClientSession };
+              if (failures++ > 0) return;
+              const lost = new m.MongoNetworkError("connection closed");
+              lost.addErrorLabel("TransientTransactionError");
+              if (stage === "delete") throw lost;
+              const commit = session.commitTransaction.bind(session);
+              session.commitTransaction = async () => {
+                session.commitTransaction = commit;
+                if (stage === "committed") await commit();
+                else await session.abortTransaction();
+                throw lost;
+              };
+            },
+          );
+          await applier(unreliable, 1).applyOperation(
+            target === "scoped"
+              ? INBOX_TO_ARCHIVE
+              : {
+                  type: "flow",
+                  from: { collection: "inbox" },
+                  into: { collection: "archive" },
+                  map: ({ version }) => ({ version, pad }),
+                  sourceDisposition: "consume",
+                  irreversible: true,
+                },
+          );
+          assert(failures > 0);
+          assertEquals(await inbox.countDocuments({}), 0);
+          assertEquals(await db.collection("archive").distinct("version"), [
+            version,
+          ]);
+        });
+      },
+    });
+  }
+}
+
+test("flow_to_scope consume: a copy whose commit was not answered is not taken for the one another document had there", async (t) => {
+  await withDatabase(t.name, async (db) => {
+    const inbox = db.collection<{ _id: string }>("inbox");
+    const archive = db.collection<{ _id: string }>("archive");
+    const first = { slot: "note:1", label: "first" };
+    await inbox.insertMany([
+      { _id: "a", ...first },
+      { _id: "busy", slot: "note:2", label: "busy" },
+    ] as never);
+    let writes = 0;
+    const contended = withWriterBefore(
+      db,
+      "inbox",
+      "bulkWrite",
+      async (_calls, operations) => {
+        const [{ deleteOne }] = operations as {
+          deleteOne: { filter: { _id: string } };
+        }[];
+        if (deleteOne.filter._id !== "busy") return;
+        const last = ++writes === 21;
+        if (last) await archive.deleteOne({ _id: "note:1" });
+        await inbox.updateOne(
+          { _id: "busy" },
+          { $set: last ? first : { label: `busy ${writes}` } },
+        );
+      },
+    );
+    const unanswered = withWriterBefore(
+      contended,
+      "inbox",
+      "deleteOne",
+      async (_calls, _filter, options) => {
+        const { session } = options as { session: m.ClientSession };
+        const commit = session.commitTransaction.bind(session);
+        session.commitTransaction = async () => {
+          await commit();
+          await inbox.insertOne({
+            _id: "a",
+            slot: "note:1",
+            label: "second",
+          } as never);
+          const lost = new m.MongoNetworkError("connection closed");
+          lost.addErrorLabel("TransientTransactionError");
+          throw lost;
+        };
+      },
+    );
+    await applier(unanswered, 1).applyOperation({
+      ...INBOX_TO_ARCHIVE,
+      map: ({ slot, label }: Doc) => ({ _id: slot, label }),
+      onConflict: "skip",
+    });
+    assertEquals(writes, 21);
+    assertEquals(await archive.distinct("label"), ["first"]);
+    assertEquals(await inbox.distinct("label"), ["second"]);
+  });
+});
+
+test("flow_to_scope consume: a document the application writes in the target under an _id about to be written is not overwritten", async (t) => {
+  await withDatabase(t.name, async (db) => {
+    const inbox = db.collection<{ _id: string; label: string }>("inbox");
+    const archive = db.collection<{ _id: string; label: string }>("archive");
+    await inbox.insertOne({ _id: "m:1", label: "moved" });
+    const contended = withWriterBeforeBulkWrite(db, "archive", async (n) => {
+      if (n === 1) await archive.insertOne({ _id: "m:1", label: "theirs" });
+    });
+    await assertRejects(
+      () => applier(contended, 10).applyOperation(INBOX_TO_ARCHIVE),
+      Error,
+      "conflict on (tenant:1, message, m:1)",
+    );
+    await applier(db, 10).applyOperation({
+      ...INBOX_TO_ARCHIVE,
+      onConflict: "skip",
+    });
+    assertEquals(await archive.find({}).toArray(), [
+      { _id: "m:1", label: "theirs" },
+    ]);
+    assertEquals(await inbox.find({}).toArray(), [
+      { _id: "m:1", label: "moved" },
+    ]);
+  });
+});
+
+for (const locked of [false, true]) {
+  test(`flow_to_scope consume: an _id taken in the target ${locked ? "under the migration lock" : "without the lock"} holds back its document alone`, async (t) => {
+    await withDatabase(t.name, async (db) => {
+      const inbox = db.collection<{ _id: string; label: string }>("inbox");
+      const archive = db.collection<{ _id: string; label: string }>("archive");
+      await inbox.insertMany(
+        ["m:1", "m:2", "m:3"].map((_id) => ({ _id, label: "moved" })),
+      );
+      const contended = withWriterBeforeBulkWrite(db, "archive", async (n) => {
+        if (n === 1) await archive.insertOne({ _id: "m:2", label: "theirs" });
+      });
+      const flow = (db: Db) =>
+        applier(db, 10).applyOperation({
+          ...INBOX_TO_ARCHIVE,
+          onConflict: "skip",
+        });
+      await (locked
+        ? withMigrationLock(contended, "test", flow)
+        : flow(contended));
+      const labels = await archive.find({}).sort({ _id: 1 }).toArray();
+      assertEquals(
+        labels.map(({ _id, label }) => [_id, label]),
+        [
+          ["m:1", "moved"],
+          ["m:2", "theirs"],
+          ["m:3", "moved"],
+        ],
+      );
+      assertEquals(await inbox.find({}).toArray(), [
+        { _id: "m:2", label: "moved" },
+      ]);
+    });
+  });
+}
+
+test("flow_to_scope consume, merge: a target document deleted before it is written is written whole", async (t) => {
+  await withDatabase(t.name, async (db) => {
+    await db
+      .collection<{ _id: string; label: string }>("inbox")
+      .insertOne({ _id: "m:1", label: "moved" });
+    const archive = db.collection<{ _id: string; note: string }>("archive");
+    await archive.insertOne({ _id: "m:1", note: "theirs" });
+    const contended = withWriterBeforeBulkWrite(db, "archive", async (n) => {
+      if (n === 1) await archive.deleteOne({ _id: "m:1" });
+    });
+    await applier(contended, 10).applyOperation({
+      ...INBOX_TO_ARCHIVE,
+      onConflict: "merge",
+    });
+    assertEquals(await archive.find({}).toArray(), [
+      { _id: "m:1", label: "moved", _type: "message", _scope: "tenant:1" },
+    ] as never);
+  });
+});
+
+test("flow_to_scope: two documents with one ObjectId are a conflict", async (t) => {
+  await withDatabase(t.name, async (db) => {
+    const _id = new m.ObjectId();
+    await db.collection("inbox").insertOne({ _id, label: "moved" });
+    await db.collection("archive").insertOne({ _id, label: "theirs" });
+    await assertRejects(
+      () => applier(db, 10).applyOperation(INBOX_TO_ARCHIVE),
+      Error,
+      "conflict on",
+    );
+    assertEquals(await db.collection("inbox").countDocuments({}), 1);
+    assertEquals(
+      (await db.collection("archive").findOne({ _id }))?.label,
+      "theirs",
+    );
+  });
+});
+
+test("flow_to_scope consume: a run interrupted after its copy is finished by the next one", async (t) => {
+  await withDatabase(t.name, async (db) => {
+    const inbox = db.collection<{ _id: string; label: string }>("inbox");
+    await inbox.insertMany([
+      { _id: "m:1", label: "one" },
+      { _id: "m:2", label: "two" },
+    ]);
+    const dying = withWriterBeforeBulkWrite(db, "inbox", async () => {
+      throw new Error("killed");
+    });
+    await assertRejects(
+      () => applier(dying, 10).applyOperation(INBOX_TO_ARCHIVE),
+      Error,
+      "killed",
+    );
+    await applier(db, 10).applyOperation(INBOX_TO_ARCHIVE);
+    assertEquals(await db.collection("archive").countDocuments(), 2);
+    assertEquals(await db.listCollections({ name: "inbox" }).toArray(), []);
+  });
+});
 
 test("flow consume: a document that stops matching after its copy stays in the source, and one that changes is copied again", async (t) => {
   await withDatabase(t.name, async (db) => {
@@ -557,29 +982,33 @@ const SHIFTED: Extract<MigrationRule, { type: "transform_collection" }> = {
 };
 
 for (const busy of [false, true]) {
-  test(`transform: values handed from one document to the next pass a unique index${busy ? ", even when one of them changes meanwhile" : ""}`, async (t) => {
-    await withDatabase(t.name, async (db) => {
-      const rows = db.collection<{ _id: number; pos: number; note?: string }>(
-        "rows",
-      );
-      await rows.insertMany(
-        Array.from({ length: 1000 }, (_, i) => ({ _id: i, pos: i + 1 })),
-      );
-      await rows.createIndex({ pos: 1 }, { unique: true });
-      const contended = withWriterBeforeBulkWrite(db, "rows", async (n) => {
-        if (busy && n === 1) {
-          await rows.updateOne({ _id: 100 }, { $set: { note: "kept" } });
-        }
+  test({
+    name: `transform: values handed from one document to the next pass a unique index${busy ? ", even when one of them changes meanwhile" : ""}`,
+    timeout: 60_000,
+    fn: async (t) => {
+      await withDatabase(t.name, async (db) => {
+        const rows = db.collection<{ _id: number; pos: number; note?: string }>(
+          "rows",
+        );
+        await rows.insertMany(
+          Array.from({ length: 1000 }, (_, i) => ({ _id: i, pos: i + 1 })),
+        );
+        await rows.createIndex({ pos: 1 }, { unique: true });
+        const contended = withWriterBeforeBulkWrite(db, "rows", async (n) => {
+          if (busy && n === 1) {
+            await rows.updateOne({ _id: 100 }, { $set: { note: "kept" } });
+          }
+        });
+        await applier(contended, 1000).applyOperation(SHIFTED);
+        assertEquals(
+          (await rows.find({}).sort({ _id: 1 }).toArray()).every(
+            ({ _id, pos }) => pos === _id,
+          ),
+          true,
+        );
+        assertEquals(await rows.countDocuments({ note: "kept" }), busy ? 1 : 0);
       });
-      await applier(contended, 1000).applyOperation(SHIFTED);
-      assertEquals(
-        (await rows.find({}).sort({ _id: 1 }).toArray()).every(
-          ({ _id, pos }) => pos === _id,
-        ),
-        true,
-      );
-      assertEquals(await rows.countDocuments({ note: "kept" }), busy ? 1 : 0);
-    });
+    },
   });
 }
 

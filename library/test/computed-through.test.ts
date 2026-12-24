@@ -16,9 +16,9 @@ import {
   drainComputedPending,
 } from "../src/computed-marks.ts";
 
-const EXPO = "exposition:expoaaaaa01";
+const LEAGUE = "league:leagaaaaa01";
 
-const Organization = defineType({
+const Club = defineType({
   schema: v.object({
     name: v.string(),
     status: v.picklist(["pending", "validated"]),
@@ -28,24 +28,24 @@ const Organization = defineType({
 
 const Membership = defineType({
   schema: v.object({
-    participantId: withIndex(refId("participant")),
-    organizationId: withIndex(refId("expo_organization")),
+    playerId: withIndex(refId("player")),
+    clubId: withIndex(refId("club")),
     status: v.picklist(["active", "removed"]),
   }),
 });
 
-const Participant = defineType({
+const Player = defineType({
   schema: v.object({ name: v.string() }),
   computed: {
-    validatedOrganizationIds: from("org_membership", Membership)
-      .by((m) => m.participantId)
+    validatedClubIds: from("club_membership", Membership)
+      .by((m) => m.playerId)
       .where((m) => [m.status, "active"])
-      .through("expo_organization", Organization, (m) => m.organizationId)
+      .through("club", Club, (m) => m.clubId)
       .where((o) => [o.status, "validated"])
       .collect((o) => o._id),
-    validatedNames: from("org_membership", Membership)
-      .by((m) => m.participantId)
-      .through("expo_organization", Organization, (m) => m.organizationId)
+    validatedNames: from("club_membership", Membership)
+      .by((m) => m.playerId)
+      .through("club", Club, (m) => m.clubId)
       .where((o) => [o.status, "validated"])
       .collect((o) => o.name)
       .distinct(),
@@ -54,12 +54,12 @@ const Participant = defineType({
 
 const schemas = {
   scopedMultiCollections: {
-    "+expositions": {
-      scope: refId("exposition"),
+    "+leagues": {
+      scope: refId("league"),
       types: {
-        participant: Participant,
-        org_membership: Membership,
-        expo_organization: Organization,
+        player: Player,
+        club_membership: Membership,
+        club: Club,
       },
     },
   },
@@ -68,17 +68,17 @@ const schemas = {
 async function open(db: Db, inlineLimit?: number) {
   const topology = computedTopology(schemas);
   registerComputed(db, topology, { inlineLimit });
-  const expositions = await scopedMultiCollection(db, "+expositions", {
+  const leagues = await scopedMultiCollection(db, "+leagues", {
     schemaManagement: "auto",
-    scope: refId("exposition"),
-    types: schemas.scopedMultiCollections["+expositions"].types,
+    scope: refId("league"),
+    types: schemas.scopedMultiCollections["+leagues"].types,
   });
-  return { topology, view: expositions.scope(EXPO) };
+  return { topology, view: leagues.scope(LEAGUE) };
 }
 
 async function computedOf(db: Db, id: string) {
   const computed = (
-    (await db.collection("+expositions").findOne({ _id: id as never })) as {
+    (await db.collection("+leagues").findOne({ _id: id as never })) as {
       _computed?: Record<string, unknown>;
     } | null
   )?._computed;
@@ -89,7 +89,7 @@ async function computedOf(db: Db, id: string) {
 
 async function revisionOf(db: Db, id: string): Promise<number | undefined> {
   return (
-    (await db.collection("+expositions").findOne({ _id: id as never })) as {
+    (await db.collection("+leagues").findOne({ _id: id as never })) as {
       _computed?: { _rev?: number };
     } | null
   )?._computed?._rev;
@@ -108,31 +108,28 @@ async function markIds(db: Db): Promise<string[]> {
 test("computed through: a near-side write is exact at commit", async (t) => {
   await withDatabase(t.name, async (db) => {
     const { view } = await open(db);
-    const participant = await view.insertOne("participant", { name: "Ada" });
-    const validated = await view.insertOne("expo_organization", {
+    const player = await view.insertOne("player", { name: "Ada" });
+    const validated = await view.insertOne("club", {
       name: "Acme",
       status: "validated",
     });
-    const pending = await view.insertOne("expo_organization", {
+    const pending = await view.insertOne("club", {
       name: "Initech",
       status: "pending",
     });
     await drainComputedPending(db, { topology: computedTopology(schemas) });
 
-    const membership = await view.insertOne("org_membership", {
-      participantId: participant,
-      organizationId: pending,
+    const membership = await view.insertOne("club_membership", {
+      playerId: player,
+      clubId: pending,
       status: "active",
     });
-    assertEquals(
-      (await computedOf(db, participant))?.validatedOrganizationIds,
-      [],
-    );
-    await view.updateOne("org_membership", membership, {
-      organizationId: validated,
+    assertEquals((await computedOf(db, player))?.validatedClubIds, []);
+    await view.updateOne("club_membership", membership, {
+      clubId: validated,
     });
     assertEquals(
-      (await computedOf(db, participant))?.validatedOrganizationIds,
+      (await computedOf(db, player))?.validatedClubIds,
       [validated],
       "moving the link recomputes in the same transaction",
     );
@@ -143,36 +140,33 @@ test("computed through: a near-side write is exact at commit", async (t) => {
 test("computed through: a far-side change is exact at commit, every subject it reaches recomputed with no mark", async (t) => {
   await withDatabase(t.name, async (db) => {
     const { topology, view } = await open(db);
-    const participant = await view.insertOne("participant", { name: "Ada" });
-    const organization = await view.insertOne("expo_organization", {
+    const player = await view.insertOne("player", { name: "Ada" });
+    const club = await view.insertOne("club", {
       name: "Acme",
       status: "validated",
     });
-    await view.insertOne("org_membership", {
-      participantId: participant,
-      organizationId: organization,
+    await view.insertOne("club_membership", {
+      playerId: player,
+      clubId: club,
       status: "active",
     });
     await drainComputedPending(db, { topology });
-    assertEquals(
-      (await computedOf(db, participant))?.validatedOrganizationIds,
-      [organization],
-    );
+    assertEquals((await computedOf(db, player))?.validatedClubIds, [club]);
 
-    const colleague = await view.insertOne("participant", { name: "Bob" });
-    await view.insertOne("org_membership", {
-      participantId: colleague,
-      organizationId: organization,
+    const colleague = await view.insertOne("player", { name: "Bob" });
+    await view.insertOne("club_membership", {
+      playerId: colleague,
+      clubId: club,
       status: "active",
     });
 
-    await view.updateOne("expo_organization", organization, {
+    await view.updateOne("club", club, {
       status: "pending",
     });
     assertEquals(await markIds(db), []);
-    for (const subject of [participant, colleague])
+    for (const subject of [player, colleague])
       assertEquals(await computedOf(db, subject), {
-        validatedOrganizationIds: [],
+        validatedClubIds: [],
         validatedNames: [],
       });
     assertEquals((await checkComputed(db, topology)).drifts, []);
@@ -182,37 +176,35 @@ test("computed through: a far-side change is exact at commit, every subject it r
 test("computed through: only a far update that can change a value recomputes its subjects", async (t) => {
   await withDatabase(t.name, async (db) => {
     const { topology, view } = await open(db);
-    const participant = await view.insertOne("participant", { name: "Ada" });
-    const organization = await view.insertOne("expo_organization", {
+    const player = await view.insertOne("player", { name: "Ada" });
+    const club = await view.insertOne("club", {
       name: "Acme",
       status: "validated",
     });
-    await view.insertOne("org_membership", {
-      participantId: participant,
-      organizationId: organization,
+    await view.insertOne("club_membership", {
+      playerId: player,
+      clubId: club,
       status: "active",
     });
     await drainComputedPending(db, { topology });
-    const revision = await revisionOf(db, participant);
+    const revision = await revisionOf(db, player);
 
-    await view.updateOne("expo_organization", organization, {
+    await view.updateOne("club", club, {
       note: "unrelated",
     });
     assertEquals(await markIds(db), []);
     assertEquals(
-      await revisionOf(db, participant),
+      await revisionOf(db, player),
       revision,
       "a field no computed value reads recomputes nobody",
     );
 
-    await view.updateOne("expo_organization", organization, {
+    await view.updateOne("club", club, {
       name: "Acme Corp",
     });
     assertEquals(await markIds(db), []);
-    assertEquals(await revisionOf(db, participant), (revision ?? 0) + 1);
-    assertEquals((await computedOf(db, participant))?.validatedNames, [
-      "Acme Corp",
-    ]);
+    assertEquals(await revisionOf(db, player), (revision ?? 0) + 1);
+    assertEquals((await computedOf(db, player))?.validatedNames, ["Acme Corp"]);
     assertEquals((await checkComputed(db, topology)).drifts, []);
   });
 });
@@ -220,37 +212,31 @@ test("computed through: only a far update that can change a value recomputes its
 test("computed through: inserting and deleting a far document are both followed", async (t) => {
   await withDatabase(t.name, async (db) => {
     const { topology, view } = await open(db);
-    const participant = await view.insertOne("participant", { name: "Ada" });
-    const future = "expo_organization:01bbbbbbbbbbbbbbbbbbbbbbbb";
-    await view.insertOne("org_membership", {
-      participantId: participant,
-      organizationId: future,
+    const player = await view.insertOne("player", { name: "Ada" });
+    const future = "club:01bbbbbbbbbbbbbbbbbbbbbbbb";
+    await view.insertOne("club_membership", {
+      playerId: player,
+      clubId: future,
       status: "active",
     });
     await drainComputedPending(db, { topology });
-    assertEquals(
-      (await computedOf(db, participant))?.validatedOrganizationIds,
-      [],
-    );
+    assertEquals((await computedOf(db, player))?.validatedClubIds, []);
 
-    await view.insertOne("expo_organization", {
+    await view.insertOne("club", {
       _id: future,
       name: "Late",
       status: "validated",
     } as never);
     await drainComputedPending(db, { topology });
     assertEquals(
-      (await computedOf(db, participant))?.validatedOrganizationIds,
+      (await computedOf(db, player))?.validatedClubIds,
       [future],
       "a far document arriving after its links is picked up",
     );
 
-    await view.deleteId("expo_organization", future);
+    await view.deleteId("club", future);
     await drainComputedPending(db, { topology });
-    assertEquals(
-      (await computedOf(db, participant))?.validatedOrganizationIds,
-      [],
-    );
+    assertEquals((await computedOf(db, player))?.validatedClubIds, []);
     assertEquals((await checkComputed(db, topology)).drifts, []);
   });
 });
@@ -258,28 +244,28 @@ test("computed through: inserting and deleting a far document are both followed"
 test("computed through: changing more far documents than the limit marks the whole field", async (t) => {
   await withDatabase(t.name, async (db) => {
     const { topology, view } = await open(db, 1);
-    const participant = await view.insertOne("participant", { name: "Ada" });
+    const player = await view.insertOne("player", { name: "Ada" });
     for (const name of ["A", "B", "C"]) {
-      const organization = await view.insertOne("expo_organization", {
+      const club = await view.insertOne("club", {
         name,
         status: "validated",
       });
-      await view.insertOne("org_membership", {
-        participantId: participant,
-        organizationId: organization,
+      await view.insertOne("club_membership", {
+        playerId: player,
+        clubId: club,
         status: "active",
       });
     }
     await drainComputedPending(db, { topology });
 
-    await view.deleteMany("expo_organization", { status: "validated" });
+    await view.deleteMany("club", { status: "validated" });
     assertEquals(await markIds(db), [
-      `participant.validatedNames|whole|${EXPO}`,
-      `participant.validatedOrganizationIds|whole|${EXPO}`,
+      `player.validatedClubIds|whole|${LEAGUE}`,
+      `player.validatedNames|whole|${LEAGUE}`,
     ]);
     await drainComputedPending(db, { topology });
-    assertEquals(await computedOf(db, participant), {
-      validatedOrganizationIds: [],
+    assertEquals(await computedOf(db, player), {
+      validatedClubIds: [],
       validatedNames: [],
     });
   });

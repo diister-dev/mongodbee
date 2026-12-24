@@ -1,15 +1,14 @@
 /**
- * Mirrors the STRUCTURE of a real migration chain, not a single migration:
- * several successive migrations validated with the exact CLI loop —
+ * Exercises a migration CHAIN, not a single migration: several successive migrations validated with the exact CLI loop —
  * `validateMigration` + `prepareStateForNextMigration` between steps — so
  * identities must survive retention/refresh churn from one migration to the
  * next. A mono-migration scenario cannot see the decay this exercises: the
  * first prepared state is perfectly correlated, and every LATER preparation
  * is where roots and instances historically drifted apart.
  *
- * The chain shape mirrors diivento's: an init declaring root collection +
+ * The chain: an init declaring root collection +
  * multi-model without instantiating anything, two field-level migrations
- * whose bucket/type keys are IDENTICAL (the real chains do this), then a
+ * whose bucket/type keys are IDENTICAL, then a
  * `flowToScope` consolidation whose merged type REQUIRES the instance-only
  * fields, then one more migration living on the consolidated state.
  */
@@ -31,8 +30,8 @@ import * as v from "../../src/schema.ts";
 
 const M1_SCHEMAS = {
   collections: {
-    "+expositions": {
-      _id: dbId("exposition"),
+    "+leagues": {
+      _id: dbId("league"),
       owner: v.string(),
       brand: v.optional(v.string()), // root-only field
     },
@@ -42,15 +41,15 @@ const M1_SCHEMAS = {
     },
   },
   multiModels: {
-    exposition: {
-      information: {
-        _id: v.literal("information:0"),
+    league: {
+      overview: {
+        _id: v.literal("overview:0"),
         owner: v.string(),
         name: v.string(), // instance-only, REQUIRED after consolidation
         events: v.array(v.string()), // instance-only, REQUIRED after consolidation
       },
-      participant: {
-        _id: dbId("participant"),
+      player: {
+        _id: dbId("player"),
         label: v.string(),
       },
     },
@@ -62,7 +61,7 @@ function buildChain(): MigrationDefinition[] {
     parent: null,
     schemas: M1_SCHEMAS,
     migrate: (b) => {
-      b.createCollection("+expositions");
+      b.createCollection("+leagues");
       b.createCollection("+users");
       return b.compile();
     },
@@ -93,24 +92,24 @@ function buildChain(): MigrationDefinition[] {
     },
   });
 
-  // Same-key field rename on root + information — bucket/type keys still
+  // Same-key field rename on root + overview — bucket/type keys still
   // identical, so two consecutive preparations share a schemas fingerprint.
   const m3 = migrationDefinition("003", "rename_owner", {
     parent: m2,
     schemas: {
       collections: {
         ...m2.schemas.collections,
-        "+expositions": {
-          _id: dbId("exposition"),
+        "+leagues": {
+          _id: dbId("league"),
           createdBy: v.string(),
           brand: v.optional(v.string()),
         },
       },
       multiModels: {
-        exposition: {
-          ...M1_SCHEMAS.multiModels.exposition,
-          information: {
-            _id: v.literal("information:0"),
+        league: {
+          ...M1_SCHEMAS.multiModels.league,
+          overview: {
+            _id: v.literal("overview:0"),
             createdBy: v.string(),
             name: v.string(),
             events: v.array(v.string()),
@@ -119,7 +118,7 @@ function buildChain(): MigrationDefinition[] {
       },
     },
     migrate: (b) => {
-      b.collection("+expositions").transform({
+      b.collection("+leagues").transform({
         up: (doc: Record<string, unknown>) => {
           const { owner, ...rest } = doc;
           return { ...rest, createdBy: owner };
@@ -129,8 +128,8 @@ function buildChain(): MigrationDefinition[] {
           return { ...rest, owner: createdBy };
         },
       });
-      b.multiModelInstances("exposition")
-        .type("information")
+      b.multiModelInstances("league")
+        .type("overview")
         .transform({
           up: (doc: Record<string, unknown>) => {
             const { owner, ...rest } = doc;
@@ -149,15 +148,15 @@ function buildChain(): MigrationDefinition[] {
   // the roots' name. `name`/`events` are REQUIRED — a root whose instance
   // went missing during propagation produces an amputated document here.
   const scopedTypes = {
-    information: {
-      _id: refId("exposition"),
+    overview: {
+      _id: refId("league"),
       createdBy: v.string(),
       name: v.string(),
       events: v.array(v.string()),
       brand: v.optional(v.string()),
     },
-    participant: {
-      _id: dbId("participant"),
+    player: {
+      _id: dbId("player"),
       label: v.string(),
     },
   };
@@ -166,33 +165,31 @@ function buildChain(): MigrationDefinition[] {
     schemas: {
       collections: { "+users": m3.schemas.collections["+users"] },
       scopedMultiCollections: {
-        "+expositions": { scope: refId("exposition"), types: scopedTypes },
+        "+leagues": { scope: refId("league"), types: scopedTypes },
       },
     },
     migrate: (b) => {
-      const TEMP = "+expositions__migrating";
+      const TEMP = "+leagues__migrating";
       return b
         .flowToScope({
-          from: { kind: "collection", name: "+expositions" },
+          from: { kind: "collection", name: "+leagues" },
           into: { collection: TEMP },
-          toType: () => "information",
+          toType: () => "overview",
           scope: (doc) => doc._id as string,
           onConflict: "skip",
           source: "consume",
         })
         .flowToScope({
-          from: { kind: "multiModelInstances", model: "exposition" },
+          from: { kind: "multiModelInstances", model: "league" },
           into: { collection: TEMP },
           scope: (_doc, ctx) => ctx.instanceName!,
           map: (doc, ctx) =>
-            doc._type === "information"
-              ? { ...doc, _id: ctx.instanceName }
-              : doc,
+            doc._type === "overview" ? { ...doc, _id: ctx.instanceName } : doc,
           onConflict: "merge",
           merge: (root, sub) => ({ ...sub, ...root }),
           source: "consume",
         })
-        .renameCollection(TEMP, "+expositions")
+        .renameCollection(TEMP, "+leagues")
         .compile();
     },
   });
@@ -206,8 +203,8 @@ function buildChain(): MigrationDefinition[] {
       scopedMultiCollections: { ...m4.schemas.scopedMultiCollections },
     },
     migrate: (b) => {
-      b.scopedMultiCollection("+expositions")
-        .type("participant")
+      b.scopedMultiCollection("+leagues")
+        .type("player")
         .transform({
           up: (doc: Record<string, unknown>) => doc,
           down: (doc: Record<string, unknown>) => doc,
@@ -232,11 +229,11 @@ interface Coverage {
 }
 
 function measureCoverage(state: SimulationDatabaseState): Coverage {
-  const rootIds = (state.collections["+expositions"]?.content ?? []).map((d) =>
+  const rootIds = (state.collections["+leagues"]?.content ?? []).map((d) =>
     String(d._id),
   );
   const instanceNames = Object.entries(state.multiModels)
-    .filter(([, i]) => i.modelType === "exposition")
+    .filter(([, i]) => i.modelType === "league")
     .map(([name]) => name);
   const names = new Set(instanceNames);
   const roots = new Set(rootIds);
@@ -285,20 +282,17 @@ test("chain propagation: root↔instance correlation survives every preparation,
 
     const after = result.data?.stateAfterMigration as SimulationDatabaseState;
     if (migration.name === "consolidate") {
-      const information = after.scopedMultiCollections[
-        "+expositions"
-      ].content.filter((d) => d._type === "information");
-      assert(
-        information.length > 1,
-        "the scenario must produce several scopes",
+      const overview = after.scopedMultiCollections["+leagues"].content.filter(
+        (d) => d._type === "overview",
       );
-      const amputated = information.filter(
+      assert(overview.length > 1, "the scenario must produce several scopes");
+      const amputated = overview.filter(
         (d) => typeof d.name !== "string" || !Array.isArray(d.events),
       );
       assertEquals(
         amputated.map((d) => d._scope),
         [],
-        `${amputated.length}/${information.length} information documents ` +
+        `${amputated.length}/${overview.length} overview documents ` +
           `lost the fields only their instance carries`,
       );
     }
@@ -347,8 +341,8 @@ test("chain propagation: instance volume stays bounded across preparations", asy
 // ---------------------------------------------------------------------------
 
 test("chain propagation: an irreversible status collapse is not validated against a rollback that can never run", async () => {
-  // Mirrors a real status-machine collapse: the transform is declared
-  // irreversible, so the real rollback path refuses the whole migration —
+  // Several statuses collapse into one: the transform is declared
+  // irreversible, so the rollback path refuses the whole migration —
   // there is no after-rollback state whose documents could be checked
   // against the parent union.
   const parent = migrationDefinition("101", "registrations", {
@@ -356,7 +350,7 @@ test("chain propagation: an irreversible status collapse is not validated agains
     schemas: {
       scopedMultiCollections: {
         "+registrations": {
-          scope: refId("exposition"),
+          scope: refId("league"),
           types: {
             registration: {
               _id: dbId("registration"),
@@ -375,18 +369,18 @@ test("chain propagation: an irreversible status collapse is not validated agains
   const REMAP: Record<string, string> = {
     pending: "registered",
     confirmed: "registered",
-    cancelled: "cancelled_invalidated",
+    cancelled: "closed",
   };
   const child = migrationDefinition("102", "collapse_statuses", {
     parent,
     schemas: {
       scopedMultiCollections: {
         "+registrations": {
-          scope: refId("exposition"),
+          scope: refId("league"),
           types: {
             registration: {
               _id: dbId("registration"),
-              status: v.picklist(["registered", "cancelled_invalidated"]),
+              status: v.picklist(["registered", "closed"]),
             },
           },
         },

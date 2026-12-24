@@ -14,11 +14,11 @@ Le pipeline visé :
 
 ```
 schémas + migrations ── générer ──► état synthétique ──┐
-                                                       ├──► base de dev ──► chaîne de migrations develop
+                                                       ├──► base de dev ──► chaîne de migrations
 dump prod ── classifier ── transformer ──► extrait sûr ─┘
 ```
 
-Deux sources, un puits. Le gain qui n'existe pas aujourd'hui : faire tourner la chaîne de migrations de `develop` sur des données qui ont la forme des vraies, pas seulement celle du schéma.
+Deux sources, un puits. Le gain qui n'existe pas aujourd'hui : faire tourner la chaîne de migrations en cours sur des données qui ont la forme des vraies, pas seulement celle du schéma.
 
 ## Les documents
 
@@ -26,7 +26,7 @@ Deux sources, un puits. Le gain qui n'existe pas aujourd'hui : faire tourner la 
 |---|---|
 | [01-cadre-juridique.md](01-cadre-juridique.md) | Ce que le RGPD, les lignes directrices EDPB 01/2025, le G29, la CNIL et la CJUE demandent, lu à la source, et ce que chaque exigence implique pour un outil de schéma. |
 | [02-metadonnees-de-schema.md](02-metadonnees-de-schema.md) | Le vocabulaire de métadonnées proposé : ce que le schéma sait déjà, les axes à ajouter, comment ils servent à la fois le seeding et la classification, et les forks à trancher. |
-| [03-cas-d-usage.md](03-cas-d-usage.md) | Un cas réel mesuré : annoter, geler par une migration, lancer `classify` et `extract`, ce qui est gardé, faux ou supprimé, et les limites rencontrées. |
+| [03-cas-d-usage.md](03-cas-d-usage.md) | Un cas complet : annoter, geler par une migration, lancer `classify` et `extract`, ce qui est gardé, faux ou supprimé, et les limites rencontrées. |
 
 ## Les décisions déjà prises ailleurs et réutilisées ici
 
@@ -34,9 +34,9 @@ Deux sources, un puits. Le gain qui n'existe pas aujourd'hui : faire tourner la 
 - **Une seule marche de schéma.** Il existe déjà trois parcours de schéma dans mongodbee et valibot-mock. La classification ne doit pas en ajouter un quatrième.
 - **mongodbee fournit le mécanisme, jamais la politique.** Le registre, les bases légales, les durées et la cascade du droit à l'oubli restent au consommateur.
 
-## État du spike (2026-09-01, non commité)
+## État
 
-Construit dans `library/src/privacy/`, exporté sous `@diister/mongodbee/privacy`, 31 tests dans `library/test/privacy/` :
+Construit dans `library/src/privacy/`, exporté sous `@diister/mongodbee/privacy`, testé dans `library/test/privacy/` :
 
 - `metadata.ts` : `personId`, `personal`, `notPersonal`, `mention`, `mirrorOf`. Le gate de snapshot garde la métadonnée privacy comme celle des index.
 - `plan.ts` et `report.ts` : personnes, propriétaires, relations, niveaux, traitements par direction, findings. Un schéma sans aucune personne déclarée est une erreur.
@@ -44,4 +44,4 @@ Construit dans `library/src/privacy/`, exporté sous `@diister/mongodbee/privacy
 
 Écarts avec le document 02, tranchés en construisant : la délégation se déclare, jamais inférée ; la cohérence des pseudonymes se déclare par espace (`consistent`) et non seulement par exécution ; un conteneur annoté est une feuille ; les clés absentes du schéma sont supprimées de l'extrait.
 
-Construit ensuite, même session : `dynamic()` et le résolveur de champs dynamiques ; le contexte `ctx.newId()` et `ctx.now()` des transforms de migration (déterministe en mémoire, réel sur Mongo) ; `library/src/scenario/` avec la migration de naissance, le rejeu en mémoire et l'oracle ; les commandes `classify`, `seed` et `extract`. Le seed écrit dans une base vide et baseline le registre ; l'extrait refuse d'écrire dans sa source et refuse les chemins inconnus sans `--allow-unknown`.
+Construit ensuite : `dynamic()` et le résolveur de champs dynamiques ; le contexte `ctx.newId()` et `ctx.now()` des transforms de migration (déterministe en mémoire, réel sur Mongo) ; `library/src/scenario/` avec la migration de naissance, le rejeu en mémoire et l'oracle ; les commandes `classify`, `seed` et `extract`. Le seed écrit dans une base vide et baseline le registre ; l'extrait refuse d'écrire dans sa source et refuse les chemins inconnus sans `--allow-unknown`.

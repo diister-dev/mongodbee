@@ -3,9 +3,9 @@
  * (a global collection + every instance of a multi-model) into ONE scoped
  * multi-collection, deriving `_scope` per document.
  *
- * Mirrors the diivento consolidation shape: global `+expositions` roots
- * become `information` docs (`_id == scope`), each per-exposition instance's
- * docs move into the scope, the per-instance `information` singleton is
+ * The shape covered: global `+leagues` roots
+ * become `overview` docs (`_id == scope`), each per-league instance's
+ * docs move into the scope, the per-instance `overview` singleton is
  * re-keyed to the scope so it MERGES with the root-derived one, and `system`
  * is re-keyed to a fresh id.
  */
@@ -22,7 +22,7 @@ import { createMongodbApplier } from "../../src/migration/appliers/mongodb.ts";
 import { createEmptyDatabaseState } from "../../src/migration/types.ts";
 import * as v from "../../src/schema.ts";
 
-const SCHEMAS = { collections: { "+expositions": { _id: v.string() } } };
+const SCHEMAS = { collections: { "+leagues": { _id: v.string() } } };
 
 function consolidationMigration() {
   return migrationDefinition("001", "consolidate", {
@@ -31,20 +31,20 @@ function consolidationMigration() {
     migrate: (b) =>
       b
         .flowToScope({
-          // global roots → `information` docs (scope = their own _id)
-          from: { kind: "collection", name: "+expositions" },
-          into: { collection: "+expositions_scoped" },
-          toType: () => "information",
+          // global roots → `overview` docs (scope = their own _id)
+          from: { kind: "collection", name: "+leagues" },
+          into: { collection: "+leagues_scoped" },
+          toType: () => "overview",
           scope: (d) => d._id as string,
           source: "consume",
         })
         .flowToScope({
-          // each per-expo instance's docs → its scope (= instance name)
-          from: { kind: "multiModelInstances", model: "exposition" },
-          into: { collection: "+expositions_scoped" },
+          // each per-league instance's docs → its scope (= instance name)
+          from: { kind: "multiModelInstances", model: "league" },
+          into: { collection: "+leagues_scoped" },
           scope: (_d, ctx) => ctx.instanceName!,
           map: (d, ctx) =>
-            d._type === "information"
+            d._type === "overview"
               ? { ...d, _id: ctx.instanceName } // align with root → merge
               : d._type === "system"
                 ? { ...d, _id: undefined } // re-key
@@ -59,40 +59,40 @@ function consolidationMigration() {
 
 function seed() {
   const state = createEmptyDatabaseState();
-  state.collections["+expositions"] = {
+  state.collections["+leagues"] = {
     content: [
       {
-        _id: "exposition:A",
-        name: "Expo A",
+        _id: "league:A",
+        name: "League A",
         createdBy: "user:1",
-        modules: ["badges"],
+        divisions: ["north"],
       },
-      { _id: "exposition:B", name: "Expo B", createdBy: "user:2" },
+      { _id: "league:B", name: "League B", createdBy: "user:2" },
     ],
   };
-  state.multiModels["exposition:A"] = {
-    modelType: "exposition",
+  state.multiModels["league:A"] = {
+    modelType: "league",
     content: [
       {
-        _id: "information:0",
-        _type: "information",
+        _id: "overview:0",
+        _type: "overview",
         description: "desc A",
         events: [],
       },
-      { _id: "participant:p1", _type: "participant", name: "Alice" },
+      { _id: "player:p1", _type: "player", name: "Alice" },
       { _id: "system:0", _type: "system", version: "1.0" },
     ],
   };
-  state.multiModels["exposition:B"] = {
-    modelType: "exposition",
+  state.multiModels["league:B"] = {
+    modelType: "league",
     content: [
       {
-        _id: "information:0",
-        _type: "information",
+        _id: "overview:0",
+        _type: "overview",
         description: "desc B",
         events: [],
       },
-      { _id: "participant:p2", _type: "participant", name: "Bob" },
+      { _id: "player:p2", _type: "player", name: "Bob" },
       { _id: "system:0", _type: "system", version: "1.0" },
     ],
   };
@@ -111,37 +111,37 @@ test("flowToScope: consolidates roots + instances, merges singleton, consumes so
   const ops = m.migrate(migrationBuilder({ schemas: SCHEMAS })).operations;
   await createMemoryApplier(m).applyMigration(state, ops, "up");
 
-  const scoped = state.scopedMultiCollections["+expositions_scoped"].content;
+  const scoped = state.scopedMultiCollections["+leagues_scoped"].content;
 
   // sources consumed (fully — keys removed)
-  assertEquals(state.collections["+expositions"], undefined);
-  assertEquals(state.multiModels["exposition:A"], undefined);
-  assertEquals(state.multiModels["exposition:B"], undefined);
+  assertEquals(state.collections["+leagues"], undefined);
+  assertEquals(state.multiModels["league:A"], undefined);
+  assertEquals(state.multiModels["league:B"], undefined);
 
-  // scope A : ONE merged information (root name + sub description), id == scope
-  const scopeA = scoped.filter((d) => d._scope === "exposition:A");
-  const infosA = scopeA.filter((d) => d._type === "information");
-  assertEquals(infosA.length, 1, "root + sub information merged into one");
-  assertEquals(infosA[0]._id, "exposition:A");
-  assertEquals(infosA[0].name, "Expo A"); // from root
+  // scope A : ONE merged overview (root name + sub description), id == scope
+  const scopeA = scoped.filter((d) => d._scope === "league:A");
+  const infosA = scopeA.filter((d) => d._type === "overview");
+  assertEquals(infosA.length, 1, "root + sub overview merged into one");
+  assertEquals(infosA[0]._id, "league:A");
+  assertEquals(infosA[0].name, "League A"); // from root
   assertEquals(infosA[0].description, "desc A"); // from sub
-  assertEquals(infosA[0].modules, ["badges"]); // from root
-  assert(scopeA.some((d) => d._type === "participant" && d.name === "Alice"));
+  assertEquals(infosA[0].divisions, ["north"]); // from root
+  assert(scopeA.some((d) => d._type === "player" && d.name === "Alice"));
   const sysA = scopeA.filter((d) => d._type === "system");
   assertEquals(sysA.length, 1);
   assert(String(sysA[0]._id).startsWith("system:"), "system re-keyed");
   assert(sysA[0]._id !== "system:0", "system no longer literal");
 
   // scope B symmetric
-  const scopeB = scoped.filter((d) => d._scope === "exposition:B");
-  assertEquals(scopeB.filter((d) => d._type === "information").length, 1);
+  const scopeB = scoped.filter((d) => d._scope === "league:B");
+  assertEquals(scopeB.filter((d) => d._type === "overview").length, 1);
   assertEquals(
-    scopeB.find((d) => d._type === "information")!.description,
+    scopeB.find((d) => d._type === "overview")!.description,
     "desc B",
   );
-  assert(scopeB.some((d) => d._type === "participant" && d.name === "Bob"));
+  assert(scopeB.some((d) => d._type === "player" && d.name === "Bob"));
 
-  // total: 2 scopes × (1 info + 1 participant + 1 system) = 6
+  // total: 2 scopes × (1 info + 1 player + 1 system) = 6
   assertEquals(scoped.length, 6);
 });
 
@@ -162,7 +162,7 @@ test("flowToScope: onConflict 'error' throws on duplicate target id", async () =
           from: { kind: "collection", name: "src" },
           into: { collection: "dst" },
           toType: () => "thing",
-          scope: () => "exposition:Z",
+          scope: () => "league:Z",
           source: "keep",
         })
         .compile(),
@@ -185,12 +185,12 @@ test("flowToScope: onConflict 'error' throws on duplicate target id", async () =
 test("mongodb flowToScope: collection → scoped, merge + consume on a real DB", async () => {
   await withDatabase("flow-to-scope-mongo", async (db) => {
     await db.collection("roots").insertMany([
-      { _id: "exposition:A", name: "Expo A" },
-      { _id: "exposition:B", name: "Expo B" },
+      { _id: "league:A", name: "League A" },
+      { _id: "league:B", name: "League B" },
     ] as never);
     await db.collection("details").insertMany([
-      { _id: "exposition:A", note: "note A" },
-      { _id: "exposition:B", note: "note B" },
+      { _id: "league:A", note: "note A" },
+      { _id: "league:B", note: "note B" },
     ] as never);
 
     const S = {
@@ -232,10 +232,10 @@ test("mongodb flowToScope: collection → scoped, merge + consume on a real DB",
       .find({} as never)
       .toArray();
     assertEquals(docs.length, 2);
-    const a = docs.find((d) => d._scope === "exposition:A")!;
+    const a = docs.find((d) => d._scope === "league:A")!;
     assertEquals(a._type, "info");
-    assertEquals(String(a._id), "exposition:A");
-    assertEquals((a as { name?: string }).name, "Expo A"); // from roots
+    assertEquals(String(a._id), "league:A");
+    assertEquals((a as { name?: string }).name, "League A"); // from roots
     assertEquals((a as { note?: string }).note, "note A"); // merged from details
   });
 });

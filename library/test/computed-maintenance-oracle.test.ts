@@ -20,9 +20,9 @@ import {
 } from "../src/computed-marks.ts";
 import { getSessionContext } from "../src/session.ts";
 
-const SCOPES = ["exposition:expoaaaaa01", "exposition:expobbbbb02"] as const;
+const SCOPES = ["league:leagaaaaa01", "league:leagbbbbb02"] as const;
 
-const Organization = defineType({
+const Club = defineType({
   schema: v.object({
     name: v.string(),
     status: v.picklist(["pending", "validated"]),
@@ -31,54 +31,56 @@ const Organization = defineType({
 
 const Membership = defineType({
   schema: v.object({
-    participantId: withIndex(refId("participant")),
-    organizationId: withIndex(refId("expo_organization")),
+    playerId: withIndex(refId("player")),
+    clubId: withIndex(refId("club")),
     status: v.picklist(["active", "removed"]),
     note: v.optional(v.string()),
   }),
 });
 
-const Scan = defineType({
+const Sighting = defineType({
   schema: v.object({
-    scannedIds: withIndex(v.array(refId("participant"))),
+    seenIds: withIndex(v.array(refId("player"))),
     kind: v.picklist(["security", "business", "vip"]),
   }),
 });
 
-const ScansModel = defineModel("scans", { schema: { scan: Scan } });
+const SightingsModel = defineModel("sightings", {
+  schema: { sighting: Sighting },
+});
 
-const Participant = defineType({
+const Player = defineType({
   schema: v.object({
     name: v.string(),
     userId: withIndex(v.string(), { global: true }),
   }),
   computed: {
-    organizationIds: from("org_membership", Membership)
-      .by((m) => m.participantId)
+    clubIds: from("club_membership", Membership)
+      .by((m) => m.playerId)
       .where((m) => [m.status, "active"])
-      .collect((m) => m.organizationId),
-    membershipCount: from("org_membership", Membership)
-      .by((m) => m.participantId)
+      .collect((m) => m.clubId),
+    membershipCount: from("club_membership", Membership)
+      .by((m) => m.playerId)
       .count(),
-    scanKinds: from(ScansModel, "scan")
-      .by((s) => s.scannedIds)
+    sightingKinds: from(SightingsModel, "sighting")
+      .by((s) => s.seenIds)
       .sameScope()
       .collect((s) => s.kind)
       .distinct()
       .maxEntries(3),
-    scanCount: from(ScansModel, "scan")
-      .by((s) => s.scannedIds)
+    sightingCount: from(SightingsModel, "sighting")
+      .by((s) => s.seenIds)
       .sameScope()
       .count(),
-    validatedOrganizationIds: from("org_membership", Membership)
-      .by((m) => m.participantId)
+    validatedClubIds: from("club_membership", Membership)
+      .by((m) => m.playerId)
       .where((m) => [m.status, "active"])
-      .through("expo_organization", Organization, (m) => m.organizationId)
+      .through("club", Club, (m) => m.clubId)
       .where((o) => [o.status, "validated"])
       .collect((o) => o._id),
-    validatedOrganizationNames: from("org_membership", Membership)
-      .by((m) => m.participantId)
-      .through("expo_organization", Organization, (m) => m.organizationId)
+    validatedClubNames: from("club_membership", Membership)
+      .by((m) => m.playerId)
+      .through("club", Club, (m) => m.clubId)
       .where((o) => [o.status, "validated"])
       .collect((o) => o.name)
       .distinct(),
@@ -96,7 +98,7 @@ const AccountTag = defineType({
 const Account = defineType({
   schema: v.object({ email: v.string() }),
   computed: {
-    participationCount: from("participant", Participant)
+    participationCount: from("player", Player)
       .by((p) => p.userId)
       .count(),
     tags: from("account_tags", AccountTag)
@@ -110,34 +112,34 @@ const Account = defineType({
   },
 });
 
-const LeadComment = defineType({
-  schema: v.object({ leadId: withIndex(refId("lead")), body: v.string() }),
+const TicketComment = defineType({
+  schema: v.object({ ticketId: withIndex(refId("ticket")), body: v.string() }),
 });
-const LeadWithCount = defineType({
+const TicketWithCount = defineType({
   schema: v.object({ title: v.string() }),
   computed: {
-    commentCount: from("lead_comment", LeadComment)
-      .by((c) => c.leadId)
+    commentCount: from("ticket_comment", TicketComment)
+      .by((c) => c.ticketId)
       .count(),
   },
 });
-const CrmModel = defineModel("crm", {
-  schema: { lead: LeadWithCount, lead_comment: LeadComment },
+const HelpdeskModel = defineModel("helpdesk", {
+  schema: { ticket: TicketWithCount, ticket_comment: TicketComment },
 });
 
 const schemas = {
   collections: { accounts: Account, account_tags: AccountTag },
-  multiCollections: { crm: CrmModel.schema },
+  multiCollections: { helpdesk: HelpdeskModel.schema },
   scopedMultiCollections: {
-    "+expositions": {
-      scope: refId("exposition"),
+    "+leagues": {
+      scope: refId("league"),
       types: {
-        participant: Participant,
-        org_membership: Membership,
-        expo_organization: Organization,
+        player: Player,
+        club_membership: Membership,
+        club: Club,
       },
     },
-    "+scans": { scope: refId("exposition"), types: ScansModel.schema },
+    "+sightings": { scope: refId("league"), types: SightingsModel.schema },
   },
 };
 
@@ -156,18 +158,18 @@ async function openAll(db: Db, inlineLimit?: number) {
   registerComputed(db, computedTopology(schemas), { inlineLimit });
   const accounts = await collection(db, "accounts", Account);
   const tags = await collection(db, "account_tags", AccountTag);
-  const crm = await multiCollection(db, "crm", CrmModel);
-  const expositions = await scopedMultiCollection(db, "+expositions", {
+  const helpdesk = await multiCollection(db, "helpdesk", HelpdeskModel);
+  const leagues = await scopedMultiCollection(db, "+leagues", {
     schemaManagement: "auto",
-    scope: refId("exposition"),
-    types: schemas.scopedMultiCollections["+expositions"].types,
+    scope: refId("league"),
+    types: schemas.scopedMultiCollections["+leagues"].types,
   });
-  const scans = await scopedMultiCollection(db, "+scans", {
+  const sightings = await scopedMultiCollection(db, "+sightings", {
     schemaManagement: "auto",
-    scope: refId("exposition"),
-    types: ScansModel.schema,
+    scope: refId("league"),
+    types: SightingsModel.schema,
   });
-  return { accounts, tags, crm, expositions, scans };
+  return { accounts, tags, helpdesk, leagues, sightings };
 }
 
 type World = Awaited<ReturnType<typeof openAll>>;
@@ -190,14 +192,14 @@ function steps(db: Db, world: World, random: () => number): Step[] {
   const pick = <T>(items: readonly T[]): T | undefined =>
     items.length === 0 ? undefined : items[Math.floor(random() * items.length)];
   const scopeOf = () => pick(SCOPES)!;
-  const participantsIn = async (scope: string) =>
-    (
-      await ids(db, "+expositions", { _type: "participant", _scope: scope })
-    ).map((p) => String(p._id));
+  const playersIn = async (scope: string) =>
+    (await ids(db, "+leagues", { _type: "player", _scope: scope })).map((p) =>
+      String(p._id),
+    );
   const accountIds = async () =>
     (await ids(db, "accounts")).map((a) => String(a._id));
-  const someParticipants = async (scope: string) => {
-    const all = await participantsIn(scope);
+  const somePlayers = async (scope: string) => {
+    const all = await playersIn(scope);
     return all.filter(() => random() < 0.4);
   };
 
@@ -369,58 +371,56 @@ function steps(db: Db, world: World, random: () => number): Step[] {
       },
     },
     {
-      name: "participant insertOne",
+      name: "player insertOne",
       run: async () => {
         const account = pick(await accountIds());
         if (account)
-          await world.expositions
+          await world.leagues
             .scope(scopeOf())
-            .insertOne("participant", { name: "P", userId: account });
+            .insertOne("player", { name: "P", userId: account });
       },
     },
     {
-      name: "participant moves to another account",
+      name: "player moves to another account",
       run: async () => {
         const scope = scopeOf();
-        const participant = pick(await participantsIn(scope));
+        const player = pick(await playersIn(scope));
         const account = pick(await accountIds());
-        if (participant && account)
-          await world.expositions
+        if (player && account)
+          await world.leagues
             .scope(scope)
-            .updateOne("participant", participant, { userId: account });
+            .updateOne("player", player, { userId: account });
       },
     },
     {
-      name: "participant deleteId",
+      name: "player deleteId",
       run: async () => {
         const scope = scopeOf();
-        const participant = pick(await participantsIn(scope));
-        if (participant && random() < 0.3)
-          await world.expositions
-            .scope(scope)
-            .deleteId("participant", participant);
+        const player = pick(await playersIn(scope));
+        if (player && random() < 0.3)
+          await world.leagues.scope(scope).deleteId("player", player);
       },
     },
     {
       name: "membership insertMany",
       run: async () => {
         const scope = scopeOf();
-        const view = world.expositions.scope(scope);
-        const participants = await participantsIn(scope);
-        const organization = pick(
+        const view = world.leagues.scope(scope);
+        const players = await playersIn(scope);
+        const club = pick(
           (
-            await ids(db, "+expositions", {
-              _type: "expo_organization",
+            await ids(db, "+leagues", {
+              _type: "club",
               _scope: scope,
             })
           ).map((o) => String(o._id)),
         );
-        if (!participants.length || !organization) return;
+        if (!players.length || !club) return;
         await view.insertMany(
-          "org_membership",
+          "club_membership",
           [0, 1].map(() => ({
-            participantId: pick(participants)!,
-            organizationId: organization,
+            playerId: pick(players)!,
+            clubId: club,
             status: random() < 0.7 ? ("active" as const) : ("removed" as const),
           })),
         );
@@ -431,35 +431,35 @@ function steps(db: Db, world: World, random: () => number): Step[] {
       run: async () => {
         const scope = scopeOf();
         const membership = pick(
-          await ids(db, "+expositions", {
-            _type: "org_membership",
+          await ids(db, "+leagues", {
+            _type: "club_membership",
             _scope: scope,
           }),
         );
         if (membership)
-          await world.expositions
+          await world.leagues
             .scope(scope)
-            .updateOne("org_membership", String(membership._id), {
+            .updateOne("club_membership", String(membership._id), {
               status: random() < 0.5 ? "active" : "removed",
             });
       },
     },
     {
-      name: "membership moves to another participant",
+      name: "membership moves to another player",
       run: async () => {
         const scope = scopeOf();
         const membership = pick(
-          await ids(db, "+expositions", {
-            _type: "org_membership",
+          await ids(db, "+leagues", {
+            _type: "club_membership",
             _scope: scope,
           }),
         );
-        const participant = pick(await participantsIn(scope));
-        if (membership && participant)
-          await world.expositions
+        const player = pick(await playersIn(scope));
+        if (membership && player)
+          await world.leagues
             .scope(scope)
-            .updateOne("org_membership", String(membership._id), {
-              participantId: participant,
+            .updateOne("club_membership", String(membership._id), {
+              playerId: player,
             });
       },
     },
@@ -468,24 +468,26 @@ function steps(db: Db, world: World, random: () => number): Step[] {
       run: async () => {
         const scope = scopeOf();
         const membership = pick(
-          await ids(db, "+expositions", {
-            _type: "org_membership",
+          await ids(db, "+leagues", {
+            _type: "club_membership",
             _scope: scope,
           }),
         );
         if (membership)
-          await world.expositions
+          await world.leagues
             .scope(scope)
-            .updateOne("org_membership", String(membership._id), { note: "n" });
+            .updateOne("club_membership", String(membership._id), {
+              note: "n",
+            });
       },
     },
     {
       name: "membership updateWhere",
       run: async () =>
-        void (await world.expositions
+        void (await world.leagues
           .scope(scopeOf())
           .updateWhere(
-            "org_membership",
+            "club_membership",
             { status: "active" },
             { status: "removed" },
           )),
@@ -495,18 +497,18 @@ function steps(db: Db, world: World, random: () => number): Step[] {
       run: async () => {
         const scope = scopeOf();
         const memberships = (
-          await ids(db, "+expositions", {
-            _type: "org_membership",
+          await ids(db, "+leagues", {
+            _type: "club_membership",
             _scope: scope,
           })
         ).slice(0, 3);
-        const participant = pick(await participantsIn(scope));
-        if (!memberships.length || !participant) return;
-        await world.expositions.scope(scope).updateMany({
-          org_membership: Object.fromEntries(
+        const player = pick(await playersIn(scope));
+        if (!memberships.length || !player) return;
+        await world.leagues.scope(scope).updateMany({
+          club_membership: Object.fromEntries(
             memberships.map((m) => [
               String(m._id),
-              { participantId: participant, status: "active" as const },
+              { playerId: player, status: "active" as const },
             ]),
           ),
         });
@@ -515,10 +517,10 @@ function steps(db: Db, world: World, random: () => number): Step[] {
     {
       name: "membership findOneAndUpdate",
       run: async () =>
-        void (await world.expositions
+        void (await world.leagues
           .scope(scopeOf())
           .findOneAndUpdate(
-            "org_membership",
+            "club_membership",
             { status: "removed" },
             { status: "active" },
           )),
@@ -528,174 +530,174 @@ function steps(db: Db, world: World, random: () => number): Step[] {
       run: async () =>
         void (
           random() < 0.3 &&
-          (await world.expositions
+          (await world.leagues
             .scope(scopeOf())
-            .deleteMany("org_membership", { status: "removed" }))
+            .deleteMany("club_membership", { status: "removed" }))
         ),
     },
     {
-      name: "membership moves to another organization",
+      name: "membership moves to another club",
       run: async () => {
         const scope = scopeOf();
         const membership = pick(
-          await ids(db, "+expositions", {
-            _type: "org_membership",
+          await ids(db, "+leagues", {
+            _type: "club_membership",
             _scope: scope,
           }),
         );
-        const organization = pick(
+        const club = pick(
           (
-            await ids(db, "+expositions", {
-              _type: "expo_organization",
+            await ids(db, "+leagues", {
+              _type: "club",
               _scope: scope,
             })
           ).map((o) => String(o._id)),
         );
-        if (membership && organization)
-          await world.expositions
+        if (membership && club)
+          await world.leagues
             .scope(scope)
-            .updateOne("org_membership", String(membership._id), {
-              organizationId: organization,
+            .updateOne("club_membership", String(membership._id), {
+              clubId: club,
             });
       },
     },
     {
-      name: "organization status flip",
+      name: "club status flip",
       run: async () => {
         const scope = scopeOf();
-        const organization = pick(
-          await ids(db, "+expositions", {
-            _type: "expo_organization",
+        const club = pick(
+          await ids(db, "+leagues", {
+            _type: "club",
             _scope: scope,
           }),
         );
-        if (organization)
-          await world.expositions
-            .scope(scope)
-            .updateOne("expo_organization", String(organization._id), {
-              status: random() < 0.5 ? "validated" : "pending",
-            });
-      },
-    },
-    {
-      name: "organization rename",
-      run: async () => {
-        const scope = scopeOf();
-        const organization = pick(
-          await ids(db, "+expositions", {
-            _type: "expo_organization",
-            _scope: scope,
-          }),
-        );
-        if (organization)
-          await world.expositions
-            .scope(scope)
-            .updateOne("expo_organization", String(organization._id), {
-              name: pick(["O1", "O2", "O3"])!,
-            });
-      },
-    },
-    {
-      name: "organization insertOne",
-      run: async () =>
-        void (await world.expositions
-          .scope(scopeOf())
-          .insertOne("expo_organization", {
-            name: pick(["O3", "O4"])!,
+        if (club)
+          await world.leagues.scope(scope).updateOne("club", String(club._id), {
             status: random() < 0.5 ? "validated" : "pending",
-          })),
-    },
-    {
-      name: "organization deleteId",
-      run: async () => {
-        const scope = scopeOf();
-        const organization = pick(
-          await ids(db, "+expositions", {
-            _type: "expo_organization",
-            _scope: scope,
-          }),
-        );
-        if (organization && random() < 0.3)
-          await world.expositions
-            .scope(scope)
-            .deleteId("expo_organization", String(organization._id));
+          });
       },
     },
     {
-      name: "scan insertOne",
+      name: "club rename",
       run: async () => {
         const scope = scopeOf();
-        const scanned = await someParticipants(scope);
-        const foreign = pick(
-          await participantsIn(SCOPES.find((s) => s !== scope)!),
+        const club = pick(
+          await ids(db, "+leagues", {
+            _type: "club",
+            _scope: scope,
+          }),
         );
-        await world.scans.scope(scope).insertOne("scan", {
-          scannedIds: [
-            ...scanned,
-            ...(foreign && random() < 0.3 ? [foreign] : []),
-          ],
+        if (club)
+          await world.leagues.scope(scope).updateOne("club", String(club._id), {
+            name: pick(["O1", "O2", "O3"])!,
+          });
+      },
+    },
+    {
+      name: "club insertOne",
+      run: async () =>
+        void (await world.leagues.scope(scopeOf()).insertOne("club", {
+          name: pick(["O3", "O4"])!,
+          status: random() < 0.5 ? "validated" : "pending",
+        })),
+    },
+    {
+      name: "club deleteId",
+      run: async () => {
+        const scope = scopeOf();
+        const club = pick(
+          await ids(db, "+leagues", {
+            _type: "club",
+            _scope: scope,
+          }),
+        );
+        if (club && random() < 0.3)
+          await world.leagues.scope(scope).deleteId("club", String(club._id));
+      },
+    },
+    {
+      name: "sighting insertOne",
+      run: async () => {
+        const scope = scopeOf();
+        const seen = await somePlayers(scope);
+        const foreign = pick(await playersIn(SCOPES.find((s) => s !== scope)!));
+        await world.sightings.scope(scope).insertOne("sighting", {
+          seenIds: [...seen, ...(foreign && random() < 0.3 ? [foreign] : [])],
           kind: pick(["security", "business", "vip"])!,
         });
       },
     },
     {
-      name: "scan deleteIds",
+      name: "sighting deleteIds",
       run: async () => {
         const scope = scopeOf();
-        const scans = (await ids(db, "+scans", { _scope: scope })).filter(
-          () => random() < 0.3,
-        );
-        if (scans.length)
-          await world.scans.scope(scope).deleteIds(
-            "scan",
-            scans.map((s) => String(s._id)),
+        const sightings = (
+          await ids(db, "+sightings", { _scope: scope })
+        ).filter(() => random() < 0.3);
+        if (sightings.length)
+          await world.sightings.scope(scope).deleteIds(
+            "sighting",
+            sightings.map((s) => String(s._id)),
           );
       },
     },
     {
-      name: "lead insertOne",
-      run: async () => void (await world.crm.insertOne("lead", { title: "L" })),
+      name: "ticket insertOne",
+      run: async () =>
+        void (await world.helpdesk.insertOne("ticket", { title: "L" })),
     },
     {
       name: "comment insertOne",
       run: async () => {
-        const lead = pick(
-          (await ids(db, "crm", { _type: "lead" })).map((l) => String(l._id)),
+        const ticket = pick(
+          (await ids(db, "helpdesk", { _type: "ticket" })).map((l) =>
+            String(l._id),
+          ),
         );
-        if (lead)
-          await world.crm.insertOne("lead_comment", {
-            leadId: lead,
+        if (ticket)
+          await world.helpdesk.insertOne("ticket_comment", {
+            ticketId: ticket,
             body: "c",
           });
       },
     },
     {
-      name: "comment moves to another lead",
+      name: "comment moves to another ticket",
       run: async () => {
-        const comment = pick(await ids(db, "crm", { _type: "lead_comment" }));
-        const lead = pick(
-          (await ids(db, "crm", { _type: "lead" })).map((l) => String(l._id)),
+        const comment = pick(
+          await ids(db, "helpdesk", { _type: "ticket_comment" }),
         );
-        if (comment && lead)
-          await world.crm.updateOne("lead_comment", String(comment._id), {
-            leadId: lead,
-          });
+        const ticket = pick(
+          (await ids(db, "helpdesk", { _type: "ticket" })).map((l) =>
+            String(l._id),
+          ),
+        );
+        if (comment && ticket)
+          await world.helpdesk.updateOne(
+            "ticket_comment",
+            String(comment._id),
+            {
+              ticketId: ticket,
+            },
+          );
       },
     },
     {
       name: "comment deleteAny",
       run: async () => {
-        const comment = pick(await ids(db, "crm", { _type: "lead_comment" }));
+        const comment = pick(
+          await ids(db, "helpdesk", { _type: "ticket_comment" }),
+        );
         if (comment && random() < 0.4)
-          await world.crm.deleteAny({ _id: comment._id } as never);
+          await world.helpdesk.deleteAny({ _id: comment._id } as never);
       },
     },
   ];
 }
 
-async function seedOrganizations(world: World): Promise<void> {
+async function seedClubs(world: World): Promise<void> {
   for (const scope of SCOPES) {
-    await world.expositions.scope(scope).insertMany("expo_organization", [
+    await world.leagues.scope(scope).insertMany("club", [
       { name: "O1", status: "validated" },
       { name: "O2", status: "pending" },
     ]);
@@ -726,7 +728,7 @@ for (const [seed, inlineLimit] of [
       await withDatabase(t.name, async (db) => {
         const random = mulberry32(seed);
         const world = await openAll(db, inlineLimit);
-        await seedOrganizations(world);
+        await seedClubs(world);
         const all = steps(db, world, random);
         const { withSession } = getSessionContext(db.client);
         const applied = new Map<string, number>();

@@ -28,14 +28,14 @@ import {
 import { refId } from "../../src/ids.ts";
 import * as v from "../../src/schema.ts";
 
-/** Root documents own the `exposition` space the model keys its instances on. */
+/** Root documents own the `league` space the model keys its instances on. */
 const OWNED = {
   collections: {
-    "+expositions": { _id: refId("exposition"), name: v.string() },
+    "+leagues": { _id: refId("league"), name: v.string() },
   },
   multiModels: {
-    exposition: {
-      information: { _id: refId("information"), description: v.string() },
+    league: {
+      overview: { _id: refId("overview"), description: v.string() },
     },
   },
 };
@@ -70,9 +70,9 @@ test("cardinality: every minted root id gets its own instance, none invented", (
   populateDeclaredBuckets(state, OWNED, "always", ctx);
 
   const rootIds = new Set(
-    state.collections["+expositions"].content.map((d) => String(d._id)),
+    state.collections["+leagues"].content.map((d) => String(d._id)),
   );
-  const names = instanceNames(state, "exposition");
+  const names = instanceNames(state, "league");
 
   assertEquals(
     names.length,
@@ -120,9 +120,9 @@ test("cardinality: the batch budget is per model — volume stays linear in the 
 
   populateDeclaredBuckets(state, OWNED, "always", ctx);
 
-  const names = instanceNames(state, "exposition");
+  const names = instanceNames(state, "league");
   const config = getMockGenerationConfig("quick");
-  const typeCount = Object.keys(OWNED.multiModels.exposition).length;
+  const typeCount = Object.keys(OWNED.multiModels.league).length;
   const total = names.reduce(
     (sum, name) => sum + state.multiModels[name].content.length,
     0,
@@ -161,29 +161,29 @@ test("cardinality: the batch budget is per model — volume stays linear in the 
 
 const PARENT_SCHEMAS = {
   collections: {
-    "+expositions": { _id: refId("exposition"), name: v.string() },
+    "+leagues": { _id: refId("league"), name: v.string() },
   },
   multiModels: {
-    exposition: {
-      information: { _id: refId("information"), description: v.string() },
-      participant: { _id: refId("participant"), label: v.string() },
+    league: {
+      overview: { _id: refId("overview"), description: v.string() },
+      player: { _id: refId("player"), label: v.string() },
     },
   },
 };
 
 const CHILD_SCHEMAS = {
   scopedMultiCollections: {
-    "+expositions_scoped": {
-      scope: refId("exposition"),
+    "+leagues_scoped": {
+      scope: refId("league"),
       types: {
-        information: {
-          _id: refId("exposition"),
+        overview: {
+          _id: refId("league"),
           // Optional so an amputated document is DATA, not a generation
           // error: the test counts them instead of reading them as failures.
           name: v.optional(v.string()),
           description: v.optional(v.string()),
         },
-        participant: { _id: refId("participant"), label: v.string() },
+        player: { _id: refId("player"), label: v.string() },
       },
     },
   },
@@ -201,18 +201,18 @@ function consolidationChild() {
     migrate: (b) =>
       b
         .flowToScope({
-          from: { kind: "collection", name: "+expositions" },
-          into: { collection: "+expositions_scoped" },
-          toType: () => "information",
+          from: { kind: "collection", name: "+leagues" },
+          into: { collection: "+leagues_scoped" },
+          toType: () => "overview",
           scope: (d) => d._id as string,
           source: "consume",
         })
         .flowToScope({
-          from: { kind: "multiModelInstances", model: "exposition" },
-          into: { collection: "+expositions_scoped" },
+          from: { kind: "multiModelInstances", model: "league" },
+          into: { collection: "+leagues_scoped" },
           scope: (_d, ctx) => ctx.instanceName!,
           map: (d, ctx) =>
-            d._type === "information" ? { ...d, _id: ctx.instanceName } : d,
+            d._type === "overview" ? { ...d, _id: ctx.instanceName } : d,
           onConflict: "merge",
           merge: (root, sub) => ({ ...sub, ...root }),
           source: "consume",
@@ -233,19 +233,19 @@ test("consolidation: EVERY scope produces a complete document, not just the firs
   );
 
   const state = result.data?.stateAfterMigration as SimulationDatabaseState;
-  const information = state.scopedMultiCollections[
-    "+expositions_scoped"
-  ].content.filter((d) => d._type === "information");
+  const overview = state.scopedMultiCollections[
+    "+leagues_scoped"
+  ].content.filter((d) => d._type === "overview");
 
-  assert(information.length > 1, "the scenario must produce several scopes");
+  assert(overview.length > 1, "the scenario must produce several scopes");
 
-  const amputated = information.filter(
+  const amputated = overview.filter(
     (d) => typeof d.name !== "string" || typeof d.description !== "string",
   );
   assertEquals(
     amputated.map((d) => d._scope),
     [],
-    `${amputated.length}/${information.length} scopes lost the fields only ` +
+    `${amputated.length}/${overview.length} scopes lost the fields only ` +
       `their instance carries — the merge branch skipped them`,
   );
 });

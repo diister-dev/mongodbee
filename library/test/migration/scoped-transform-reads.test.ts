@@ -1,7 +1,7 @@
 /**
  * A scoped transform declaring `reads` receives the sibling documents of the
  * document's own scope, so a data repair can consult a per-scope vocabulary
- * (a room name → a room id) without a query per document and without leaking
+ * (a pitch name → a pitch id) without a query per document and without leaking
  * one scope's vocabulary into another. Verified on both appliers.
  */
 import { test } from "../+harness.ts";
@@ -16,49 +16,49 @@ import type { TransformScope } from "../../src/migration/types.ts";
 import { refId } from "../../src/ids.ts";
 import * as v from "../../src/schema.ts";
 
-const EXPO_A = "exposition:expoaaaaa01";
-const EXPO_B = "exposition:expobbbbb02";
+const LEAGUE_A = "league:leagaaaaa01";
+const LEAGUE_B = "league:leagbbbbb02";
 
 const SCHEMAS = {
   collections: {},
   scopedMultiCollections: {
-    expo: {
-      scope: refId("exposition"),
+    league: {
+      scope: refId("league"),
       types: {
-        information: {
-          locations: v.array(v.object({ id: v.string(), name: v.string() })),
+        overview: {
+          pitches: v.array(v.object({ id: v.string(), name: v.string() })),
         },
-        program: { locationId: v.string() },
+        game: { pitchId: v.string() },
       },
     },
   },
 };
 
-type Location = { id: string; name: string };
+type Pitch = { id: string; name: string };
 
-function locationIdFrom(doc: Record<string, unknown>, scope?: TransformScope) {
-  const information = scope?.siblings.information?.[0];
-  const locations = (information?.locations ?? []) as Location[];
-  const current = String(doc.locationId);
-  if (locations.some((l) => l.id === current)) return doc;
-  const byName = locations.find((l) => l.name === current);
-  return byName ? { ...doc, locationId: byName.id } : doc;
+function pitchIdFrom(doc: Record<string, unknown>, scope?: TransformScope) {
+  const overview = scope?.siblings.overview?.[0];
+  const pitches = (overview?.pitches ?? []) as Pitch[];
+  const current = String(doc.pitchId);
+  if (pitches.some((l) => l.id === current)) return doc;
+  const byName = pitches.find((l) => l.name === current);
+  return byName ? { ...doc, pitchId: byName.id } : doc;
 }
 
 function migrationV1() {
-  return migrationDefinition("001", "create-expo", {
+  return migrationDefinition("001", "create-league", {
     parent: null,
     schemas: SCHEMAS,
     migrate: (b) =>
       b
-        .createScopedMultiCollection("expo")
-        .type("information")
-        .seed(EXPO_A, [{ locations: [{ id: "loc_1", name: "Salle A" }] }])
-        .seed(EXPO_B, [{ locations: [{ id: "loc_9", name: "Salle A" }] }])
+        .createScopedMultiCollection("league")
+        .type("overview")
+        .seed(LEAGUE_A, [{ pitches: [{ id: "pitch_1", name: "Pitch A" }] }])
+        .seed(LEAGUE_B, [{ pitches: [{ id: "pitch_9", name: "Pitch A" }] }])
         .end()
-        .type("program")
-        .seed(EXPO_A, [{ locationId: "Salle A" }, { locationId: "loc_1" }])
-        .seed(EXPO_B, [{ locationId: "Salle A" }])
+        .type("game")
+        .seed(LEAGUE_A, [{ pitchId: "Pitch A" }, { pitchId: "pitch_1" }])
+        .seed(LEAGUE_B, [{ pitchId: "Pitch A" }])
         .end()
         .end()
         .compile(),
@@ -66,16 +66,16 @@ function migrationV1() {
 }
 
 function migrationV2(parent: ReturnType<typeof migrationDefinition>) {
-  return migrationDefinition("002", "program-location-ids", {
+  return migrationDefinition("002", "game-pitch-ids", {
     parent,
     schemas: SCHEMAS,
     migrate: (b) =>
       b
-        .scopedMultiCollection("expo")
-        .type("program")
+        .scopedMultiCollection("league")
+        .type("game")
         .transform({
-          reads: ["information"],
-          up: locationIdFrom,
+          reads: ["overview"],
+          up: pitchIdFrom,
           down: (doc) => doc,
         })
         .end()
@@ -90,8 +90,8 @@ function migrationWithoutReads(parent: ReturnType<typeof migrationDefinition>) {
     schemas: SCHEMAS,
     migrate: (b) =>
       b
-        .scopedMultiCollection("expo")
-        .type("program")
+        .scopedMultiCollection("league")
+        .type("game")
         .transform({
           up: (doc, scope) => ({
             ...doc,
@@ -106,17 +106,17 @@ function migrationWithoutReads(parent: ReturnType<typeof migrationDefinition>) {
   });
 }
 
-function locationIdsByScope(docs: readonly Record<string, unknown>[]) {
+function pitchIdsByScope(docs: readonly Record<string, unknown>[]) {
   return docs
-    .filter((d) => d._type === "program")
-    .map((d) => [d._scope, d.locationId])
+    .filter((d) => d._type === "game")
+    .map((d) => [d._scope, d.pitchId])
     .sort();
 }
 
 const EXPECTED = [
-  [EXPO_A, "loc_1"],
-  [EXPO_A, "loc_1"],
-  [EXPO_B, "loc_9"],
+  [LEAGUE_A, "pitch_1"],
+  [LEAGUE_A, "pitch_1"],
+  [LEAGUE_B, "pitch_9"],
 ];
 
 test("memory: a scoped transform reads the siblings of its own scope", async () => {
@@ -134,7 +134,7 @@ test("memory: a scoped transform reads the siblings of its own scope", async () 
   await createMemoryApplier(m2).applyMigration(state, ops2, "up");
 
   assertEquals(
-    locationIdsByScope(state.scopedMultiCollections.expo.content),
+    pitchIdsByScope(state.scopedMultiCollections.league.content),
     EXPECTED,
   );
 });
@@ -154,8 +154,8 @@ test("memory: a transform without reads gets its scope and no siblings", async (
       .operations,
     "up",
   );
-  const programs = state.scopedMultiCollections.expo.content.filter(
-    (d) => d._type === "program",
+  const programs = state.scopedMultiCollections.league.content.filter(
+    (d) => d._type === "game",
   );
   assertEquals(programs.length, 3);
   for (const doc of programs) {
@@ -182,41 +182,41 @@ test("mongodb: a scoped transform reads the siblings of its own scope", async ()
     }).applyMigration(ops2, "up");
 
     const docs = (await db
-      .collection("expo")
+      .collection("league")
       .find({} as never)
       .toArray()) as Record<string, unknown>[];
-    assertEquals(locationIdsByScope(docs), EXPECTED);
+    assertEquals(pitchIdsByScope(docs), EXPECTED);
   });
 });
 
-function migrationWithCrowdedVocabulary(locations: number) {
+function migrationWithCrowdedVocabulary(pitches: number) {
   return migrationDefinition("001", "crowded-vocabulary", {
     parent: null,
     schemas: SCHEMAS,
     migrate: (b) =>
       b
-        .createScopedMultiCollection("expo")
-        .type("information")
+        .createScopedMultiCollection("league")
+        .type("overview")
         .seed(
-          EXPO_A,
-          Array.from({ length: locations }, (_, i) => ({
-            locations: [{ id: `loc_${i}`, name: `Salle ${i}` }],
+          LEAGUE_A,
+          Array.from({ length: pitches }, (_, i) => ({
+            pitches: [{ id: `pitch_${i}`, name: `Pitch ${i}` }],
           })),
         )
-        .seed(EXPO_B, [{ locations: [{ id: "loc_9", name: "Salle A" }] }])
+        .seed(LEAGUE_B, [{ pitches: [{ id: "pitch_9", name: "Pitch A" }] }])
         .end()
-        .type("program")
-        .seed(EXPO_A, [{ locationId: "Salle 1" }])
-        .seed(EXPO_B, [{ locationId: "Salle A" }])
+        .type("game")
+        .seed(LEAGUE_A, [{ pitchId: "Pitch 1" }])
+        .seed(LEAGUE_B, [{ pitchId: "Pitch A" }])
         .end()
         .end()
         .compile(),
   });
 }
 
-async function simulateReads(locations: number) {
+async function simulateReads(pitches: number) {
   const state = createEmptyDatabaseState();
-  const m1 = migrationWithCrowdedVocabulary(locations);
+  const m1 = migrationWithCrowdedVocabulary(pitches);
   const m2 = migrationV2(m1);
   await createMemoryApplier(m1).applyMigration(
     state,
@@ -240,7 +240,7 @@ async function errorOf(work: () => Promise<unknown>): Promise<string> {
   return "no error";
 }
 
-const OVER_CAP = `transform reads "information" of scope "${EXPO_A}": more than 1000 documents; a sibling read is for a scope's few reference documents, not its rows`;
+const OVER_CAP = `transform reads "overview" of scope "${LEAGUE_A}": more than 1000 documents; a sibling read is for a scope's few reference documents, not its rows`;
 
 test("memory: a sibling read of 1,001 documents in one scope is refused as the MongoDB applier refuses it", async () => {
   assertEquals(await errorOf(() => simulateReads(1_001)), OVER_CAP);

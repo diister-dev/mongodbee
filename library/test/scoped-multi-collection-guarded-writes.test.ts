@@ -6,13 +6,13 @@ import { removeField } from "../src/sanitizer.ts";
 import * as v from "../src/schema.ts";
 import { refId } from "../src/ids.ts";
 
-const EXPO = "exposition:expoaaaaa01";
-const OTHER = "exposition:expobbbbb01";
+const LEAGUE = "league:leagaaaaa01";
+const OTHER = "league:leagbbbbb01";
 
 function catalogOf(db: Parameters<Parameters<typeof withDatabase>[1]>[0]) {
   return scopedMultiCollection(db, "inbox", {
     schemaManagement: "auto",
-    scope: refId("exposition"),
+    scope: refId("league"),
     types: {
       cursor: {
         _id: v.string(),
@@ -39,7 +39,7 @@ const fresh = (title: string) => ({
 
 test("updateWhere: the guard is part of the write — a miss is counted, not thrown", async () => {
   await withDatabase("smc-guarded-miss", async (db) => {
-    const inbox = (await catalogOf(db)).scope(EXPO);
+    const inbox = (await catalogOf(db)).scope(LEAGUE);
     const id = await inbox.insertOne("entry", fresh("a"));
 
     const live = await inbox.updateWhere(
@@ -62,7 +62,7 @@ test("updateWhere: the guard is part of the write — a miss is counted, not thr
 
 test("updateWhere: max only ever moves a field forward", async () => {
   await withDatabase("smc-guarded-max", async (db) => {
-    const inbox = (await catalogOf(db)).scope(EXPO);
+    const inbox = (await catalogOf(db)).scope(LEAGUE);
     await inbox.insertOne("cursor", {
       _id: "cursor-1",
       seenUpTo: "m",
@@ -88,7 +88,7 @@ test("updateWhere: max only ever moves a field forward", async () => {
 
 test("updateWhere: set and max on the same field is refused before any write", async () => {
   await withDatabase("smc-guarded-max-conflict", async (db) => {
-    const inbox = (await catalogOf(db)).scope(EXPO);
+    const inbox = (await catalogOf(db)).scope(LEAGUE);
     await assertRejects(
       () =>
         inbox.updateWhere(
@@ -105,7 +105,7 @@ test("updateWhere: set and max on the same field is refused before any write", a
 
 test("updateWhere upsert: a singleton is minted on first write from the filter _id, then updated", async () => {
   await withDatabase("smc-guarded-upsert-singleton", async (db) => {
-    const inbox = (await catalogOf(db)).scope(EXPO);
+    const inbox = (await catalogOf(db)).scope(LEAGUE);
 
     const first = await inbox.updateWhere(
       "cursor",
@@ -135,7 +135,7 @@ test("updateWhere upsert: a singleton is minted on first write from the filter _
 
 test("updateWhere upsert: the document it would insert is validated first — nothing invalid is ever minted", async () => {
   await withDatabase("smc-guarded-upsert-invalid", async (db) => {
-    const inbox = (await catalogOf(db)).scope(EXPO);
+    const inbox = (await catalogOf(db)).scope(LEAGUE);
     await assertRejects(() =>
       inbox.updateWhere(
         "cursor",
@@ -150,7 +150,7 @@ test("updateWhere upsert: the document it would insert is validated first — no
 
 test("updateWhere upsert: a dotted write keeps the inserted document's sibling fields", async () => {
   await withDatabase("smc-guarded-upsert-dotted", async (db) => {
-    const inbox = (await catalogOf(db)).scope(EXPO);
+    const inbox = (await catalogOf(db)).scope(LEAGUE);
     const at = new Date("2026-01-01T00:00:00Z");
 
     const result = await inbox.updateWhere(
@@ -182,10 +182,10 @@ test("updateWhere: removeField() unsets through a guarded write", async () => {
   await withDatabase("smc-guarded-remove", async (db) => {
     const catalog = await scopedMultiCollection(db, "tags", {
       schemaManagement: "auto",
-      scope: refId("exposition"),
+      scope: refId("league"),
       types: { tag: { name: v.string(), group: v.optional(v.string()) } },
     });
-    const tags = catalog.scope(EXPO);
+    const tags = catalog.scope(LEAGUE);
     const id = await tags.insertOne("tag", { name: "a", group: "g" });
 
     await tags.updateWhere(
@@ -204,7 +204,7 @@ test("updateWhere: a guarded write never reaches another scope", async () => {
     const id = await other.insertOne("entry", fresh("theirs"));
 
     const result = await catalog
-      .scope(EXPO)
+      .scope(LEAGUE)
       .updateWhere("entry", { _id: id }, { title: "mine" });
     assertEquals(result.matched, 0);
     assertEquals((await other.getById("entry", id)).title, "theirs");
@@ -213,7 +213,7 @@ test("updateWhere: a guarded write never reaches another scope", async () => {
 
 test("findOneAndUpdate: returns the document before or after, and null on a miss", async () => {
   await withDatabase("smc-find-one-and-update", async (db) => {
-    const inbox = (await catalogOf(db)).scope(EXPO);
+    const inbox = (await catalogOf(db)).scope(LEAGUE);
     const id = await inbox.insertOne("entry", fresh("a"));
     const at = new Date("2026-01-01T00:00:00Z");
 
@@ -250,7 +250,7 @@ test("findOneAndUpdate: returns the document before or after, and null on a miss
 
 test("findOneAndUpdate: of two racing retires of the same head, exactly one wins it", async () => {
   await withDatabase("smc-find-one-and-update-race", async (db) => {
-    const inbox = (await catalogOf(db)).scope(EXPO);
+    const inbox = (await catalogOf(db)).scope(LEAGUE);
     await inbox.insertOne("entry", fresh("head"));
 
     const retire = () =>

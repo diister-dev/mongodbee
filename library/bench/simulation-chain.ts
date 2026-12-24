@@ -26,15 +26,15 @@ const ulidLike = v.pipe(v.string(), v.regex(/^[0-9a-z]{26}$/));
 const hexColor = v.pipe(v.string(), v.hexColor());
 
 const baseCollections = {
-  "+expositions": {
-    _id: dbId("exposition"),
+  "+leagues": {
+    _id: dbId("league"),
     name: v.string(),
     slug,
-    organizationId: refId("organization"),
+    clubId: refId("club"),
     startsAt: v.date(),
   },
-  "+organizations": {
-    _id: dbId("organization"),
+  "+clubs": {
+    _id: dbId("club"),
     name: v.string(),
     slug,
     color: hexColor,
@@ -45,7 +45,7 @@ const baseCollections = {
     email: v.pipe(v.string(), v.email()),
     firstname: v.string(),
     lastname: v.string(),
-    organizationIds: v.array(refId("organization")),
+    clubIds: v.array(refId("club")),
     token: ulidLike,
     address: v.object({
       city: v.string(),
@@ -59,7 +59,7 @@ const catalogTypes = {
     _id: dbId("product"),
     slug,
     price: v.pipe(v.number(), v.integer(), v.minValue(0)),
-    organizationId: refId("organization"),
+    clubId: refId("club"),
   },
   category: {
     _id: dbId("category"),
@@ -85,15 +85,15 @@ const eventTypes = {
   },
 };
 
-const expositionModel = {
-  information: {
-    _id: v.literal("information:0"),
+const leagueModel = {
+  overview: {
+    _id: v.literal("overview:0"),
     name: v.string(),
     slug,
-    organizationId: refId("organization"),
+    clubId: refId("club"),
   },
-  participant: {
-    _id: dbId("participant"),
+  player: {
+    _id: dbId("player"),
     userId: refId("user"),
     badge: v.pipe(v.string(), v.regex(/^[A-Z0-9]{8}$/)),
     email: v.pipe(v.string(), v.email()),
@@ -106,7 +106,7 @@ function addedCollection(index: number): Fields {
     slug,
     reference: v.pipe(v.string(), v.regex(/^REF-[0-9]{6}-[A-Z0-9]{4}$/)),
     userId: refId("user"),
-    organizationId: v.optional(refId("organization")),
+    clubId: v.optional(refId("club")),
     tags: v.array(slug),
     meta: v.object({
       version: v.pipe(v.number(), v.integer()),
@@ -130,7 +130,7 @@ const stepField = (index: number) => `step${index}`;
 const stepValue = (index: number) => `value-${index}`;
 
 /**
- * A chain shaped like a real one: an init declaring every bucket kind, then
+ * An init declaring every bucket kind, then
  * migrations that alternately add a regex-heavy collection and reshape the
  * existing ones with reversible transforms, so the state grows along the chain.
  */
@@ -140,16 +140,16 @@ function buildChain(length: number): MigrationDefinition[] {
     collections: { ...baseCollections },
     multiCollections: { "+catalog": { ...catalogTypes } },
     scopedMultiCollections: {
-      "+events": { scope: refId("exposition"), types: { ...eventTypes } },
+      "+events": { scope: refId("league"), types: { ...eventTypes } },
     },
-    multiModels: { exposition: { ...expositionModel } },
+    multiModels: { league: { ...leagueModel } },
   };
   const init = migrationDefinition("0000", "init", {
     parent: null,
     schemas,
     migrate: (b) => {
-      b.createCollection("+expositions");
-      b.createCollection("+organizations");
+      b.createCollection("+leagues");
+      b.createCollection("+clubs");
       b.createCollection("+users");
       b.createMultiCollection("+catalog");
       b.createScopedMultiCollection("+events");
@@ -235,28 +235,24 @@ function buildChain(length: number): MigrationDefinition[] {
         break;
       }
       case 4: {
-        const model = previous.multiModels!.exposition!;
+        const model = previous.multiModels!.league!;
         schemas = {
           ...previous,
           multiModels: {
             ...previous.multiModels,
-            exposition: {
+            league: {
               ...model,
-              participant: withField(
-                model.participant as Fields,
-                field,
-                fieldSchema,
-              ),
+              player: withField(model.player as Fields, field, fieldSchema),
             },
           },
         };
-        migration = migrationDefinition(id, `participants_${field}`, {
+        migration = migrationDefinition(id, `players_${field}`, {
           parent,
           schemas,
           migrate: (b) =>
             b
-              .multiModelInstances("exposition")
-              .type("participant")
+              .multiModelInstances("league")
+              .type("player")
               .transform({ up, down })
               .end()
               .end()

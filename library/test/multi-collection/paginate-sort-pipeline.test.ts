@@ -13,27 +13,27 @@ import { defineModel } from "../../src/multi-collection-model.ts";
 
 const eventModel = defineModel("event", {
   schema: {
-    participant: { name: v.string() },
-    badge: { participantId: v.string(), generatedAt: v.number() },
+    player: { name: v.string() },
+    badge: { playerId: v.string(), generatedAt: v.number() },
   },
 });
 
 const badgeSortPipeline = (s: any) => [
-  s.lookup("badge", "_id", "participantId", { as: "badgeDocs" }),
+  s.lookup("badge", "_id", "playerId", { as: "badgeDocs" }),
   s.addFields({ badgeDoc: { $first: "$badgeDocs" } }),
 ];
 
-/** 21 participants; `i % 3 !== 0` get a badge (7 badgeless), values repeat. */
+/** 21 players; `i % 3 !== 0` get a badge (7 badgeless), values repeat. */
 async function seed(mc: any): Promise<{ ids: string[] }> {
   const ids: string[] = [];
   for (let i = 0; i < 21; i++) {
-    const id = await mc.insertOne("participant", {
+    const id = await mc.insertOne("player", {
       name: `P${String(i).padStart(2, "0")}`,
     });
     ids.push(id);
     if (i % 3 !== 0) {
       await mc.insertOne("badge", {
-        participantId: id,
+        playerId: id,
         generatedAt: 1000 + (i % 4) * 100,
       });
     }
@@ -47,7 +47,7 @@ async function seed(mc: any): Promise<{ ids: string[] }> {
  */
 async function groundTruth(mc: any, dir: 1 | -1): Promise<string[]> {
   const rows = await mc.aggregate((s: any) => [
-    s.match("participant", {}),
+    s.match("player", {}),
     ...badgeSortPipeline(s),
     s.sort({ "badgeDoc.generatedAt": dir, _id: dir }),
   ]);
@@ -60,7 +60,7 @@ async function walkAll(mc: any, sort: Record<string, 1 | -1>, limit: number) {
   let afterId: string | undefined = undefined;
   for (let guard = 0; guard < 1000; guard++) {
     const page = await mc.paginate(
-      "participant",
+      "player",
       {},
       {
         limit,
@@ -91,7 +91,7 @@ test("mc sortPipeline DESC with missing joined docs: full coverage, exact order"
     const truth = await groundTruth(mc, -1);
 
     // DESC puts missing sort keys last — where a query-operator cursor would
-    // silently drop the badgeless participants from page 2 onward.
+    // silently drop the badgeless players from page 2 onward.
     assertEquals(walked.length, 21);
     assertEquals(new Set(walked).size, 21);
     assertEquals(walked, truth);
@@ -126,7 +126,7 @@ test("mc sortPipeline: sort key produced by `pipeline` throws, pointing at sortP
     await assertRejects(
       () =>
         mc.paginate(
-          "participant",
+          "player",
           {},
           {
             limit: 4,
@@ -147,7 +147,7 @@ test("mc sortPipeline: naturalIdSort combination is refused", async (t) => {
     await assertRejects(
       () =>
         mc.paginate(
-          ["participant", "badge"],
+          ["player", "badge"],
           {},
           {
             limit: 4,
@@ -167,14 +167,14 @@ test("mc naturalIdSort: position is the page offset on page 2 (count mirrors _ul
     // Alternate types so the cross-type ULID order differs from a per-type walk.
     for (let i = 0; i < 10; i++) {
       if (i % 2 === 0) {
-        await mc.insertOne("participant", { name: `P${i}` });
+        await mc.insertOne("player", { name: `P${i}` });
       } else {
-        await mc.insertOne("badge", { participantId: `x${i}`, generatedAt: i });
+        await mc.insertOne("badge", { playerId: `x${i}`, generatedAt: i });
       }
     }
 
     const page1 = await mc.paginate(
-      ["participant", "badge"],
+      ["player", "badge"],
       {},
       {
         limit: 3,
@@ -185,7 +185,7 @@ test("mc naturalIdSort: position is the page offset on page 2 (count mirrors _ul
     assertEquals(page1.position, 0);
 
     const page2 = await mc.paginate(
-      ["participant", "badge"],
+      ["player", "badge"],
       {},
       {
         limit: 3,

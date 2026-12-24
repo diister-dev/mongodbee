@@ -16,7 +16,7 @@ import { assert, assertEquals, assertNotEquals } from "../+assert.ts";
 import { test } from "../+harness.ts";
 
 const USER_ID = "user:01j5zk3v8n2q4x6y8z0b1c3d5e";
-const ORG_ID = "org:01j5zk3v8n2q4x6y8z0b1c3d5f";
+const CLUB_ID = "club:01j5zk3v8n2q4x6y8z0b1c3d5f";
 const USERS = "collections/+users/";
 const COPIES = "collections/+copies/";
 
@@ -93,11 +93,11 @@ test({
   name: "C1 mirror: a copy of a reference source joins on the remapped id",
   fn: () => {
     const schemas = mirrorSchemas(
-      refId("org"),
+      refId("club"),
       mirrorOf(v.string(), "user.source"),
     );
-    const { source, copy } = mirrorPair(schemas, ORG_ID, "strict");
-    assertEquals(source, remapId("s3cret", ORG_ID, 0));
+    const { source, copy } = mirrorPair(schemas, CLUB_ID, "strict");
+    assertEquals(source, remapId("s3cret", CLUB_ID, 0));
     assertEquals(copy, source);
   },
 });
@@ -186,36 +186,36 @@ test({
   fn: () => {
     const schemas = {
       multiModels: {
-        expo: {
-          participant: {
-            _id: personId("participant"),
+        league: {
+          player: {
+            _id: personId("player"),
             email: personal(v.pipe(v.string(), v.email()), { role: "direct" }),
           },
           badge: {
-            _id: personal(dbId("badge"), { of: "participant" }),
-            participantId: refId("participant"),
-            emailCopy: mirrorOf(v.string(), "participant.email"),
+            _id: personal(dbId("badge"), { of: "player" }),
+            playerId: refId("player"),
+            emailCopy: mirrorOf(v.string(), "player.email"),
           },
         },
       },
     };
     const { transformer } = transformerFor(schemas);
-    const scope = "expo_01j5zk3v8n2q4x6y8z0b1c3d5e";
+    const scope = "league_01j5zk3v8n2q4x6y8z0b1c3d5e";
     const source = transformer.transform(
-      "multiModels/expo/participant",
+      "multiModels/league/player",
       {
-        _id: "participant:01j5zk3v8n2q4x6y8z0b1c3d5e",
-        _type: "participant",
+        _id: "player:01j5zk3v8n2q4x6y8z0b1c3d5e",
+        _type: "player",
         email: "alice@corp.fr",
       },
       { scope },
     );
     const copy = transformer.transform(
-      "multiModels/expo/badge",
+      "multiModels/league/badge",
       {
         _id: "badge:01j5zk3v8n2q4x6y8z0b1c3d5e",
         _type: "badge",
-        participantId: "participant:01j5zk3v8n2q4x6y8z0b1c3d5e",
+        playerId: "player:01j5zk3v8n2q4x6y8z0b1c3d5e",
         emailCopy: "alice@corp.fr",
       },
       { scope },
@@ -325,13 +325,13 @@ test({
     const { createEmptyDatabaseState } = await import(
       "../../src/migration/types.ts"
     );
-    const EXPO = "exposition:01j5zk3v8n2q4x6y8z0b1c3d5f";
+    const LEAGUE = "league:01j5zk3v8n2q4x6y8z0b1c3d5f";
     const schemas = {
       collections: {
-        "+users": { _id: personId("user"), expositionId: refId("exposition") },
+        "+users": { _id: personId("user"), leagueId: refId("league") },
       },
       multiModels: {
-        exposition: { zone: { _id: dbId("zone"), label: v.string() } },
+        league: { zone: { _id: dbId("zone"), label: v.string() } },
       },
     };
     const plan = buildPrivacyPlan({
@@ -345,14 +345,14 @@ test({
     });
     const state = createEmptyDatabaseState();
     state.collections["+users"] = {
-      content: [{ _id: USER_ID, expositionId: EXPO }],
+      content: [{ _id: USER_ID, leagueId: LEAGUE }],
     };
-    state.multiModels[EXPO] = { modelType: "exposition", content: [] };
+    state.multiModels[LEAGUE] = { modelType: "league", content: [] };
     const out = transformState(state, plan, transformer, {
       schemas: schemas as never,
       remapInstanceName: transformer.remapId,
     });
-    const ref = out.state.collections["+users"].content[0].expositionId;
+    const ref = out.state.collections["+users"].content[0].leagueId;
     assertEquals(Object.keys(out.state.multiModels), [ref]);
   },
 });

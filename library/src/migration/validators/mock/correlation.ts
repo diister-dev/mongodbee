@@ -341,7 +341,7 @@ interface PoolEntry {
 
 /**
  * Identifier pools keyed on (space × scope) — NOT on the space alone: a
- * `participantId` inside scope `exposition:X` must come from a participant
+ * `artworkId` inside scope `exposition:X` must come from an artwork
  * of the SAME scope, or the reference is syntactically valid but
  * semantically absurd. `scope: null` is the global pool; a draw tries the
  * scoped pool first, falls back to the global one, and the caller signals

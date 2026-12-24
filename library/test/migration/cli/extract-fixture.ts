@@ -21,7 +21,7 @@ export const REAL = {
   firstnames: ["Alicereal", "Bobreal", "Carolreal", "Davereal"],
   badges: ["BADGE-REAL-1", "BADGE-REAL-2", "BADGE-REAL-3"],
   zoneLabels: ["Zone Secrète Réelle A", "Zone Secrète Réelle B"],
-  expositionNames: ["Salon Réel 2026", "Salon Réel 2027"],
+  leagueNames: ["Ligue Réelle 2026", "Ligue Réelle 2027"],
 } as const;
 
 export const SCHEMAS_SOURCE = `
@@ -43,42 +43,42 @@ export const schemas = {
       firstname: personal(v.pipe(v.string(), v.minLength(2)), { role: "direct" }),
       role: v.picklist(["admin", "member"]),
     },
-    expositions: {
-      _id: refId("exposition"),
+    leagues: {
+      _id: refId("league"),
       name: v.pipe(v.string(), v.minLength(1)),
       createdBy: mention(refId("user")),
     },
   },
   multiCollections: {
-    scans: {
-      scan: {
-        _id: refId("scan"),
+    sightings: {
+      sighting: {
+        _id: refId("sighting"),
         userId: refId("user"),
-        expositionId: refId("exposition"),
+        leagueId: refId("league"),
         badge: personal(v.string(), { role: "content" }),
       },
       note: {
         _id: refId("note"),
         authorId: mention(refId("user")),
-        participantId: v.optional(refId("participant")),
+        playerId: v.optional(refId("player")),
         flag: v.boolean(),
       },
     },
   },
   scopedMultiCollections: {
-    expo: {
-      scope: refId("exposition"),
+    league: {
+      scope: refId("league"),
       types: {
-        participant: {
-          _id: personId("participant", { of: ["user"] }),
+        player: {
+          _id: personId("player", { of: ["user"] }),
           userId: refId("user"),
-          kind: v.picklist(["visitor", "exhibitor"]),
+          kind: v.picklist(["visitor", "scout"]),
         },
       },
     },
   },
   multiModels: {
-    exposition: {
+    league: {
       zone: {
         _id: refId("zone"),
         ownerId: mention(refId("user")),
@@ -128,8 +128,8 @@ export function dbName(tag: string): string {
 
 export interface SourceWorld {
   readonly userIds: string[];
-  readonly expositionIds: string[];
-  readonly participantIds: string[];
+  readonly leagueIds: string[];
+  readonly playerIds: string[];
   readonly instanceNames: string[];
 }
 
@@ -139,8 +139,8 @@ export function rawCollection(db: Db, name: string) {
 
 export async function populateSource(db: Db): Promise<SourceWorld> {
   const userIds = REAL.emails.map(() => `user:${newId()}`);
-  const expositionIds = REAL.expositionNames.map(() => `exposition:${newId()}`);
-  const instanceNames = [...expositionIds];
+  const leagueIds = REAL.leagueNames.map(() => `league:${newId()}`);
+  const instanceNames = [...leagueIds];
 
   await rawCollection(db, "users").insertMany(
     userIds.map((_id, i) => ({
@@ -150,36 +150,36 @@ export async function populateSource(db: Db): Promise<SourceWorld> {
       role: i === 0 ? "admin" : "member",
     })),
   );
-  await rawCollection(db, "expositions").insertMany(
-    expositionIds.map((_id, i) => ({
+  await rawCollection(db, "leagues").insertMany(
+    leagueIds.map((_id, i) => ({
       _id,
-      name: REAL.expositionNames[i],
+      name: REAL.leagueNames[i],
       createdBy: userIds[0],
     })),
   );
-  const participantIds = userIds.map(() => `participant:${newId()}`);
-  await rawCollection(db, "expo").insertMany(
+  const playerIds = userIds.map(() => `player:${newId()}`);
+  await rawCollection(db, "league").insertMany(
     userIds.map((userId, i) => ({
-      _id: participantIds[i],
-      _type: "participant",
-      _scope: expositionIds[i % 2],
+      _id: playerIds[i],
+      _type: "player",
+      _scope: leagueIds[i % 2],
       userId,
-      kind: i % 2 === 0 ? "visitor" : "exhibitor",
+      kind: i % 2 === 0 ? "visitor" : "scout",
     })),
   );
-  await rawCollection(db, "scans").insertMany([
+  await rawCollection(db, "sightings").insertMany([
     ...REAL.badges.map((badge, i) => ({
-      _id: `scan:${newId()}`,
-      _type: "scan",
+      _id: `sighting:${newId()}`,
+      _type: "sighting",
       userId: userIds[i],
-      expositionId: expositionIds[i % 2],
+      leagueId: leagueIds[i % 2],
       badge,
     })),
     {
       _id: `note:${newId()}`,
       _type: "note",
       authorId: userIds[1],
-      participantId: participantIds[1],
+      playerId: playerIds[1],
       flag: true,
     },
     { _id: `ghost:${newId()}`, _type: "ghost", secret: REAL.badges[0] },
@@ -191,7 +191,7 @@ export async function populateSource(db: Db): Promise<SourceWorld> {
       {
         _id: "_information",
         _type: "_information",
-        collectionType: "exposition",
+        collectionType: "league",
         createdAt: new Date("2026-01-01T00:00:00Z"),
       },
       {
@@ -228,7 +228,7 @@ export async function populateSource(db: Db): Promise<SourceWorld> {
       },
     ]);
   }
-  return { userIds, expositionIds, participantIds, instanceNames };
+  return { userIds, leagueIds, playerIds, instanceNames };
 }
 
 export async function withProject(

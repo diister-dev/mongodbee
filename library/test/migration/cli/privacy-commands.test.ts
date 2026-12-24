@@ -28,9 +28,9 @@ import { dbId, refId } from "${SRC}ids.ts";
 import { mention, personal, personId } from "${SRC}privacy/mod.ts";
 export const EmailSchema = personal(v.pipe(v.string(), v.email()), { role: "direct", consistent: "person" });
 export const users = { _id: personId("user"), email: EmailSchema, firstname: personal(v.pipe(v.string(), v.minLength(2)), { role: "direct" }), role: v.picklist(["admin", "member"]) };
-export const expositions = { _id: refId("exposition"), name: v.pipe(v.string(), v.minLength(1)), createdBy: mention(refId("user")) };
-export const participantV1 = { _id: personId("participant", { of: ["user"] }), userId: refId("user"), kind: v.picklist(["visitor", "exhibitor"]) };
-export const participantV2 = { ...participantV1, versionId: personal(v.string(), { role: "technical" }) };
+export const leagues = { _id: refId("league"), name: v.pipe(v.string(), v.minLength(1)), createdBy: mention(refId("user")) };
+export const playerV1 = { _id: personId("player", { of: ["user"] }), userId: refId("user"), kind: v.picklist(["visitor", "scout"]) };
+export const playerV2 = { ...playerV1, versionId: personal(v.string(), { role: "technical" }) };
 export { v, refId, dbId, personId, personal, mention };
 `;
 
@@ -38,20 +38,20 @@ function migrationFile(
   id: string,
   name: string,
   parentFile: string | null,
-  participant: "participantV1" | "participantV2",
+  player: "playerV1" | "playerV2",
   body: string,
 ): string {
   return `
 import { migrationDefinition } from "${SRC}migration/definition.ts";
-import { users, expositions, ${participant}, refId } from "../lib.ts";
+import { users, leagues, ${player}, refId } from "../lib.ts";
 ${parentFile ? `import parent from "./${parentFile}";` : ""}
 export default migrationDefinition(${JSON.stringify(id)}, ${JSON.stringify(
     name,
   )}, {
   parent: ${parentFile ? "parent" : "null"},
   schemas: {
-    collections: { "+users": users, expositions },
-    scopedMultiCollections: { "+expo": { scope: refId("exposition"), types: { participant: ${participant} } } },
+    collections: { "+users": users, leagues },
+    scopedMultiCollections: { "+league": { scope: refId("league"), types: { player: ${player} } } },
   },
   migrate: (b) => ${body},
 });
@@ -71,7 +71,7 @@ async function writeProject(dir: string, dbName: string): Promise<void> {
   await writeFile(`${dir}/lib.ts`, SHARED);
   await writeFile(
     `${dir}/migrations/${BIRTH}.ts`,
-    migrationFile(BIRTH, "birth", null, "participantV1", "b.compile()"),
+    migrationFile(BIRTH, "birth", null, "playerV1", "b.compile()"),
   );
   await writeFile(
     `${dir}/migrations/${VERSION}.ts`,
@@ -79,8 +79,8 @@ async function writeProject(dir: string, dbName: string): Promise<void> {
       VERSION,
       "version",
       `${BIRTH}.ts`,
-      "participantV2",
-      `b.scopedMultiCollection("+expo").type("participant").transform({
+      "playerV2",
+      `b.scopedMultiCollection("+league").type("player").transform({
       up: (doc, ctx) => ({ ...doc, versionId: ctx.newId() }),
       down: (doc) => { const { versionId: _v, ...rest } = doc; return rest; },
     }).end().end().compile()`,
@@ -89,10 +89,10 @@ async function writeProject(dir: string, dbName: string): Promise<void> {
   await writeFile(
     `${dir}/schemas.ts`,
     `
-import { users, expositions, participantV2, refId } from "./lib.ts";
+import { users, leagues, playerV2, refId } from "./lib.ts";
 export const schemas = {
-  collections: { "+users": users, expositions },
-  scopedMultiCollections: { "+expo": { scope: refId("exposition"), types: { participant: participantV2 } } },
+  collections: { "+users": users, leagues },
+  scopedMultiCollections: { "+league": { scope: refId("league"), types: { player: playerV2 } } },
 };
 `,
   );
@@ -104,8 +104,8 @@ export const scenario = {
   birth: ${JSON.stringify(BIRTH)},
   anchors: { collections: { "+users": [{ _id: ${JSON.stringify(
     ADMIN,
-  )}, email: "admin@diister.fr", firstname: "Admin", role: "admin" }] } },
-  shape: { "+users": 9, expositions: 2, participant: { per: "scope", count: 5 } },
+  )}, email: "admin@league.example", firstname: "Admin", role: "admin" }] } },
+  shape: { "+users": 9, leagues: 2, player: { per: "scope", count: 5 } },
 };
 `,
   );
@@ -176,11 +176,11 @@ test({
         await seedCommand({ cwd: dir, scenario: "./scenario.ts", json: true });
         const db = client.db(source);
         const users = await db.collection("+users").find({}).toArray();
-        const expo = await db.collection("+expo").find({}).toArray();
+        const league = await db.collection("+league").find({}).toArray();
         assertEquals(users.length, 10);
         assert(users.some((u) => String(u._id) === ADMIN));
-        assertEquals(expo.filter((d) => d._type === "participant").length, 10);
-        for (const p of expo) {
+        assertEquals(league.filter((d) => d._type === "player").length, 10);
+        for (const p of league) {
           assert(
             typeof p.versionId === "string",
             "the version migration must have been replayed",
@@ -216,9 +216,9 @@ test({
         });
         const out = client.db(target);
         const outUsers = await out.collection("+users").find({}).toArray();
-        const outExpo = await out.collection("+expo").find({}).toArray();
+        const outLeague = await out.collection("+league").find({}).toArray();
         assertEquals(outUsers.length, 10);
-        assertEquals(outExpo.length, 10);
+        assertEquals(outLeague.length, 10);
         const sourceIds = new Set(users.map((u) => String(u._id)));
         const sourceEmails = new Set(users.map((u) => u.email));
         for (const u of outUsers) {
@@ -226,21 +226,21 @@ test({
           assert(!sourceEmails.has(u.email), "emails must be pseudonymised");
         }
         const outUserIds = new Set(outUsers.map((u) => String(u._id)));
-        const outExpoIds = new Set(
-          (await out.collection("expositions").find({}).toArray()).map((e) =>
+        const outLeagueIds = new Set(
+          (await out.collection("leagues").find({}).toArray()).map((e) =>
             String(e._id),
           ),
         );
-        for (const p of outExpo) {
+        for (const p of outLeague) {
           assert(
             outUserIds.has(String(p.userId)),
-            "participant.userId must still join a user",
+            "player.userId must still join a user",
           );
           assert(
-            outExpoIds.has(String(p._scope)),
-            "_scope must still join an exposition",
+            outLeagueIds.has(String(p._scope)),
+            "_scope must still join a league",
           );
-          assertEquals(p.kind === "visitor" || p.kind === "exhibitor", true);
+          assertEquals(p.kind === "visitor" || p.kind === "scout", true);
         }
         assertEquals(await getAppliedMigrationIds(out), [BIRTH, VERSION]);
       } finally {

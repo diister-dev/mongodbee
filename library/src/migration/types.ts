@@ -587,8 +587,8 @@ export type MigrationRule =
 /**
  * What a transform may read beside the document it rewrites: the documents
  * of its own scope, by type, for the types the rule declared in `reads`. A
- * créneau turning a salle name into the salle id needs the exposition's
- * configuration, which lives in another document of the same scope. `scope` is
+ * game turning a pitch name into the pitch id needs its league's settings,
+ * which live in another document of the same scope. `scope` is
  * absent outside a scoped multi-collection, and `siblings` is empty when the
  * rule reads nothing. `found` holds, by name, the document each declared
  * {@link TransformLookup} matched for this document, `undefined` when none
@@ -608,8 +608,8 @@ export type TransformLookupResults = Readonly<
 
 /**
  * One document of ANOTHER physical collection a scoped transform needs for
- * each document it rewrites: a participant naming the session it registered
- * through, a session naming the invitation link it opened. `key` returns the
+ * each document it rewrites: a player naming the booking it came
+ * through, a booking naming the voucher it used. `key` returns the
  * value to match on `field` (default `_id`), or `undefined` for none; it also
  * receives what the lookups declared before it matched, so a lookup can follow
  * the previous one. The appliers resolve each lookup once per batch with a
@@ -882,8 +882,8 @@ export interface ScopedMultiCollectionBuilder {
    *
    * @example
    * ```typescript
-   * migration.createScopedMultiCollection("+reading").end();
-   * migration.scopedMultiCollection("+messaging").moveType("read_state", { into: "+reading" }).end();
+   * migration.createScopedMultiCollection("+loans").end();
+   * migration.scopedMultiCollection("+library").moveType("loan", { into: "+loans" }).end();
    * ```
    */
   moveType(
@@ -1062,6 +1062,9 @@ export interface MigrationBuilder {
    *   source: "keep", // copy (reversible) ; "consume" = move (irreversible)
    * });
    * ```
+   *
+   * A run resumed after an interruption starts the flow again: a copy edited
+   * in between is overwritten from its source, and a deleted one comes back.
    */
   flow(config: {
     from: { collection: string; where?: Record<string, unknown> };
@@ -1088,11 +1091,16 @@ export interface MigrationBuilder {
       ctx: FlowToScopeContext,
     ) => Record<string, unknown>;
     onConflict?: "error" | "skip" | "merge";
+    /** Called again with the same document after an interrupted or refused
+     *  write. A field it leaves out of its result is lost for good under
+     *  `source: "consume"`. */
     merge?: (
       existing: Record<string, unknown>,
       incoming: Record<string, unknown>,
     ) => Record<string, unknown>;
-    /** "keep" = copy ; "consume" = move (delete/drop source). */
+    /** "keep" = copy ; "consume" = move: a document leaves the source once its
+     *  current content is in the target. While the emptied source is checked
+     *  and dropped, it refuses writes. */
     source?: "keep" | "consume";
   }): MigrationBuilder;
 

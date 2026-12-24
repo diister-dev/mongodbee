@@ -26,42 +26,42 @@ const USERS = {
   firstname: FirstNameSchema,
   role: v.picklist(["admin", "member"]),
 };
-const EXPOSITIONS = {
-  _id: refId("exposition"),
+const LEAGUES = {
+  _id: refId("league"),
   name: v.string(),
   createdBy: mention(refId("user")),
 };
-const PARTICIPANT_V1 = {
-  _id: personId("participant", { of: ["user"] }),
+const PLAYER_V1 = {
+  _id: personId("player", { of: ["user"] }),
   userId: refId("user"),
-  kind: v.picklist(["visitor", "exhibitor"]),
+  kind: v.picklist(["visitor", "scout"]),
   label: v.pipe(v.string(), v.minLength(1)),
 };
 const SCAN_V1 = {
-  _id: personal(dbId("scan_history"), { of: "participant" }),
-  participantId: refId("participant"),
-  scannedBy: mention(refId("user")),
+  _id: personal(dbId("sighting_log"), { of: "player" }),
+  playerId: refId("player"),
+  seenBy: mention(refId("user")),
   label: v.picklist(["security", "business"]),
   at: v.date(),
 };
 
 const S1 = {
-  collections: { "+users": USERS, expositions: EXPOSITIONS },
+  collections: { "+users": USERS, leagues: LEAGUES },
   scopedMultiCollections: {
-    "+expo": {
-      scope: refId("exposition"),
-      types: { participant: PARTICIPANT_V1, scan_history: SCAN_V1 },
+    "+league": {
+      scope: refId("league"),
+      types: { player: PLAYER_V1, sighting_log: SCAN_V1 },
     },
   },
 };
 const S2 = {
   ...S1,
   scopedMultiCollections: {
-    "+expo": {
-      scope: refId("exposition"),
+    "+league": {
+      scope: refId("league"),
       types: {
-        participant: { ...PARTICIPANT_V1, versionId: v.string() },
-        scan_history: SCAN_V1,
+        player: { ...PLAYER_V1, versionId: v.string() },
+        sighting_log: SCAN_V1,
       },
     },
   },
@@ -70,11 +70,11 @@ const { label: _l, ...SCAN_V3_REST } = SCAN_V1;
 const S3 = {
   ...S2,
   scopedMultiCollections: {
-    "+expo": {
-      scope: refId("exposition"),
+    "+league": {
+      scope: refId("league"),
       types: {
-        participant: { ...PARTICIPANT_V1, versionId: v.string() },
-        scan_history: {
+        player: { ...PLAYER_V1, versionId: v.string() },
+        sighting_log: {
           ...SCAN_V3_REST,
           kind: v.picklist(["security", "business"]),
         },
@@ -93,8 +93,8 @@ const M2 = migrationDefinition("2026_02_01_0900_VERSN01@version", "version", {
   schemas: S2,
   migrate: (b) =>
     b
-      .scopedMultiCollection("+expo")
-      .type("participant")
+      .scopedMultiCollection("+league")
+      .type("player")
       .transform({
         up: (doc, ctx) => ({ ...doc, versionId: ctx.newId() }),
         down: (doc) => {
@@ -111,8 +111,8 @@ const M3 = migrationDefinition("2026_03_01_0900_RENAM01@rename", "rename", {
   schemas: S3,
   migrate: (b) =>
     b
-      .scopedMultiCollection("+expo")
-      .type("scan_history")
+      .scopedMultiCollection("+league")
+      .type("sighting_log")
       .transform({
         up: (doc) => {
           const { label, ...rest } = doc;
@@ -128,7 +128,7 @@ const M3 = migrationDefinition("2026_03_01_0900_RENAM01@rename", "rename", {
 const CHAIN = [M1, M2, M3];
 
 const ADMIN = "user:01j5zk3v8n2q4x6y8z0b1c3d5e";
-const SALON = "exposition:01j5zk0a1b2c3d4e5f6g7h8j9k";
+const LEAGUE_ID = "league:01j5zk0a1b2c3d4e5f6g7h8j9k";
 
 const SALON_SCENARIO: SeedScenario = {
   name: "salon",
@@ -138,22 +138,22 @@ const SALON_SCENARIO: SeedScenario = {
       "+users": [
         {
           _id: ADMIN,
-          email: "admin@diister.fr",
+          email: "admin@league.example",
           firstname: "Admin",
           role: "admin",
         },
       ],
-      expositions: [{ _id: SALON, name: "Salon Pro", createdBy: ADMIN }],
+      leagues: [{ _id: LEAGUE_ID, name: "League Pro", createdBy: ADMIN }],
     },
   },
   shape: {
     "+users": 20,
-    expositions: 3,
-    participant: { per: "scope", count: 10 },
-    scan_history: { per: "participant", count: 3 },
+    leagues: 3,
+    player: { per: "scope", count: 10 },
+    sighting_log: { per: "player", count: 3 },
   },
   rules: {
-    scan_history: {
+    sighting_log: {
       label: ({ faker }) =>
         faker.helpers.weightedArrayElement([
           { weight: 9, value: "business" },
@@ -167,9 +167,9 @@ const SALON_SCENARIO: SeedScenario = {
   },
   invariants: [
     ({ docs }) =>
-      docs("participant")
+      docs("player")
         .filter((p) => !p.label)
-        .map((p) => `participant ${p._id} has no label`),
+        .map((p) => `player ${p._id} has no label`),
   ],
 };
 
@@ -181,42 +181,39 @@ test("scenario: the world at birth has the requested shape, the anchors, and no 
   });
   assertEquals(report.applied, []);
   assertEquals(report.generated["collections/+users/"], 21);
-  assertEquals(report.generated["collections/expositions/"], 4);
+  assertEquals(report.generated["collections/leagues/"], 4);
+  assertEquals(report.generated["scopedMultiCollections/+league/player"], 40);
   assertEquals(
-    report.generated["scopedMultiCollections/+expo/participant"],
-    40,
-  );
-  assertEquals(
-    report.generated["scopedMultiCollections/+expo/scan_history"],
+    report.generated["scopedMultiCollections/+league/sighting_log"],
     120,
   );
   assertEquals(report.violations, []);
   assert(report.ok);
 
   const users = state.collections["+users"].content;
-  assert(users.some((u) => u._id === ADMIN && u.email === "admin@diister.fr"));
-  const expositions = new Set(
-    state.collections.expositions.content.map((e) => e._id),
+  assert(
+    users.some((u) => u._id === ADMIN && u.email === "admin@league.example"),
   );
-  assert(expositions.has(SALON));
+  const leagues = new Set(state.collections.leagues.content.map((e) => e._id));
+  assert(leagues.has(LEAGUE_ID));
 
-  const docs = state.scopedMultiCollections["+expo"].content;
-  const participants = docs.filter((d) => d._type === "participant");
-  const scans = docs.filter((d) => d._type === "scan_history");
-  const participantById = new Map(participants.map((p) => [p._id, p]));
-  for (const scan of scans) {
-    const parent = participantById.get(scan.participantId as string);
-    assert(parent, `scan ${scan._id} points at an unknown participant`);
-    assertEquals(scan._scope, parent!._scope);
-    assert(expositions.has(scan._scope as string));
+  const docs = state.scopedMultiCollections["+league"].content;
+  const players = docs.filter((d) => d._type === "player");
+  const sightings = docs.filter((d) => d._type === "sighting_log");
+  const playerById = new Map(players.map((p) => [p._id, p]));
+  for (const sighting of sightings) {
+    const parent = playerById.get(sighting.playerId as string);
+    assert(parent, `sighting ${sighting._id} points at an unknown player`);
+    assertEquals(sighting._scope, parent!._scope);
+    assert(leagues.has(sighting._scope as string));
   }
   const userIds = new Set(users.map((u) => u._id));
-  for (const p of participants) assert(userIds.has(p.userId as string));
-  for (const doc of [...users, ...participants, ...scans]) {
+  for (const p of players) assert(userIds.has(p.userId as string));
+  for (const doc of [...users, ...players, ...sightings]) {
     if (doc._id === ADMIN) continue;
     assert(isUlid(String(doc._id).split(":")[1] ?? ""), String(doc._id));
   }
-  const business = scans.filter((s) => s.label === "business").length;
+  const business = sightings.filter((s) => s.label === "business").length;
   assert(
     business > 90,
     `expected a 9:1 weighting, got ${business}/120 business`,
@@ -237,22 +234,19 @@ test("scenario: seeding at a later step replays the migrations on the same world
   assertEquals(first.report.at, M3.id);
   assert(first.report.ok, JSON.stringify(first.report.violations));
 
-  const docs = first.state.scopedMultiCollections["+expo"].content;
-  const participants = docs.filter((d) => d._type === "participant");
-  for (const p of participants) {
+  const docs = first.state.scopedMultiCollections["+league"].content;
+  const players = docs.filter((d) => d._type === "player");
+  for (const p of players) {
     assert(isUlid(p.versionId as string), String(p.versionId));
   }
-  assertEquals(
-    new Set(participants.map((p) => p.versionId)).size,
-    participants.length,
-  );
-  const scans = docs.filter((d) => d._type === "scan_history");
-  for (const s of scans) {
+  assertEquals(new Set(players.map((p) => p.versionId)).size, players.length);
+  const sightings = docs.filter((d) => d._type === "sighting_log");
+  for (const s of sightings) {
     assertEquals(s.label, undefined);
     assert(s.kind === "business" || s.kind === "security");
   }
   assertEquals(
-    first.report.generated["scopedMultiCollections/+expo/scan_history"],
+    first.report.generated["scopedMultiCollections/+league/sighting_log"],
     120,
   );
 });
@@ -289,13 +283,13 @@ test("scenario: the oracle reports orphan owners and failed invariants", async (
     anchors: {
       ...SALON_SCENARIO.anchors,
       scopedMultiCollections: {
-        "+expo": [
+        "+league": [
           {
-            _id: "scan_history:01j5zk9a1b2c3d4e5f6g7h8j9k",
-            _type: "scan_history",
-            _scope: SALON,
-            participantId: "participant:01j5zk9a1b2c3d4e5f6g7h8j00",
-            scannedBy: ADMIN,
+            _id: "sighting_log:01j5zk9a1b2c3d4e5f6g7h8j9k",
+            _type: "sighting_log",
+            _scope: LEAGUE_ID,
+            playerId: "player:01j5zk9a1b2c3d4e5f6g7h8j00",
+            seenBy: ADMIN,
             label: "business",
             at: new Date("2026-01-02T10:00:00.000Z"),
           },
@@ -312,8 +306,7 @@ test("scenario: the oracle reports orphan owners and failed invariants", async (
   assert(!report.ok);
   assert(
     report.violations.some(
-      (x) =>
-        x.kind === "owner_unresolved" && x.message.startsWith("participantId"),
+      (x) => x.kind === "owner_unresolved" && x.message.startsWith("playerId"),
     ),
   );
   assert(report.violations.some((x) => x.kind === "invariant"));
@@ -358,26 +351,26 @@ test("scenario: a global document can reference a space that only exists inside 
   const schemas = {
     collections: {
       "+users": USERS,
-      "+invitation_links": {
-        _id: dbId("invitation"),
-        flowId: refId("flow"),
+      "+vouchers": {
+        _id: dbId("voucher"),
+        gameId: refId("game"),
         createdBy: mention(refId("user")),
       },
     },
     scopedMultiCollections: {
-      "+expo": {
-        scope: refId("exposition"),
+      "+league": {
+        scope: refId("league"),
         types: {
-          information: {
-            _id: refId("exposition"),
+          overview: {
+            _id: refId("league"),
             title: v.pipe(v.string(), v.minLength(1)),
           },
-          flow: { name: v.pipe(v.string(), v.minLength(1)) },
+          game: { name: v.pipe(v.string(), v.minLength(1)) },
         },
       },
     },
   };
-  const M = migrationDefinition("2026_01_01_0900_FLOW01@flow", "flow", {
+  const M = migrationDefinition("2026_01_01_0900_GAME01@game", "game", {
     parent: null,
     schemas,
     migrate: (b) => b.compile(),
@@ -385,26 +378,26 @@ test("scenario: a global document can reference a space that only exists inside 
   const { state, report } = await runScenario({
     migrations: [M],
     scenario: {
-      name: "flows",
+      name: "games",
       birth: M.id,
       shape: {
         "+users": 3,
-        "+invitation_links": 6,
-        flow: { per: "scope", count: 2 },
+        "+vouchers": 6,
+        game: { per: "scope", count: 2 },
       },
     },
   });
   assert(report.ok, JSON.stringify(report.violations));
-  const flows = new Set(
-    state.scopedMultiCollections["+expo"].content
-      .filter((d) => d._type === "flow")
+  const games = new Set(
+    state.scopedMultiCollections["+league"].content
+      .filter((d) => d._type === "game")
       .map((d) => String(d._id)),
   );
-  assert(flows.size >= 2);
-  for (const link of state.collections["+invitation_links"].content) {
+  assert(games.size >= 2);
+  for (const voucher of state.collections["+vouchers"].content) {
     assert(
-      flows.has(String(link.flowId)),
-      `flowId ${link.flowId} must be one of the scoped flows`,
+      games.has(String(voucher.gameId)),
+      `gameId ${voucher.gameId} must be one of the scoped games`,
     );
   }
 });
@@ -432,7 +425,7 @@ test("scenario: finalize sees the whole document, after sees the whole world, in
     schemas,
     migrate: (b) => b.compile(),
   });
-  const names = ["admin", "organizer", "visitor"];
+  const names = ["admin", "captain", "visitor"];
   const { state, report } = await runScenario({
     migrations: [M],
     scenario: {
@@ -483,11 +476,11 @@ test("scenario: finalize sees the whole document, after sees the whole world, in
 test("scenario: scopes realized by the singleton are ulids too", async () => {
   const schemas = {
     scopedMultiCollections: {
-      "+expo": {
-        scope: refId("exposition"),
+      "+league": {
+        scope: refId("league"),
         types: {
-          information: {
-            _id: refId("exposition"),
+          overview: {
+            _id: refId("league"),
             title: v.pipe(v.string(), v.minLength(1)),
           },
         },
@@ -501,9 +494,9 @@ test("scenario: scopes realized by the singleton are ulids too", async () => {
   });
   const { state } = await runScenario({
     migrations: [M],
-    scenario: { name: "scopes", birth: M.id, shape: { information: 4 } },
+    scenario: { name: "scopes", birth: M.id, shape: { overview: 4 } },
   });
-  const infos = state.scopedMultiCollections["+expo"].content;
+  const infos = state.scopedMultiCollections["+league"].content;
   assertEquals(infos.length, 4);
   for (const info of infos) {
     assertEquals(info._id, info._scope);
@@ -514,11 +507,11 @@ test("scenario: scopes realized by the singleton are ulids too", async () => {
 test("scenario: ordinal counts across batches, singletons come first, undefined never survives finalize", async () => {
   const schemas = {
     scopedMultiCollections: {
-      "+expo": {
-        scope: refId("exposition"),
+      "+league": {
+        scope: refId("league"),
         types: {
-          information: {
-            _id: refId("exposition"),
+          overview: {
+            _id: refId("league"),
             title: v.pipe(v.string(), v.minLength(1)),
             startsAt: v.date(),
           },
@@ -542,11 +535,11 @@ test("scenario: ordinal counts across batches, singletons come first, undefined 
     scenario: {
       name: "ordinal",
       birth: M.id,
-      shape: { information: 3, program: { per: "scope", count: 2 } },
-      rules: { information: { title: ({ ordinal }) => titles[ordinal] } },
+      shape: { overview: 3, program: { per: "scope", count: 2 } },
+      rules: { overview: { title: ({ ordinal }) => titles[ordinal] } },
       finalize: {
         program: ({ doc, docs, scope, index }) => {
-          const info = docs("information").find((i) => i._scope === scope)!;
+          const info = docs("overview").find((i) => i._scope === scope)!;
           return {
             ...doc,
             title: `${info.title} ${index}`,
@@ -558,10 +551,10 @@ test("scenario: ordinal counts across batches, singletons come first, undefined 
     },
   });
   assert(report.ok, JSON.stringify(report.violations));
-  const docs = state.scopedMultiCollections["+expo"].content;
+  const docs = state.scopedMultiCollections["+league"].content;
   assertEquals(
     docs
-      .filter((d) => d._type === "information")
+      .filter((d) => d._type === "overview")
       .map((d) => d.title)
       .sort(),
     [...titles].sort(),

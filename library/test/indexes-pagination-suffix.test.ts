@@ -50,38 +50,37 @@ test("withIndex: plain fields get the _id suffix; unique and TTL stay bare", asy
       db,
       "catalog",
       {
-        participant: {
+        player: {
           badge: withIndex(v.string()),
           code: withIndex(v.string(), { unique: true }),
         },
       },
       { schemaManagement: "auto" },
     );
-    assertEquals((await indexByName(db, "catalog", "participant_badge")).key, {
+    assertEquals((await indexByName(db, "catalog", "player_badge")).key, {
       badge: 1,
       _id: 1,
     });
-    assertEquals((await indexByName(db, "catalog", "participant_code")).key, {
+    assertEquals((await indexByName(db, "catalog", "player_code")).key, {
       code: 1,
     });
 
     await scopedMultiCollection(db, "scoped", {
       schemaManagement: "auto",
-      scope: refId("exposition"),
+      scope: refId("league"),
       types: {
-        participant: {
+        player: {
           generatedAt: withIndex(v.date()),
           slug: withIndex(v.string(), { unique: true }),
         },
       },
     });
     assertEquals(
-      (await indexByName(db, "scoped", "_scope__type_participant_generatedAt"))
-        .key,
+      (await indexByName(db, "scoped", "_scope__type_player_generatedAt")).key,
       { _scope: 1, _type: 1, generatedAt: 1, _id: 1 },
     );
     assertEquals(
-      (await indexByName(db, "scoped", "_scope__type_participant_slug")).key,
+      (await indexByName(db, "scoped", "_scope__type_player_slug")).key,
       { _scope: 1, _type: 1, slug: 1 },
     );
   });
@@ -97,15 +96,15 @@ test("withIndex: a pre-suffix bare index migrates to the new shape, then re-init
     await db.collection("catalog").createIndex(
       { badge: 1 },
       {
-        name: "participant_badge",
-        partialFilterExpression: { _type: { $eq: "participant" } },
+        name: "player_badge",
+        partialFilterExpression: { _type: { $eq: "player" } },
       },
     );
     await db.collection("scoped").createIndex(
       { _scope: 1, _type: 1, generatedAt: 1 },
       {
-        name: "_scope__type_participant_generatedAt",
-        partialFilterExpression: { _type: { $eq: "participant" } },
+        name: "_scope__type_player_generatedAt",
+        partialFilterExpression: { _type: { $eq: "player" } },
       },
     );
 
@@ -122,23 +121,23 @@ test("withIndex: a pre-suffix bare index migrates to the new shape, then re-init
         db,
         "catalog",
         {
-          participant: { badge: withIndex(v.string()) },
+          player: { badge: withIndex(v.string()) },
         },
         { schemaManagement: "auto" },
       );
       await scopedMultiCollection(db, "scoped", {
         schemaManagement: "auto",
-        scope: refId("exposition"),
-        types: { participant: { generatedAt: withIndex(v.date()) } },
+        scope: refId("league"),
+        types: { player: { generatedAt: withIndex(v.date()) } },
       });
     };
 
     await init();
     const shapes = async () => ({
       people: (await indexByName(db, "people", "name")).key,
-      catalog: (await indexByName(db, "catalog", "participant_badge")).key,
+      catalog: (await indexByName(db, "catalog", "player_badge")).key,
       scoped: (
-        await indexByName(db, "scoped", "_scope__type_participant_generatedAt")
+        await indexByName(db, "scoped", "_scope__type_player_generatedAt")
       ).key,
     });
     const after1 = await shapes();

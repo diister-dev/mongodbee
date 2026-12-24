@@ -536,15 +536,15 @@ function keyLabel(key: Record<string, unknown>): string {
  * const scans = defineTimeSeries({
  *   schema: v.object({
  *     at: v.date(),
- *     meta: v.object({ exposition: v.string(), point: v.string() }),
+ *     meta: v.object({ warehouse: v.string(), dock: v.string() }),
  *     scanId: v.string(),
- *     participantId: v.string(),
+ *     parcelId: v.string(),
  *   }),
  *   timeField: "at",
  *   metaField: "meta",
  *   granularity: "minutes",
  *   expireAfterSeconds: 2 * 365 * 24 * 3600,
- *   indexes: (f) => [index(f.scanId), index(f.participantId, desc(f.at))],
+ *   indexes: (f) => [index(f.scanId), index(f.parcelId, desc(f.at))],
  * });
  * ```
  */

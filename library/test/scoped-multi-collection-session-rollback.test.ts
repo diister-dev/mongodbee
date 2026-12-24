@@ -12,17 +12,17 @@ import { scopedMultiCollection } from "../src/scoped-multi-collection.ts";
 import * as v from "../src/schema.ts";
 import { dbId, refId } from "../src/ids.ts";
 
-const EXPO_A = "exposition:expoaaaaa01";
+const LEAGUE_A = "league:leagaaaaa01";
 
 async function makeCatalog(
   db: Parameters<Parameters<typeof withDatabase>[1]>[0],
 ) {
   return await scopedMultiCollection(db, "catalog", {
     schemaManagement: "auto",
-    scope: refId("exposition"),
+    scope: refId("league"),
     types: {
-      org: { name: v.string(), entrepriseId: v.string() },
-      member: { name: v.string(), orgId: v.string() },
+      club: { name: v.string(), sponsorId: v.string() },
+      member: { name: v.string(), clubId: v.string() },
     },
   });
 }
@@ -34,15 +34,18 @@ test("withSession: a throw rolls back the scoped write AND the plain collection 
       message: v.string(),
     });
     const catalog = await makeCatalog(db);
-    const expo = catalog.scope(EXPO_A);
+    const league = catalog.scope(LEAGUE_A);
 
     // Both writes happen inside one transaction; the final throw must abort it.
     const boom = new Error("boom — abort the whole transaction");
     await assertRejects(
       () =>
         catalog.withSession(async () => {
-          await expo.insertOne("org", { name: "Tx Co", entrepriseId: "ent:9" });
-          await audit.insertOne({ message: "org created" });
+          await league.insertOne("club", {
+            name: "Tx Co",
+            sponsorId: "sponsor:9",
+          });
+          await audit.insertOne({ message: "club created" });
           throw boom;
         }),
       Error,
@@ -51,7 +54,7 @@ test("withSession: a throw rolls back the scoped write AND the plain collection 
 
     // Neither write survived — the transaction rolled everything back.
     assertEquals(
-      await expo.countDocuments("org"),
+      await league.countDocuments("club"),
       0,
       "scoped write rolled back",
     );
@@ -62,21 +65,24 @@ test("withSession: a throw rolls back the scoped write AND the plain collection 
 test("withSession: a write that succeeds BEFORE the transaction still stands; only the aborted batch rolls back", async () => {
   await withDatabase("smc2-sess-rollback-pre", async (db) => {
     const catalog = await makeCatalog(db);
-    const expo = catalog.scope(EXPO_A);
+    const league = catalog.scope(LEAGUE_A);
 
     // A committed write OUTSIDE the failing transaction.
-    await expo.insertOne("org", { name: "Committed", entrepriseId: "ent:1" });
+    await league.insertOne("club", {
+      name: "Committed",
+      sponsorId: "sponsor:1",
+    });
 
     await assertRejects(
       () =>
         catalog.withSession(async () => {
-          await expo.insertOne("org", {
+          await league.insertOne("club", {
             name: "Doomed",
-            entrepriseId: "ent:2",
+            sponsorId: "sponsor:2",
           });
-          await expo.insertOne("member", {
+          await league.insertOne("member", {
             name: "AlsoDoomed",
-            orgId: "org:x",
+            clubId: "club:x",
           });
           throw new Error("rollback please");
         }),
@@ -85,13 +91,13 @@ test("withSession: a write that succeeds BEFORE the transaction still stands; on
     );
 
     // Only the pre-existing doc remains; both doomed writes were rolled back.
-    const orgs = await expo.find("org");
-    assertEquals(orgs.length, 1);
-    assertEquals(orgs[0].name, "Committed");
-    assertEquals(await expo.countDocuments("member"), 0);
+    const clubs = await league.find("club");
+    assertEquals(clubs.length, 1);
+    assertEquals(clubs[0].name, "Committed");
+    assertEquals(await league.countDocuments("member"), 0);
     assert(
-      orgs.every((o) => o.entrepriseId === "ent:1"),
-      "the doomed org (ent:2) must not have persisted",
+      clubs.every((o) => o.sponsorId === "sponsor:1"),
+      "the doomed club (sponsor:2) must not have persisted",
     );
   });
 });

@@ -11,29 +11,29 @@ import { scopedMultiCollection } from "../src/scoped-multi-collection.ts";
 import * as v from "../src/schema.ts";
 import { refId } from "../src/ids.ts";
 
-const EXPO = "exposition:expoaaaaa01";
+const LEAGUE = "league:leagaaaaa01";
 
 async function makeCatalog(
   db: Parameters<Parameters<typeof withDatabase>[1]>[0],
 ) {
   return await scopedMultiCollection(db, "catalog", {
     schemaManagement: "auto",
-    scope: refId("exposition"),
+    scope: refId("league"),
     types: {
-      participant: { name: v.string(), seat: v.number() },
-      membership: { participantId: v.string(), org: v.string() },
+      player: { name: v.string(), seat: v.number() },
+      membership: { playerId: v.string(), club: v.string() },
     },
   });
 }
 
 /**
- * Seed `count` participants whose `seat` repeats (seat = floor(i/2)), so many
+ * Seed `count` players whose `seat` repeats (seat = floor(i/2)), so many
  * docs share a sort value and the `_id` tie-breaker decides their order.
  */
 async function seed(catalog: any, count: number): Promise<void> {
-  const view = catalog.scope(EXPO);
+  const view = catalog.scope(LEAGUE);
   for (let i = 0; i < count; i++) {
-    await view.insertOne("participant", {
+    await view.insertOne("player", {
       name: `P${String(i).padStart(3, "0")}`,
       seat: Math.floor(i / 2), // 0,0,1,1,2,2,...
     });
@@ -46,7 +46,7 @@ async function walkAll(view: any, sort: Record<string, 1 | -1>, limit: number) {
   let afterId: string | undefined = undefined;
   // hard stop so a cursor bug can't loop forever
   for (let guard = 0; guard < 1000; guard++) {
-    const page = await view.paginate("participant", undefined, {
+    const page = await view.paginate("player", undefined, {
       limit,
       sort,
       afterId,
@@ -64,7 +64,7 @@ async function walkAll(view: any, sort: Record<string, 1 | -1>, limit: number) {
  * walk must reproduce this exact id sequence.
  */
 async function groundTruth(view: any, sort: Record<string, 1 | -1>) {
-  const page = await view.paginate("participant", undefined, {
+  const page = await view.paginate("player", undefined, {
     limit: 100_000,
     sort,
   });
@@ -75,7 +75,7 @@ test("paginate custom sort ASC: walk reproduces MongoDB's sorted order, once eac
   await withDatabase("smc-paginate-sort-asc", async (db) => {
     const catalog = await makeCatalog(db);
     await seed(catalog, 47); // odd count → a partial last page
-    const view = catalog.scope(EXPO);
+    const view = catalog.scope(LEAGUE);
 
     const walked = (await walkAll(view, { seat: 1 }, 10)).map((d) => d._id);
     const truth = await groundTruth(view, { seat: 1 });
@@ -98,7 +98,7 @@ test("paginate custom sort DESC: walk reproduces MongoDB's sorted order, once ea
   await withDatabase("smc-paginate-sort-desc", async (db) => {
     const catalog = await makeCatalog(db);
     await seed(catalog, 47);
-    const view = catalog.scope(EXPO);
+    const view = catalog.scope(LEAGUE);
 
     const walked = (await walkAll(view, { seat: -1 }, 10)).map((d) => d._id);
     const truth = await groundTruth(view, { seat: -1 });
@@ -113,16 +113,16 @@ test("paginate custom sort: position + total are correct under a custom sort", a
   await withDatabase("smc-paginate-sort-pos", async (db) => {
     const catalog = await makeCatalog(db);
     await seed(catalog, 30);
-    const view = catalog.scope(EXPO);
+    const view = catalog.scope(LEAGUE);
 
-    const p1 = await view.paginate("participant", undefined, {
+    const p1 = await view.paginate("player", undefined, {
       limit: 10,
       sort: { seat: 1 },
     });
     assertEquals(p1.total, 30);
     assertEquals(p1.position, 0);
 
-    const p2 = await view.paginate("participant", undefined, {
+    const p2 = await view.paginate("player", undefined, {
       limit: 10,
       sort: { seat: 1 },
       afterId: p1.data[p1.data.length - 1]._id as string,
@@ -139,13 +139,13 @@ test("paginate custom sort: position + total are correct under a custom sort", a
 test("paginate custom sort + pipeline: walk == Mongo order over JOIN survivors", async () => {
   await withDatabase("smc-paginate-sort-pipeline", async (db) => {
     const catalog = await makeCatalog(db);
-    const view = catalog.scope(EXPO);
+    const view = catalog.scope(LEAGUE);
 
-    // 40 participants with duplicated seats; every 3rd gets a membership.
+    // 40 players with duplicated seats; every 3rd gets a membership.
     const ids: string[] = [];
     for (let i = 0; i < 40; i++) {
       ids.push(
-        await view.insertOne("participant", {
+        await view.insertOne("player", {
           name: `P${String(i).padStart(3, "0")}`,
           seat: Math.floor(i / 2),
         }),
@@ -153,19 +153,19 @@ test("paginate custom sort + pipeline: walk == Mongo order over JOIN survivors",
     }
     for (let i = 0; i < 40; i += 3) {
       await view.insertOne("membership", {
-        participantId: ids[i],
-        org: "org:x",
+        playerId: ids[i],
+        club: "club:x",
       });
     }
 
-    // INNER-JOIN filter: keep participants with >=1 membership, sorted by seat.
+    // INNER-JOIN filter: keep players with >=1 membership, sorted by seat.
     const pipeline = (stage: any) => [
-      stage.lookup("membership", "_id", "participantId", "m"),
+      stage.lookup("membership", "_id", "playerId", "m"),
       { $match: { "m.0": { $exists: true } } },
     ];
 
     // Ground truth: a single big page (Mongo's own order over the survivors).
-    const truthPage = await view.paginate("participant", undefined, {
+    const truthPage = await view.paginate("player", undefined, {
       limit: 100_000,
       sort: { seat: 1 },
       pipeline,
@@ -176,7 +176,7 @@ test("paginate custom sort + pipeline: walk == Mongo order over JOIN survivors",
     const walked: string[] = [];
     let afterId: string | undefined = undefined;
     for (let guard = 0; guard < 1000; guard++) {
-      const page = await view.paginate("participant", undefined, {
+      const page = await view.paginate("player", undefined, {
         limit: 4,
         sort: { seat: 1 },
         pipeline,
@@ -201,20 +201,20 @@ test("paginate custom sort: beforeId returns the prior page in forward order", a
   await withDatabase("smc-paginate-sort-before", async (db) => {
     const catalog = await makeCatalog(db);
     await seed(catalog, 30);
-    const view = catalog.scope(EXPO);
+    const view = catalog.scope(LEAGUE);
 
     // Forward to get page 2's anchor, then walk back from its first row.
-    const p1 = await view.paginate("participant", undefined, {
+    const p1 = await view.paginate("player", undefined, {
       limit: 10,
       sort: { seat: 1 },
     });
-    const p2 = await view.paginate("participant", undefined, {
+    const p2 = await view.paginate("player", undefined, {
       limit: 10,
       sort: { seat: 1 },
       afterId: p1.data[p1.data.length - 1]._id as string,
     });
 
-    const back = await view.paginate("participant", undefined, {
+    const back = await view.paginate("player", undefined, {
       limit: 10,
       sort: { seat: 1 },
       beforeId: p2.data[0]._id as string,
