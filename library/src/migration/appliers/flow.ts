@@ -248,7 +248,11 @@ export function createFlow({
       );
       if (changed.length > 0) await take(changed);
       const leaving = snapshots.filter(({ key }) => !kept.has(key));
-      return await writes.remove(source, leaving);
+      const refused = await writes.remove(source, leaving);
+      // Written again under the same `_id`, it is copied again: its first copy
+      // may be gone from the target by then.
+      for (const { key } of leaving) copied.delete(key);
+      return refused;
     };
 
     await pages(async (page) => {

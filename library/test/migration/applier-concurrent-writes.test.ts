@@ -259,6 +259,33 @@ test("flow consume: a document changed, copied again, then changed back is in th
   });
 });
 
+test("flow consume: a document written again as it was, once its copy was deleted from the target, is copied again", async (t) => {
+  await withDatabase(t.name, async (db) => {
+    const inbox = db.collection<{ _id: string; label: string }>("inbox");
+    const archive = db.collection("archive");
+    await inbox.insertMany([
+      { _id: "m:1", label: "first" },
+      { _id: "m:2", label: "second" },
+    ]);
+    let deletions = 0;
+    const contended = withWriterBeforeBulkWrite(db, "inbox", async () => {
+      if (++deletions !== 2) return;
+      await archive.deleteOne({ label: "first" });
+      await inbox.insertOne({ _id: "m:1", label: "first" });
+    });
+    await applier(contended, 1).applyOperation({
+      type: "flow",
+      from: { collection: "inbox" },
+      into: { collection: "archive" },
+      map: ({ label }) => ({ label }),
+      sourceDisposition: "consume",
+      irreversible: true,
+    });
+    assertEquals(await inbox.countDocuments({}), 0);
+    assertEquals(await archive.distinct("label"), ["first", "second"]);
+  });
+});
+
 for (const onConflict of ["error", "skip"] as const) {
   test(`flow_to_scope consume, ${onConflict}: a document written just before the source is dropped is not dropped with it`, async (t) => {
     await withDatabase(t.name, async (db) => {
