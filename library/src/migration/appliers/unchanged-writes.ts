@@ -11,6 +11,11 @@
 
 import { createHash } from "node:crypto";
 import * as m from "mongodb";
+import {
+  DUPLICATE_KEY_CODE,
+  duplicateKeyOf,
+  isDuplicateKeyError,
+} from "../../duplicate-key.ts";
 import type { Db } from "../../mongodb.ts";
 import { PRIMARY } from "../../read-preference.ts";
 import { decodeOptions } from "../../request-context.ts";
@@ -62,7 +67,6 @@ const PARALLEL_BULKS = 4;
 
 const STALE = "mongodbee-stale-";
 const CONVERSION_FAILURE = 241;
-const DUPLICATE_KEY = 11000;
 const OPERATION_NOT_SUPPORTED_IN_TRANSACTION = 263;
 
 /** A document as it was read. */
@@ -117,7 +121,7 @@ function refusalsOf(error: unknown): Refusal[] {
     if (code === CONVERSION_FAILURE && errmsg?.includes(STALE)) {
       return { index };
     }
-    if (code === DUPLICATE_KEY) return { index, duplicate: error };
+    if (code === DUPLICATE_KEY_CODE) return { index, duplicate: error };
     throw error;
   });
 }
@@ -357,33 +361,37 @@ export function createUnchangedWrites(db: Db): UnchangedWrites {
   type Guarded = Replacement & Sized & { readonly alone: boolean };
   type Refused = {
     readonly snapshot: Snapshot;
-    readonly duplicate?: unknown;
+    readonly duplicate?: Error;
   };
+
+  function guardedUpdate({ snapshot, document }: Replacement) {
+    return {
+      filter: { _id: snapshot.id } as Doc,
+      update: [
+        {
+          $replaceWith: {
+            $cond: [
+              unchangedSince(snapshot),
+              { $literal: document },
+              // Read from the document, so that it fails when it is
+              // reached and not while the pipeline is parsed.
+              { $toInt: { $concat: [STALE, { $type: "$_id" }] } },
+            ],
+          },
+        },
+      ],
+    };
+  }
 
   async function replaceGuarded(
     collection: Raw,
     bulk: readonly Guarded[],
   ): Promise<Refused[]> {
-    const operations = bulk.map(({ snapshot, document }) => ({
-      updateOne: {
-        filter: { _id: snapshot.id } as Doc,
-        update: [
-          {
-            $replaceWith: {
-              $cond: [
-                unchangedSince(snapshot),
-                { $literal: document },
-                // Read from the document, so that it fails when it is
-                // reached and not while the pipeline is parsed.
-                { $toInt: { $concat: [STALE, { $type: "$_id" }] } },
-              ],
-            },
-          },
-        ],
-      },
-    }));
     try {
-      await collection.bulkWrite(operations, { ordered: false });
+      await collection.bulkWrite(
+        bulk.map((item) => ({ updateOne: guardedUpdate(item) })),
+        { ordered: false },
+      );
       return [];
     } catch (error) {
       return refusalsOf(error).map(({ index, duplicate }) => ({
@@ -413,10 +421,74 @@ export function createUnchangedWrites(db: Db): UnchangedWrites {
       );
       return written ? [] : [{ snapshot }];
     } catch (error) {
-      if ((error as { code?: unknown } | null)?.code !== DUPLICATE_KEY) {
-        throw error;
+      if (!isDuplicateKeyError(error)) throw error;
+      return [{ snapshot, duplicate: error as Error }];
+    }
+  }
+
+  /** The document that holds the unique value `item` takes. */
+  async function holderOf(
+    collection: Raw,
+    item: Guarded,
+  ): Promise<Snapshot | undefined> {
+    let refusal: unknown;
+    try {
+      if (item.alone) {
+        const [refused] = await replaceAlone(collection, item);
+        refusal = refused?.duplicate;
+      } else {
+        const { filter, update } = guardedUpdate(item);
+        await collection.updateOne(filter, update);
       }
-      return [{ snapshot, duplicate: error }];
+    } catch (error) {
+      // Only the answer to a statement sent by itself carries the value.
+      refusal = error;
+    }
+    const value = Object.entries(duplicateKeyOf(refusal)?.keyValue ?? {});
+    if (value.length === 0) return undefined;
+    const [holder] = await read(
+      collection,
+      {
+        $and: [
+          { _id: { $ne: item.snapshot.id } },
+          ...value.map(([path, held]) => ({ [path]: { $eq: held } })),
+        ],
+      },
+      1,
+    );
+    return holder;
+  }
+
+  /** What makes the first of `stuck` impossible to write, if it can be told:
+   *  documents that exchange their values, or two that end with the same. */
+  async function whyStuck(
+    collection: Raw,
+    page: readonly Replacement[],
+    stuck: readonly Guarded[],
+  ): Promise<string | undefined> {
+    const waiting = new Map(stuck.map((item) => [item.snapshot.key, item]));
+    const passed: string[] = [];
+    let item = stuck[0];
+    while (true) {
+      const holder = await holderOf(collection, item);
+      if (!holder) return undefined;
+      const id = keyOf(item.snapshot.id);
+      const held = keyOf(holder.id);
+      passed.push(id);
+      const start = passed.indexOf(held);
+      if (start >= 0) {
+        const cycle = passed.slice(start);
+        const some = cycle.slice(0, 5).join(", ");
+        return `These documents exchange unique values, each taking the one of the next, and none can be written first: ${some}${cycle.length > 5 ? `, … (${cycle.length} documents)` : ""}. Give them temporary values in a first transform, or drop the index and create it again after.`;
+      }
+      const next = waiting.get(held);
+      if (next) {
+        item = next;
+        continue;
+      }
+      return page.some(({ snapshot }) => snapshot.key === held)
+        ? `Two documents end with the same unique value: ${[id, held].sort().join(" and ")}.`
+        : `Document ${id} takes the unique value of ${held}, which keeps it or gives it up only later.`;
     }
   }
 
@@ -452,36 +524,39 @@ export function createUnchangedWrites(db: Db): UnchangedWrites {
           : replaceGuarded(collection, bulk),
       );
     const { collectionName } = collection;
-    let refused = await write(
-      changes,
-      handsOver.has(collectionName) ? 1 : PARALLEL_BULKS,
-    );
-    const duplicates = new Set(
-      refused.flatMap(({ snapshot, duplicate }) =>
-        duplicate ? [snapshot] : [],
-      ),
-    );
-    // The value may belong to a document of another bulk that gives it up:
-    // one after the other, in the order of the page, each finds it free.
-    if (duplicates.size > 0 && !handsOver.has(collectionName)) {
+    const refused = new Map<Snapshot, Refused>();
+    const duplicates = () =>
+      changes.filter(({ snapshot }) => refused.get(snapshot)?.duplicate);
+    const attempt = async (items: readonly Guarded[], lanes: number) => {
+      const again = await write(items, lanes);
+      for (const { snapshot } of items) refused.delete(snapshot);
+      for (const refusal of again) refused.set(refusal.snapshot, refusal);
+    };
+    await attempt(changes, handsOver.has(collectionName) ? 1 : PARALLEL_BULKS);
+    // The value may belong to a document that gives it up in turn. Tried until
+    // none gets through, they all do or fail whatever the order the server saw
+    // them in; one way then the other, a long chain takes a few passes.
+    let stuck = duplicates();
+    for (let backwards = false; stuck.length > 0; backwards = !backwards) {
       handsOver.add(collectionName);
-      refused = [
-        ...refused.filter(({ duplicate }) => !duplicate),
-        ...(await write(
-          changes.filter(({ snapshot }) => duplicates.has(snapshot)),
-          1,
-        )),
-      ];
+      const before = stuck.length;
+      await attempt(backwards ? stuck.toReversed() : stuck, 1);
+      stuck = duplicates();
+      if (stuck.length === before) break;
     }
     // A value may still be held by a document that changed and comes back
     // later: with one of those, the duplicates are tried again after it.
-    if (refused.length > 0 && refused.every(({ duplicate }) => duplicate)) {
-      throw refused[0].duplicate;
+    if (stuck.length > 0 && stuck.length === refused.size) {
+      const error = refused.get(stuck[0].snapshot)?.duplicate as Error;
+      const why = await whyStuck(collection, replacements, stuck).catch(
+        () => {},
+      );
+      if (why) error.message += `\n${why}`;
+      throw error;
     }
-    const again = new Set(refused.map(({ snapshot }) => snapshot));
     return replacements
       .map(({ snapshot }) => snapshot)
-      .filter((snapshot) => again.has(snapshot));
+      .filter((snapshot) => refused.has(snapshot));
   }
 
   async function remove(
@@ -595,7 +670,7 @@ export function createUnchangedWrites(db: Db): UnchangedWrites {
     stale: readonly Snapshot[],
     attempt: (fresh: Snapshot) => Promise<readonly Snapshot[]>,
   ): Promise<void> {
-    for (const { id, bytes } of stale) {
+    const settleOne = async ({ id, bytes }: Snapshot) => {
       let previous = bytes;
       const deadline = Date.now() + CONTENTION_BUDGET_MS;
       for (let attempts = 1; ; attempts++) {
@@ -616,6 +691,21 @@ export function createUnchangedWrites(db: Db): UnchangedWrites {
         if ((await attempt(fresh)).length === 0) break;
         if (Date.now() > deadline) throw stillContended(collection, id);
       }
+    };
+    // Each of them may take a unique value that another one is to give up.
+    let left = stale;
+    while (left.length > 0) {
+      const blocked: { snapshot: Snapshot; error: unknown }[] = [];
+      for (const snapshot of left) {
+        try {
+          await settleOne(snapshot);
+        } catch (error) {
+          if (!isDuplicateKeyError(error)) throw error;
+          blocked.push({ snapshot, error });
+        }
+      }
+      if (blocked.length === left.length) throw blocked[0].error;
+      left = blocked.map(({ snapshot }) => snapshot);
     }
   }
 
@@ -644,11 +734,11 @@ export function createUnchangedWrites(db: Db): UnchangedWrites {
       try {
         await collection.insertOne(after);
       } catch (error) {
-        const duplicate = error as { code?: unknown; keyPattern?: Doc };
+        const { keyPattern } = (error ?? {}) as { keyPattern?: Doc };
         if (
-          duplicate.code !== DUPLICATE_KEY ||
-          duplicate.keyPattern === undefined ||
-          "_id" in duplicate.keyPattern
+          !isDuplicateKeyError(error) ||
+          keyPattern === undefined ||
+          "_id" in keyPattern
         ) {
           throw error;
         }

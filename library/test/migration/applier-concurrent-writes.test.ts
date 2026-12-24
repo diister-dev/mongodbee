@@ -520,7 +520,7 @@ for (const refused of [false, true]) {
   });
 }
 
-const SHIFTED: MigrationRule = {
+const SHIFTED: Extract<MigrationRule, { type: "transform_collection" }> = {
   type: "transform_collection",
   collectionName: "rows",
   schema: {},
@@ -551,6 +551,110 @@ for (const busy of [false, true]) {
         true,
       );
       assertEquals(await rows.countDocuments({ note: "kept" }), busy ? 1 : 0);
+    });
+  });
+}
+
+/** 1,000 rows at pos = _id, moved by `to` as one page whose bulks reach the
+ *  server in a random order, with `meanwhile` before the first. */
+async function movePositions(
+  db: Db,
+  to: (pos: number) => number,
+  meanwhile: () => Promise<void> = async () => {},
+): Promise<number[]> {
+  const rows = db.collection<{ _id: number; pos: number }>("rows");
+  await rows.deleteMany({});
+  await rows.insertMany(
+    Array.from({ length: 1000 }, (_, i) => ({ _id: i, pos: i })),
+  );
+  await rows.createIndex({ pos: 1 }, { unique: true });
+  const delayed = withWriterBeforeBulkWrite(db, "rows", async (n) => {
+    if (n === 1) await meanwhile();
+    await new Promise((resolve) => setTimeout(resolve, Math.random() * 15));
+  });
+  await applier(delayed, 1000).applyOperation({
+    ...SHIFTED,
+    up: (doc) => ({ ...doc, pos: to(Number(doc.pos)) }),
+  });
+  const moved = await rows.find({}).sort({ _id: 1 }).toArray();
+  return moved.map(({ pos }) => pos);
+}
+
+const CHAIN = new Map([
+  [240, 241],
+  [241, 300],
+  [300, -1],
+]);
+
+for (const [name, to] of [
+  ["three documents of two bulks", (pos: number) => CHAIN.get(pos) ?? pos],
+  ["all the documents of a page", (pos: number) => pos + 1],
+] as const) {
+  test(`transform: unique values handed from ${name} to the one before pass, whatever order the server sees them in`, async (t) => {
+    await withDatabase(t.name, async (db) => {
+      const expected = Array.from({ length: 1000 }, (_, i) => to(i));
+      for (let round = 0; round < 10; round++) {
+        assertEquals(await movePositions(db, to), expected);
+      }
+    });
+  });
+}
+
+test("transform: a unique value held by a document that changes meanwhile is waited for, however long the chain", async (t) => {
+  await withDatabase(t.name, async (db) => {
+    const positions = await movePositions(
+      db,
+      (pos) => CHAIN.get(pos) ?? pos,
+      async () => {
+        await db
+          .collection<{ _id: number }>("rows")
+          .updateOne({ _id: 300 }, { $set: { note: "kept" } });
+      },
+    );
+    assertEquals(
+      [positions[240], positions[241], positions[300]],
+      [241, 300, -1],
+    );
+  });
+});
+
+for (const [name, to, said] of [
+  [
+    "documents that exchange unique values",
+    new Map([
+      [10, 700],
+      [400, 10],
+      [700, 400],
+    ]),
+    'each taking the one of the next, and none can be written first: {"_id":{"$numberInt":"10"}}, {"_id":{"$numberInt":"700"}}, {"_id":{"$numberInt":"400"}}.',
+  ],
+  [
+    "two documents that end with the same unique value",
+    new Map([
+      [10, -5],
+      [900, -5],
+    ]),
+    'Two documents end with the same unique value: {"_id":{"$numberInt":"10"}} and {"_id":{"$numberInt":"900"}}.',
+  ],
+  [
+    "a document that waits for one whose unique value is taken",
+    new Map([
+      [10, 900],
+      [900, 500],
+    ]),
+    'Two documents end with the same unique value: {"_id":{"$numberInt":"500"}} and {"_id":{"$numberInt":"900"}}.',
+  ],
+] as const) {
+  test(`transform: ${name} are refused, and named`, async (t) => {
+    await withDatabase(t.name, async (db) => {
+      for (let round = 0; round < 5; round++) {
+        const error = await assertRejects(
+          () => movePositions(db, (pos) => to.get(pos as never) ?? pos),
+          Error,
+          "E11000 duplicate key",
+        );
+        assert(error.message.includes(said), error.message);
+      }
     });
   });
 }
