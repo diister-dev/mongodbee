@@ -74,7 +74,9 @@ test("safeDelete: every kind refuses a filter that says nothing, unless opted ou
         () => people.deleteMany(given),
         () => safe.deleteAny(given),
         () => safe.deleteMany("user", given),
-        () => scoped.deleteMany("user", given),
+        ...(filter && Object.keys(filter).length === 0
+          ? []
+          : [() => scoped.deleteMany("user", given)]),
       ]) {
         await assertRejects(deletion, Error, "Filter is empty");
       }
@@ -105,7 +107,25 @@ test("safeDelete: every kind refuses a filter that says nothing, unless opted ou
       ...inScopes,
       safeDelete,
     });
-    assertEquals(await unsafeScopes.scope("a").deleteMany("user", {}), 1);
+    const nothing = { tenant: undefined } as never;
+    assertEquals(await unsafeScopes.scope("a").deleteMany("user", nothing), 1);
+  });
+});
+
+test("safeDelete: `{}` deletes a whole type of a scope, and nothing else", async (t) => {
+  await withDatabase(t.name, async (db) => {
+    const scoped = await scopedMultiCollection(db, "scoped", {
+      scope: v.string(),
+      types: { user: { name: v.string() }, group: { name: v.string() } },
+    });
+    const [a, b] = [scoped.scope("a"), scoped.scope("b")];
+    for (const view of [a, b]) {
+      await view.insertOne("user", { name: "Jane" });
+      await view.insertOne("group", { name: "Admins" });
+    }
+    assertEquals(await a.deleteMany("user", {}), 1);
+    assertEquals(await a.countDocuments("group"), 1);
+    assertEquals(await b.countDocuments("user"), 1);
   });
 });
 
