@@ -135,17 +135,6 @@ function told({ name, body }: Command): string {
 const sortedFirst = (line: string) =>
   line.replace(/^aggregate (.*?) ?\$sort/, "aggregate $sort $1");
 
-/** `readPage` bounds a plain page on the server, then asks once for the rows
- *  that replace the refused ones; a kind that does not use it yet does not. */
-function withoutPlainPage(lines: string[], step: Step): string[] {
-  const plain = !step.plan.pipeline?.length && !step.plan.sortStages.length;
-  return plain && !step.error
-    ? lines.filter(
-        (line) => line === "find the anchor" || !/^(find|getMore)/.test(line),
-      )
-    : lines;
-}
-
 test("paginate: the same walks give the server's order, the same flags, errors and commands on every way in", async () => {
   const ofCollection = new Map<string, string[]>();
   const orders = new Map<Plan, ReturnType<typeof serverOrder>>();
@@ -174,7 +163,7 @@ test("paginate: the same walks give the server's order, the same flags, errors a
       for (const row of data) {
         assertEquals("orgs" in row, joinsOrgs(step), at);
         assertEquals(row.formatted, plan.hooks ? true : undefined, at);
-        if (!plan.pipeline && !plan.sortStages.length) {
+        if (!plan.pipeline?.length && !plan.sortStages.length) {
           assertEquals("note" in row || "_ulid" in row, false, at);
         }
       }
@@ -199,15 +188,9 @@ test("paginate: the same walks give the server's order, the same flags, errors a
       ofCollection.set(key, lines);
       return;
     }
-    // A pipeline of no stage is still an aggregate on the multi-collection.
-    if (surface.name !== "scoped" && plan.pipeline?.length === 0) return;
     const reference = ofCollection.get(key);
     if (reference === undefined) return;
-    const compared =
-      surface.name === "scoped"
-        ? [lines, reference]
-        : [lines, reference].map((each) => withoutPlainPage(each, step));
-    assertEquals(compared[0], compared[1], at);
+    assertEquals(lines, reference, at);
     seen.compared++;
   });
   for (const [what, count] of Object.entries(seen)) {
