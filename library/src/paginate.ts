@@ -66,7 +66,7 @@ export type PageView = {
   sortStages: AggregationStage[];
   /** Stages of the page, run on its rows once sorted. */
   pipeline: AggregationStage[];
-  /** Runs `pipeline` before the sort, on every matching row. */
+  /** Without `sortStages`, runs `pipeline` before the sort, on every matching row. */
   sortsLast?: boolean;
   /** Orders the ids without their type: the ULIDs of several types mix by time. */
   naturalIds?: boolean;
@@ -158,42 +158,14 @@ export async function readPage<D, E, R>(
     }
   }
 
-  let toFill = peek ? size + 1 : size;
-  // Bounded, a sort without an index keeps only the page's rows in memory.
-  let bound = isPlainFind && !keeps ? toFill : Number.POSITIVE_INFINITY;
-  const batch = pageBatchSize(toFill, keeps);
-  const find = (bounds: m.FindOptions) =>
-    collection
-      .find(matching(cursor), { ...scan, ...bounds })
-      .sort(readOrder as m.Sort);
-  let rows = isPlainFind
-    ? find({ ...batch, ...(!keeps && { limit: bound }) })
-    : collection.aggregate(stages(cursor, false), { ...scan, ...batch });
+  const wanted = peek ? size + 1 : size;
   const data: R[] = [];
   let skippedInvalid = 0;
-  try {
-    for (let reads = 0; reads < MOST_READS && toFill > 0; reads++) {
-      if (reads === bound) {
-        // It counted the rows the schema refused too: read on, ten times further.
-        await rows.close();
-        const further = Math.min(bound * 10, MOST_READS);
-        rows = find({ skip: bound, limit: further - bound });
-        bound = further;
-      }
-      const row = await rows.next();
-      if (!row) break;
-      const valid = parsed(row);
-      if (!valid) {
-        skippedInvalid++;
-        continue;
-      }
-      const prepared = (prepare ? await prepare(valid as D) : valid) as E;
-      if (keeps && !(await keeps(prepared))) continue;
-      data.push((format ? await format(prepared) : prepared) as R);
-      toFill--;
-    }
-  } finally {
-    await rows.close();
+  for await (const row of validRows()) {
+    const prepared = (prepare ? await prepare(row as D) : row) as E;
+    if (keeps && !(await keeps(prepared))) continue;
+    data.push((format ? await format(prepared) : prepared) as R);
+    if (data.length === wanted) break;
   }
 
   const hasMore = data.length > size;
@@ -212,6 +184,61 @@ export async function readPage<D, E, R>(
     ...(peek ? { hasMore } : {}),
     ...(skippedInvalid > 0 && { skippedInvalid }),
   };
+
+  /**
+   * The rows past the anchor that the schema accepts. A plain page asks for its
+   * own size, so that a sort without an index keeps no other row in memory;
+   * when refused rows leave it short, it asks for ten times more, past the last
+   * valid row.
+   */
+  async function* validRows(): AsyncGenerator<Doc> {
+    let from = cursor;
+    let bound = isPlainFind && !keeps ? wanted : MOST_READS;
+    let batch = pageBatchSize(wanted, keeps);
+    for (let reads = 0; wanted > 0; bound *= 10) {
+      const until = Math.min(reads + bound, MOST_READS);
+      const options = { ...scan, ...batch };
+      const rows = isPlainFind
+        ? collection
+            .find(matching(from), { ...options, limit: until - reads })
+            .sort(readOrder as m.Sort)
+        : collection.aggregate(stages(from, false), options);
+      let last: Doc | undefined;
+      let refused = 0;
+      for await (const row of rows) {
+        reads++;
+        const valid = parsed(row);
+        if (valid) {
+          last = row;
+          refused = 0;
+          yield valid;
+        } else {
+          refused++;
+          skippedInvalid++;
+        }
+        if (reads === until) break;
+      }
+      if (reads < until || until === MOST_READS) return;
+      // The refused rows past the last valid one are read again.
+      reads -= refused;
+      skippedInvalid -= refused;
+      if (last) from = cursorPast(last);
+      batch = {};
+    }
+  }
+
+  function cursorPast(row: Doc): Cursor {
+    return buildCursorLadderBranches({
+      sortObj: order,
+      anchorDoc: row,
+      direction: backward ? "before" : "after",
+      nonNullable: new Set([
+        "_id",
+        ...(naturalIds ? ["_ulid"] : []),
+        ...Object.keys(view.holds),
+      ]),
+    });
+  }
 
   /** The document of a row, with what the caller's stages added to it. */
   function parsed(row: Doc): Doc | undefined {
@@ -255,16 +282,9 @@ export async function readPage<D, E, R>(
     const anchor = await collection.findOne(match, readOptions);
     if (anchor && machinery) throw refused("was dropped by `sortPipeline`");
     if (anchor) {
-      return buildCursorLadderBranches({
-        sortObj: order,
-        anchorDoc: naturalIds ? { ...anchor, _ulid: naturalIdOf(id) } : anchor,
-        direction,
-        nonNullable: new Set([
-          "_id",
-          ...(naturalIds ? ["_ulid"] : []),
-          ...Object.keys(view.holds),
-        ]),
-      });
+      return cursorPast(
+        naturalIds ? { ...anchor, _ulid: naturalIdOf(id) } : anchor,
+      );
     }
     if (view.missingAnchor !== "restarts") {
       const { sought, safely } = view.missingAnchor;

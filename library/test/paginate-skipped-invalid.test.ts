@@ -235,6 +235,94 @@ test("paginate: a page replaces its refused rows in a few longer reads, whatever
   }
 });
 
+test("paginate: a write between two reads of a page loses no row of the walk and shows none twice", async (t) => {
+  await withDatabase(t.name, async (db) => {
+    const row = { _id: v.string(), name: v.string(), rank: v.number() };
+    const people = await collection(db, "people", row);
+    const catalog = await multiCollection(db, "catalog", { row });
+    const scoped = await scopedMultiCollection(db, "scoped", {
+      schemaManagement: "auto",
+      scope: v.string(),
+      types: { row },
+    });
+    type Options = {
+      limit: number;
+      sort: Record<string, 1 | -1>;
+      afterId?: string;
+      prepare: (doc: { _id: string }) => Promise<{ _id: string }>;
+    };
+    const surfaces: [
+      string,
+      object,
+      (options: Options) => Promise<Page<{ _id: string }>>,
+    ][] = [
+      ["people", {}, (options) => people.paginate({}, options)],
+      [
+        "catalog",
+        { _type: "row" },
+        (options) => catalog.paginate("row", {}, options),
+      ],
+      [
+        "scoped",
+        { _type: "row", _scope: "a" },
+        (options) => scoped.scope("a").paginate("row", {}, options),
+      ],
+    ];
+    // The first read takes 0, 1 (refused) and 2; the write lands before the next.
+    const writes: Record<string, object> = {
+      "delete a row already shown": { deleteOne: { filter: { _id: "row:0" } } },
+      "delete the last row read": { deleteOne: { filter: { _id: "row:2" } } },
+      "insert among the rows read": {
+        insertOne: { document: { _id: "row:1b", name: "late", rank: 1 } },
+      },
+    };
+    for (const [name, own, page] of surfaces) {
+      const stored = db.collection<{ _id: string }>(name);
+      for (const [label, write] of Object.entries(writes)) {
+        for (const way of [1, -1] as const) {
+          await stored.deleteMany({});
+          await stored.insertMany(
+            Array.from({ length: 9 }, (_, i) => ({
+              _id: `row:${i}`,
+              name: i === 1 ? i : `n${i}`,
+              rank: i < 6 ? 1 : 1 + way,
+              ...own,
+            })) as never[],
+            { bypassDocumentValidation: true },
+          );
+          const seen: string[] = [];
+          for (let more = true; more; ) {
+            const { data } = await page({
+              limit: 3,
+              sort: { rank: way, _id: 1 },
+              ...(seen.length > 0 && { afterId: seen.at(-1) }),
+              prepare: async (doc) => {
+                if (doc._id === "row:2") {
+                  const [[kind, given]] = Object.entries(write);
+                  const document = { ...given.document, ...own };
+                  await stored.bulkWrite([
+                    {
+                      [kind]: kind === "insertOne" ? { document } : given,
+                    } as never,
+                  ]);
+                }
+                return doc;
+              },
+            });
+            seen.push(...data.map((doc) => doc._id));
+            more = data.length > 0;
+          }
+          assertEquals(
+            seen,
+            [0, 2, 3, 4, 5, 6, 7, 8].map((i) => `row:${i}`),
+            `${name}, ${label}, rank ${way}`,
+          );
+        }
+      }
+    }
+  });
+});
+
 test("paginate: a clean page carries no skippedInvalid and logs nothing", async (t) => {
   await withDatabase(t.name, async (db) => {
     const people = await collection(db, "people", { name: v.string() });
