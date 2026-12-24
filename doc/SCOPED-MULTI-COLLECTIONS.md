@@ -170,6 +170,17 @@ const retired = await inbox.findOneAndUpdate(
   `setOnInsert` are typed with the dot paths of the type, positional ones
   included.
 
+## `deleteMany` — a whole type, or a filter
+
+`deleteMany(type, {})` deletes every document of the type in the bound scope:
+the type and the scope already say what to delete. The other kinds refuse an
+empty filter.
+
+A filter that has keys but says nothing (`{ tenant: undefined }`,
+`{ $or: [{}] }`, `{ $comment: "purge" }`) is refused with `Filter is empty`, as
+is a missing one: a value was probably lost on the way. Open the collection with
+`safeDelete: false` to accept them.
+
 ## `paginate` — options and cursor semantics
 
 ```typescript
