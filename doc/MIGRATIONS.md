@@ -615,7 +615,13 @@ validation. Before switching anything off, the applier records it in
 `__dbee_validator_guard__`, and clears the record only once everything is
 back. If a run dies in between, `migrate`, `rollback` and `sync` find the
 record and restore the validators of the applied head, saying so; `status`
-reports it.
+reports it. A collection that head does not declare gets back the level it had.
+
+A flow with `source: "consume"` closes a collection before it drops it: for a
+moment, every write there is refused (error 121). If the run dies right then,
+the collection stays closed. `status` names it; `migrate` finishes the
+migration, and `sync` opens the collection again without it, with the
+validator, level and action it had, whether or not a schema declares it.
 
 ### Required Database Privileges
 

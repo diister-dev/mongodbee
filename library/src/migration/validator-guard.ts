@@ -15,8 +15,9 @@
  * @module
  */
 
+import type { Document } from "mongodb";
 import type { Db } from "../mongodb.ts";
-import { primaryCollection } from "../read-preference.ts";
+import { PRIMARY, primaryCollection } from "../read-preference.ts";
 
 /** Collection holding the record; next to the migration history. */
 export const VALIDATOR_GUARD_COLLECTION = "__dbee_validator_guard__";
@@ -30,7 +31,14 @@ export interface ValidatorSuspension {
   direction: "up" | "down";
   /** Collections whose validator was switched off. */
   collections: string[];
+  /** The level of those no schema declares, which alone was switched off. */
+  levels?: readonly SuspendedLevel[];
   since: Date;
+}
+
+export interface SuspendedLevel {
+  readonly name: string;
+  readonly level: string;
 }
 
 type SuspensionDocument = ValidatorSuspension & { _id: string };
@@ -58,6 +66,13 @@ export async function recordValidatorSuspension(
     },
     { upsert: true },
   );
+  // Nor does its level change: this run may find the one the earlier run set.
+  for (const { name, level } of suspension.levels ?? []) {
+    await guard(db).updateOne(
+      { _id: SUSPENSION_ID, "levels.name": { $ne: name } },
+      { $push: { levels: { name, level } } },
+    );
+  }
 }
 
 /**
@@ -71,7 +86,12 @@ export async function clearValidatorSuspension(
 ): Promise<void> {
   await guard(db).updateOne(
     { _id: SUSPENSION_ID },
-    { $pull: { collections: { $in: collections } } },
+    {
+      $pull: {
+        collections: { $in: collections },
+        levels: { name: { $in: collections } },
+      },
+    },
   );
   const { deletedCount } = await guard(db).deleteOne({
     _id: SUSPENSION_ID,
@@ -98,6 +118,90 @@ export async function getValidatorSuspension(
   if (!document) return null;
   const { _id: _ignored, ...suspension } = document;
   return suspension;
+}
+
+export interface Validation {
+  readonly validator: Document;
+  readonly validationLevel: string;
+  readonly validationAction: string;
+}
+
+const REFUSES_EVERY_DOCUMENT = { $nor: [{}] };
+/** A field no document needs to have: `REFUSES_EVERY_DOCUMENT` decides alone. */
+const REOPENS_WITH = "__mongodbee_reopens_with__";
+
+/** What closes a collection to every write. What it had stays readable inside:
+ *  a run may die before it drops the collection or opens it again. */
+export function closing({ validator, ...rest }: Validation): Validation {
+  return {
+    validator: {
+      $and: [validator, REFUSES_EVERY_DOCUMENT, { [REOPENS_WITH]: rest }],
+    },
+    validationLevel: "strict",
+    validationAction: "error",
+  };
+}
+
+/** What a collection had before it was closed, or has when it is not. */
+export function validationOf(options: Document | undefined): {
+  readonly closed: boolean;
+  readonly validation: Validation;
+} {
+  const {
+    validator = {},
+    validationLevel = "strict",
+    validationAction = "error",
+  } = options ?? {};
+  const [before, , reopening] = validator.$and ?? [];
+  const rest = reopening?.[REOPENS_WITH];
+  return rest
+    ? { closed: true, validation: { validator: before, ...rest } }
+    : {
+        closed: false,
+        validation: { validator, validationLevel, validationAction },
+      };
+}
+
+async function closedCollections(
+  db: Db,
+): Promise<{ name: string; validation: Validation }[]> {
+  const infos = await db
+    .listCollections({ type: "collection" }, { readPreference: PRIMARY })
+    .toArray();
+  return infos.flatMap((info) => {
+    const { closed, validation } = validationOf(
+      (info as { options?: Document }).options,
+    );
+    return closed ? [{ name: info.name, validation }] : [];
+  });
+}
+
+/** Collections that refuse every write: a flow emptied them, and stopped before
+ *  it dropped them. */
+export async function namesOfClosedCollections(db: Db): Promise<string[]> {
+  return (await closedCollections(db)).map(({ name }) => name).sort();
+}
+
+/** Gives the closed collections the validation they had before the run that
+ *  closed them, and returns their names. */
+export async function reopenClosedCollections(db: Db): Promise<string[]> {
+  const closed = await closedCollections(db);
+  if (closed.length === 0) return [];
+  const { levels = [] } = (await getValidatorSuspension(db)) ?? {};
+  for (const { name, validation } of closed) {
+    // The run had switched the level off before it closed the collection.
+    const suspended = levels.find((entry) => entry.name === name);
+    await db.command({
+      collMod: name,
+      ...validation,
+      ...(suspended && { validationLevel: suspended.level }),
+    });
+  }
+  return closed.map(({ name }) => name).sort();
+}
+
+export function describeClosedCollections(names: readonly string[]): string {
+  return `every write is refused by: ${names.join(", ")} (a flow that consumes them was interrupted before it dropped them)`;
 }
 
 /** One line for an operator. */

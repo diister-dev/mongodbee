@@ -9,7 +9,6 @@
  */
 
 import { setImmediate } from "node:timers/promises";
-import { isDeepStrictEqual } from "node:util";
 import type { Collection, Document } from "mongodb";
 import type { Db } from "../../mongodb.ts";
 import type {
@@ -85,7 +84,11 @@ import { keepMigrationLock, recordApplying } from "../migration-lock.ts";
 import { applyComputed } from "../../computed-apply.ts";
 import {
   clearValidatorSuspension,
+  closing,
   recordValidatorSuspension,
+  reopenClosedCollections,
+  type SuspendedLevel,
+  validationOf,
 } from "../validator-guard.ts";
 import { computedTopology } from "../../computed-topology.ts";
 import {
@@ -97,14 +100,6 @@ const log = createLogger("migration-applier");
 
 /** The longest the transforms of a page hold the event loop. */
 const YIELD_AFTER_MS = 50;
-
-const REFUSES_EVERY_DOCUMENT = { $nor: [{}] };
-
-/** The validator a collection had before a run closed it and died. */
-function closedValidatorOf(validator: Document): Document | undefined {
-  const [before, closed] = validator.$and ?? [];
-  return isDeepStrictEqual(closed, REFUSES_EVERY_DOCUMENT) ? before : undefined;
-}
 
 /**
  * Resolve the `_id` of a seed document: honour an explicit `_id`, else
@@ -516,31 +511,13 @@ export function createMongodbApplier(
       .listCollections({ name }, { readPreference: PRIMARY })
       .toArray()) as { options?: Document }[];
     if (!info) return;
-    const {
-      validator = {},
-      validationLevel = "strict",
-      validationAction = "error",
-    } = info.options ?? {};
-    const leftClosed = closedValidatorOf(validator);
-    const before = leftClosed ?? validator;
-    const reopen = () =>
-      db.command({
-        collMod: name,
-        validator: before,
-        validationLevel,
-        validationAction,
-      });
+    const { closed, validation } = validationOf(info.options);
+    const reopen = () => db.command({ collMod: name, ...validation });
     if (!drain) {
-      if (leftClosed) await reopen();
+      if (closed) await reopen();
       return;
     }
-    await db.command({
-      collMod: name,
-      // The validator stays readable inside: a run may die before reopening.
-      validator: { $and: [before, REFUSES_EVERY_DOCUMENT] },
-      validationLevel: "strict",
-      validationAction: "error",
-    });
+    await db.command({ collMod: name, ...closing(validation) });
     let dropped = false;
     try {
       if (await drain()) {
@@ -1049,15 +1026,26 @@ export function createMongodbApplier(
           : [],
       ),
     ];
+    const levels = new Map(undeclared);
+    for (const operation of operations) {
+      if (operation.type !== "rename_collection") continue;
+      const level = levels.get(operation.from);
+      if (level !== undefined) levels.set(operation.to, level);
+    }
     await recordValidatorSuspension(db, {
       migrationId: migration.id,
       direction,
       collections: [...new Set(recorded)],
+      levels: suspendedLevels(levels),
     });
 
     await forEachBounded(names, (name) => disableValidator(name));
     await suspendLevels(undeclared);
   }
+
+  const suspendedLevels = (
+    levels: ReadonlyMap<string, ValidationLevel>,
+  ): SuspendedLevel[] => [...levels].map(([name, level]) => ({ name, level }));
 
   async function suspendLevels(
     levels: ReadonlyMap<string, ValidationLevel>,
@@ -1088,12 +1076,16 @@ export function createMongodbApplier(
     names: readonly string[],
   ): Promise<Map<string, ValidationLevel>> {
     if (names.length === 0) return new Map();
-    const infos = await db
+    const infos = (await db
       .listCollections(
         { name: { $in: [...names] }, type: "collection" },
         { readPreference: PRIMARY },
       )
-      .toArray();
+      .toArray()) as { name: string; options?: Document }[];
+    if (infos.some(({ options }) => validationOf(options).closed)) {
+      await reopenClosedCollections(db);
+      return await enforcedAmong(names);
+    }
     return new Map(
       infos.flatMap((info): [string, ValidationLevel][] => {
         const stored = (info as { options?: Record<string, unknown> }).options;
@@ -3104,6 +3096,7 @@ export function createMongodbApplier(
         migrationId: migration.id,
         direction: "up",
         collections: [instance],
+        levels: suspendedLevels(levels),
       });
       await suspendLevels(levels);
     }

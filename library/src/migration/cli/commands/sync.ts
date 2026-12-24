@@ -19,6 +19,7 @@ import {
 import { openProject } from "../utils/project.ts";
 import { buildMigrationChain, loadAllMigrations } from "../../discovery.ts";
 import { getAppliedMigrationIds } from "../../state.ts";
+import { namesOfClosedCollections } from "../../validator-guard.ts";
 import { repairSuspendedValidators } from "../utils/validator-repair.ts";
 import { createMongodbApplier } from "../../appliers/mongodb.ts";
 import { ensureMigrationPrivileges } from "../utils/privileges.ts";
@@ -67,6 +68,15 @@ export async function syncCommand(
     if (migrationsWithFiles.length === 0) {
       console.log(yellow("⚠ No migrations found"));
       console.log();
+      // The one that stopped half-way may be the one that was removed.
+      if ((await namesOfClosedCollections(db)).length > 0) {
+        await withMigrationLock(
+          db,
+          "sync",
+          (locked) => repairSuspendedValidators(locked, []),
+          migrationLockOptions(options),
+        );
+      }
       return;
     }
 
