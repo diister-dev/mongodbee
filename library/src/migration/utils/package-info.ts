@@ -25,22 +25,6 @@ export function getCurrentVersion(): string {
 }
 
 /**
- * Gets package information including name and version
- *
- * @returns Object with package name and version
- *
- * @example
- * ```typescript
- * const info = getPackageInfo();
- * console.log(`${info.name} v${info.version}`);
- * // Output: mongodbee v0.13.0
- * ```
- */
-export function getPackageInfo(): { name: string; version: string } {
-  return { name: NAME, version: VERSION };
-}
-
-/**
  * The specifier generated files should import MongoDBee under.
  *
  * One name serves both registries, so nothing has to be inferred — kept as a
