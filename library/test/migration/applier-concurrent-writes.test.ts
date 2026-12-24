@@ -329,6 +329,100 @@ for (const onConflict of ["error", "skip"] as const) {
   });
 }
 
+const INBOX_TO_ARCHIVE = {
+  type: "flow_to_scope",
+  from: { kind: "collection", name: "inbox" },
+  into: { collection: "archive" },
+  scope: () => "tenant:1",
+  toType: () => "message",
+  sourceDisposition: "consume",
+} satisfies MigrationRule;
+
+test("flow_to_scope consume: a document the application writes in the target under an _id about to be written is not overwritten", async (t) => {
+  await withDatabase(t.name, async (db) => {
+    const inbox = db.collection<{ _id: string; label: string }>("inbox");
+    const archive = db.collection<{ _id: string; label: string }>("archive");
+    await inbox.insertOne({ _id: "m:1", label: "moved" });
+    const contended = withWriterBeforeBulkWrite(db, "archive", async (n) => {
+      if (n === 1) await archive.insertOne({ _id: "m:1", label: "theirs" });
+    });
+    await assertRejects(
+      () => applier(contended, 10).applyOperation(INBOX_TO_ARCHIVE),
+      Error,
+      "conflict on (tenant:1, message, m:1)",
+    );
+    await applier(db, 10).applyOperation({
+      ...INBOX_TO_ARCHIVE,
+      onConflict: "skip",
+    });
+    assertEquals(await archive.find({}).toArray(), [
+      { _id: "m:1", label: "theirs" },
+    ]);
+    assertEquals(await inbox.find({}).toArray(), [
+      { _id: "m:1", label: "moved" },
+    ]);
+  });
+});
+
+test("flow_to_scope consume, merge: a target document deleted before it is written is written whole", async (t) => {
+  await withDatabase(t.name, async (db) => {
+    await db
+      .collection<{ _id: string; label: string }>("inbox")
+      .insertOne({ _id: "m:1", label: "moved" });
+    const archive = db.collection<{ _id: string; note: string }>("archive");
+    await archive.insertOne({ _id: "m:1", note: "theirs" });
+    const contended = withWriterBeforeBulkWrite(db, "archive", async (n) => {
+      if (n === 1) await archive.deleteOne({ _id: "m:1" });
+    });
+    await applier(contended, 10).applyOperation({
+      ...INBOX_TO_ARCHIVE,
+      onConflict: "merge",
+    });
+    assertEquals(await archive.find({}).toArray(), [
+      { _id: "m:1", label: "moved", _type: "message", _scope: "tenant:1" },
+    ] as never);
+  });
+});
+
+test("flow_to_scope: two documents with one ObjectId are a conflict", async (t) => {
+  await withDatabase(t.name, async (db) => {
+    const _id = new m.ObjectId();
+    await db.collection("inbox").insertOne({ _id, label: "moved" });
+    await db.collection("archive").insertOne({ _id, label: "theirs" });
+    await assertRejects(
+      () => applier(db, 10).applyOperation(INBOX_TO_ARCHIVE),
+      Error,
+      "conflict on",
+    );
+    assertEquals(await db.collection("inbox").countDocuments({}), 1);
+    assertEquals(
+      (await db.collection("archive").findOne({ _id }))?.label,
+      "theirs",
+    );
+  });
+});
+
+test("flow_to_scope consume: a run interrupted after its copy is finished by the next one", async (t) => {
+  await withDatabase(t.name, async (db) => {
+    const inbox = db.collection<{ _id: string; label: string }>("inbox");
+    await inbox.insertMany([
+      { _id: "m:1", label: "one" },
+      { _id: "m:2", label: "two" },
+    ]);
+    const dying = withWriterBeforeBulkWrite(db, "inbox", async () => {
+      throw new Error("killed");
+    });
+    await assertRejects(
+      () => applier(dying, 10).applyOperation(INBOX_TO_ARCHIVE),
+      Error,
+      "killed",
+    );
+    await applier(db, 10).applyOperation(INBOX_TO_ARCHIVE);
+    assertEquals(await db.collection("archive").countDocuments(), 2);
+    assertEquals(await db.listCollections({ name: "inbox" }).toArray(), []);
+  });
+});
+
 test("flow consume: a document that stops matching after its copy stays in the source, and one that changes is copied again", async (t) => {
   await withDatabase(t.name, async (db) => {
     const inbox = db.collection<{ _id: string; label: string; open: boolean }>(

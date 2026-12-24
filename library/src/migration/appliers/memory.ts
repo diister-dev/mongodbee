@@ -20,6 +20,7 @@ import {
   flowDocumentPrefix,
   flowScopeTargetId,
   flowTargetId,
+  idText,
   resolveSeedId,
 } from "../utils/seed-id.ts";
 import {
@@ -1210,10 +1211,10 @@ export function createMemoryApplier(migration: MigrationDefinition) {
        * `skip` in instance A drops only A's landed docs while a clean instance B
        * is still dropped whole; the simulation mirrors that per-source decision.
        *
-       * Idempotent replay: deterministic ids make a retry land on the same id,
-       * but under the DEFAULT `onConflict: "error"` a replay throws a conflict on
-       * a doc a crashed run already flowed. Clean re-application (retry / C8
-       * catch-up) therefore requires `onConflict: "skip"` or `"merge"`.
+       * A consume takes an identical target document for the copy an interrupted
+       * run left. A `keep` applied again (a C8 catch-up) under the DEFAULT
+       * `onConflict: "error"` throws a conflict on its own copies: it requires
+       * `onConflict: "skip"` or `"merge"`.
        */
       apply: (state, operation) => {
         const into = operation.into.collection;
@@ -1332,6 +1333,8 @@ export function createMemoryApplier(migration: MigrationDefinition) {
         }
 
         const onConflict = operation.onConflict ?? "error";
+        const consumes = operation.sourceDisposition === "consume";
+        const written = new Set<Record<string, unknown>>();
 
         // Process each source INDEPENDENTLY so its skip/landed bookkeeping — and
         // therefore its consume decision — is scoped to that source, exactly as
@@ -1365,8 +1368,17 @@ export function createMemoryApplier(migration: MigrationDefinition) {
 
             // Conflict on `_id` alone — the primary key of the physical scoped
             // collection — exactly like the mongodb applier.
-            const idx = target.content.findIndex((d) => d._id === id);
-            if (idx >= 0) {
+            const key = idText(id);
+            const idx = target.content.findIndex((d) => idText(d._id) === key);
+            if (
+              idx >= 0 &&
+              onConflict !== "merge" &&
+              consumes &&
+              !written.has(target.content[idx]) &&
+              isDeepStrictEqual(target.content[idx], outDoc)
+            ) {
+              // The copy an interrupted run left.
+            } else if (idx >= 0) {
               if (onConflict === "error") {
                 throw new Error(
                   `flow_to_scope: conflict on (${scope}, ${toType}, ${id})`,
@@ -1388,11 +1400,12 @@ export function createMemoryApplier(migration: MigrationDefinition) {
               };
             } else {
               target.content.push(outDoc);
+              written.add(outDoc);
             }
             landedRemovers.push(remove);
           }
 
-          if (operation.sourceDisposition === "consume") {
+          if (consumes) {
             if (anySkipped || !source.dropWhole) {
               // Some docs were skipped (they must survive), OR the source is a
               // filtered subset (non-matching docs must survive) — remove ONLY
