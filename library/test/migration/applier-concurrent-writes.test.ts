@@ -360,12 +360,24 @@ for (const onConflict of ["error", "skip"] as const) {
   });
 }
 
+const INBOX_TO_ARCHIVE = {
+  type: "flow_to_scope",
+  from: { kind: "collection", name: "inbox" },
+  into: { collection: "archive" },
+  scope: () => "tenant:1",
+  toType: () => "message",
+  sourceDisposition: "consume",
+} satisfies MigrationRule;
+
 for (const [target, options, padding] of [
   ["plain", {}, 0],
+  ["scoped", {}, 0],
   ["collated", { collation: { locale: "en", strength: 2 } }, 0],
   ["heavy", {}, 8_500_000],
 ] as const) {
   for (const stage of ["delete", "commit", "committed"] as const) {
+    // It cannot tell its own earlier copy any more: a conflict, and no loss.
+    if (target === "scoped" && stage === "commit") continue;
     test({
       name: `flow consume, ${target} target: a busy document whose transaction fails (${stage}) is copied as it is before it goes`,
       timeout: 60_000,
@@ -402,14 +414,18 @@ for (const [target, options, padding] of [
               };
             },
           );
-          await applier(unreliable, 1).applyOperation({
-            type: "flow",
-            from: { collection: "inbox" },
-            into: { collection: "archive" },
-            map: ({ version }) => ({ version, pad }),
-            sourceDisposition: "consume",
-            irreversible: true,
-          });
+          await applier(unreliable, 1).applyOperation(
+            target === "scoped"
+              ? INBOX_TO_ARCHIVE
+              : {
+                  type: "flow",
+                  from: { collection: "inbox" },
+                  into: { collection: "archive" },
+                  map: ({ version }) => ({ version, pad }),
+                  sourceDisposition: "consume",
+                  irreversible: true,
+                },
+          );
           assert(failures > 0);
           assertEquals(await inbox.countDocuments({}), 0);
           assertEquals(await db.collection("archive").distinct("version"), [
@@ -421,14 +437,63 @@ for (const [target, options, padding] of [
   }
 }
 
-const INBOX_TO_ARCHIVE = {
-  type: "flow_to_scope",
-  from: { kind: "collection", name: "inbox" },
-  into: { collection: "archive" },
-  scope: () => "tenant:1",
-  toType: () => "message",
-  sourceDisposition: "consume",
-} satisfies MigrationRule;
+test("flow_to_scope consume: a copy whose commit was not answered is not taken for the one another document had there", async (t) => {
+  await withDatabase(t.name, async (db) => {
+    const inbox = db.collection<{ _id: string }>("inbox");
+    const archive = db.collection<{ _id: string }>("archive");
+    const first = { slot: "note:1", label: "first" };
+    await inbox.insertMany([
+      { _id: "a", ...first },
+      { _id: "busy", slot: "note:2", label: "busy" },
+    ] as never);
+    let writes = 0;
+    const contended = withWriterBefore(
+      db,
+      "inbox",
+      "bulkWrite",
+      async (_calls, operations) => {
+        const [{ deleteOne }] = operations as {
+          deleteOne: { filter: { _id: string } };
+        }[];
+        if (deleteOne.filter._id !== "busy") return;
+        const last = ++writes === 21;
+        if (last) await archive.deleteOne({ _id: "note:1" });
+        await inbox.updateOne(
+          { _id: "busy" },
+          { $set: last ? first : { label: `busy ${writes}` } },
+        );
+      },
+    );
+    const unanswered = withWriterBefore(
+      contended,
+      "inbox",
+      "deleteOne",
+      async (_calls, _filter, options) => {
+        const { session } = options as { session: m.ClientSession };
+        const commit = session.commitTransaction.bind(session);
+        session.commitTransaction = async () => {
+          await commit();
+          await inbox.insertOne({
+            _id: "a",
+            slot: "note:1",
+            label: "second",
+          } as never);
+          const lost = new m.MongoNetworkError("connection closed");
+          lost.addErrorLabel("TransientTransactionError");
+          throw lost;
+        };
+      },
+    );
+    await applier(unanswered, 1).applyOperation({
+      ...INBOX_TO_ARCHIVE,
+      map: ({ slot, label }: Doc) => ({ _id: slot, label }),
+      onConflict: "skip",
+    });
+    assertEquals(writes, 21);
+    assertEquals(await archive.distinct("label"), ["first"]);
+    assertEquals(await inbox.distinct("label"), ["second"]);
+  });
+});
 
 test("flow_to_scope consume: a document the application writes in the target under an _id about to be written is not overwritten", async (t) => {
   await withDatabase(t.name, async (db) => {

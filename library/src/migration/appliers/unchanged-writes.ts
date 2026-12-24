@@ -195,10 +195,17 @@ function needsReplaceOne(document: Doc): boolean {
 export interface Attempt {
   /** The document, if it changed once more. */
   readonly changed: readonly Snapshot[];
-  /** Runs once nothing can undo what the attempt wrote. An attempt whose
-   *  transaction failed is made again without it, even when the server did
-   *  commit and only its answer was lost. */
-  readonly onceWritten?: () => void;
+  readonly learned?: Learned;
+}
+
+/** What an attempt knows of the database if its writes are there. One whose
+ *  transaction is undone gets neither call. */
+export interface Learned {
+  /** The writes are there for good. */
+  adopt(): void;
+  /** Its commit got no answer: they are there or not, so neither this nor what
+   *  was known before of the same documents can be trusted. */
+  forget(): void;
 }
 
 export interface GuardedWrites {
@@ -631,10 +638,13 @@ export function createUnchangedWrites(db: Db): UnchangedWrites {
     id: unknown,
     attempt: Try,
   ): Promise<boolean> {
+    let unanswered: Attempt | undefined;
     const committed = await alone<Attempt | undefined>(
       collection,
       id,
       async (session) => {
+        unanswered?.learned?.forget();
+        unanswered = undefined;
         if (!session) return undefined;
         const itself = { _id: id } as Doc;
         const { matchedCount } = await collection.updateOne(
@@ -649,10 +659,11 @@ export function createUnchangedWrites(db: Db): UnchangedWrites {
           { session },
         );
         const [fresh] = await read(collection, itself, 1, session);
-        return await attempt(fresh, writesWithin(session));
+        unanswered = await attempt(fresh, writesWithin(session));
+        return unanswered;
       },
     );
-    committed?.onceWritten?.();
+    committed?.learned?.adopt();
     return committed !== undefined;
   }
 
@@ -682,8 +693,8 @@ export function createUnchangedWrites(db: Db): UnchangedWrites {
           incomparable.add(placeOf(collection, fresh));
         }
         previous = fresh.bytes;
-        const { changed, onceWritten } = await attempt(fresh, unlocked);
-        onceWritten?.();
+        const { changed, learned } = await attempt(fresh, unlocked);
+        learned?.adopt();
         if (changed.length === 0) break;
         if (Date.now() > deadline) throw stillContended(collection, id);
       }

@@ -22,6 +22,7 @@ import {
   type Attempt,
   digestOf,
   type GuardedWrites,
+  type Learned,
   type Snapshot,
   type UnchangedWrites,
 } from "./unchanged-writes.ts";
@@ -71,6 +72,10 @@ class Draft<V> {
       if (value === undefined) this.#remembered.delete(key);
       else this.#remembered.set(key, value);
     }
+  }
+
+  forget(): void {
+    for (const key of this.#changes.keys()) this.#remembered.delete(key);
   }
 }
 
@@ -271,9 +276,14 @@ export function createFlow({
       owners: new Draft(owners),
       kept: new Draft(kept),
     });
-    const remember = (memory: Memory) => {
-      for (const draft of Object.values(memory)) draft.adopt();
-    };
+    const learning = (memory: Memory): Learned => ({
+      adopt: () => {
+        for (const draft of Object.values(memory)) draft.adopt();
+      },
+      forget: () => {
+        for (const draft of Object.values(memory)) draft.forget();
+      },
+    });
 
     const pages = async (each: (page: Snapshot[]) => Promise<void>) => {
       let lastId: unknown;
@@ -318,13 +328,13 @@ export function createFlow({
       // Written again under the same `_id`, it is copied again: its first copy
       // may be gone from the target by then.
       for (const { key } of leaving) memory.copied.set(key, undefined);
-      return { changed, onceWritten: () => remember(memory) };
+      return { changed, learned: learning(memory) };
     };
 
     await pages(async (page) => {
       const memory = recall();
       await take(page, writes, memory);
-      remember(memory);
+      learning(memory).adopt();
       progress(page.length);
     });
 
@@ -335,8 +345,8 @@ export function createFlow({
           const candidates = page.filter(({ key }) => !kept.has(key));
           if (candidates.length === 0) return;
           found = true;
-          const { changed, onceWritten } = await remove(candidates, writes);
-          onceWritten?.();
+          const { changed, learned } = await remove(candidates, writes);
+          learned?.adopt();
           await writes.settle(source, filter, changed, (fresh, within) =>
             remove([fresh], within),
           );
