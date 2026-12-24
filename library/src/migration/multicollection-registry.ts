@@ -11,7 +11,6 @@ import type { Db, MongoClient } from "../mongodb.ts";
 import { getCurrentVersion } from "./utils/package-info.ts";
 import * as v from "valibot";
 import {
-  calculateMigrationStateFromHistory,
   getAppliedMigrationIdsFromHistory,
   groupOperationsByMigrationId,
 } from "./migration-history.ts";
@@ -560,21 +559,6 @@ export async function getMultiCollectionMigrations(
     },
     { session },
   )) as MultiCollectionMigrations | null;
-}
-
-/**
- * Calculates the current state of a migration for a multi-collection instance
- *
- * Uses the generic event sourcing logic from migration-history.ts
- *
- * @param operations - Array of operations for a migration
- * @returns Current status ('pending', 'applied', 'failed', 'reverted')
- */
-export function calculateMultiModelMigrationState(
-  operations: MultiModelMigrationOperation[],
-): "pending" | "applied" | "failed" | "reverted" {
-  // MultiModelMigrationOperation already matches BaseMigrationOperation interface
-  return calculateMigrationStateFromHistory(operations);
 }
 
 /**
