@@ -281,6 +281,41 @@ test("mirror: a copy next to a scoped source follows the scope of its own docume
   assertNotEquals(fakeEmails[0], fakeEmails[1]);
 });
 
+test("mirror: under a case-sensitive unique index a copy of a case variant follows its own source, not the first variant's", () => {
+  const schemas = {
+    collections: {
+      "+users": {
+        _id: personId("user"),
+        email: withIndex(
+          personal(v.pipe(v.string(), v.email()), { role: "direct" }),
+          { unique: true },
+        ),
+      },
+      mails: { _id: v.string(), to: mirrorOf(v.string(), "user.email") },
+    },
+  } as never;
+  const emails = ["Bob@acme.fr", "bob@acme.fr"];
+  for (const mailFirst of [false, true]) {
+    const transformer = createPrivacyTransformer({
+      plan: buildPrivacyPlan({ schemas }),
+      schemas,
+      secret: "s3cret",
+    });
+    const copy = (to: string) =>
+      transformer.transform("collections/mails/", { _id: to, to }).doc.to;
+    const early = mailFirst ? emails.map(copy) : [];
+    const fakes = emails.map(
+      (email, i) =>
+        transformer.transform(TARGET, {
+          _id: `user:01j5zk3v8n2q4x6y8z0b1c3d6${i}`,
+          email,
+        }).doc.email,
+    );
+    assertNotEquals(fakes[0], fakes[1]);
+    assertEquals(mailFirst ? early : emails.map(copy), fakes);
+  }
+});
+
 test("dates: date-only strings follow the time shift and collapse to the first of the month when quasi-identifying", () => {
   const { doc, notes } = transformOne(
     {
@@ -378,6 +413,41 @@ test("collisions: an exhausted output space is reported instead of looping", () 
       .notes.map((n) => n.kind),
   );
   assert(kinds.includes("collision"));
+});
+
+test("collisions: under an accent-insensitive unique index, two people never get fakes the index sees as one", () => {
+  const schemas = {
+    collections: {
+      "+users": {
+        _id: personId("user"),
+        firstName: withIndex(
+          personal(v.picklist(["Élise", "elise", "Marc"]), { role: "direct" }),
+          { unique: true, collation: { locale: "fr", strength: 1 } },
+        ),
+      },
+    },
+  } as never;
+  const plan = buildPrivacyPlan({ schemas });
+  const asTheIndexSees = (value: unknown) =>
+    String(value).toLowerCase().normalize("NFD").replace(/\p{M}/gu, "");
+  for (let run = 0; run < 24; run++) {
+    const transformer = createPrivacyTransformer({
+      plan,
+      schemas,
+      secret: `s3cret-${run}`,
+    });
+    const [first, second] = ["Anne", "Bruno"].map((firstName, i) =>
+      transformer.transform(TARGET, {
+        _id: `user:01j5zk3v8n2q4x6y8z0b1c3d${String(i).padStart(2, "0")}`,
+        firstName,
+      }),
+    );
+    assertNotEquals(
+      asTheIndexSees(first.doc.firstName),
+      asTheIndexSees(second.doc.firstName),
+      `run ${run}: ${String(first.doc.firstName)} and ${String(second.doc.firstName)} are one key for the index`,
+    );
+  }
 });
 
 test("dates: zone-less and offset timestamps keep their shape under the shift", () => {
@@ -527,6 +597,31 @@ test("walk: rest keys and tuple rest items are walked under the * path the plan 
     JSON.stringify(notes),
   );
   assert(!JSON.stringify(doc).includes("Ornans"));
+});
+
+test("shift: the default shift moves whole days, so a date and a timestamp of one day stay on one day", () => {
+  const schemas = {
+    collections: {
+      "+users": {
+        _id: personId("user"),
+        day: v.pipe(v.string(), v.isoDate()),
+        at: v.pipe(v.string(), v.isoTimestamp()),
+      },
+    },
+  } as never;
+  const plan = buildPrivacyPlan({ schemas, posture: "strict" });
+  for (const secret of ["s3cret", "another", "a third"]) {
+    const { doc } = createPrivacyTransformer({
+      plan,
+      schemas,
+      secret,
+    }).transform(TARGET, {
+      _id: USER_ID,
+      day: "2026-03-10",
+      at: "2026-03-10T23:59:59.999Z",
+    });
+    assertEquals(String(doc.at).slice(0, 10), doc.day, secret);
+  }
 });
 
 test("shift: the transformer exposes its effective shift and remaps ids with it", () => {

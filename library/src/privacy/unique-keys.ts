@@ -21,6 +21,7 @@ export interface UniqueMembership {
   readonly unique: boolean;
   readonly composite: boolean;
   readonly caseInsensitive: boolean;
+  readonly accentInsensitive: boolean;
 }
 
 export interface UniqueTarget {
@@ -37,6 +38,7 @@ const NOT_UNIQUE: UniqueMembership = {
   unique: false,
   composite: false,
   caseInsensitive: false,
+  accentInsensitive: false,
 };
 
 function strengthOf(
@@ -139,6 +141,7 @@ export function uniqueMembership(
     unique: true,
     composite: containing.some((key) => key.paths.length > 1),
     caseInsensitive: containing.some((key) => key.caseInsensitive),
+    accentInsensitive: containing.some((key) => key.accentInsensitive === true),
   };
 }
 
@@ -251,15 +254,22 @@ export type UniqueEntries =
 
 const COMBINING_MARKS = /\p{M}/gu;
 
+export function foldInsensitive(
+  value: string,
+  accentInsensitive: boolean,
+): string {
+  const lowered = value.toLowerCase();
+  return accentInsensitive
+    ? lowered.normalize("NFD").replace(COMBINING_MARKS, "")
+    : lowered;
+}
+
 function foldValue(value: unknown, key: UniqueKey): string {
   if (value === undefined || value === null) return "null";
   if (value instanceof Date) return JSON.stringify(value.toISOString());
   if (typeof value === "string" && key.caseInsensitive) {
-    const lowered = value.toLowerCase();
     return JSON.stringify(
-      key.accentInsensitive
-        ? lowered.normalize("NFD").replace(COMBINING_MARKS, "")
-        : lowered,
+      foldInsensitive(value, key.accentInsensitive === true),
     );
   }
   return JSON.stringify(value) ?? String(value);

@@ -85,7 +85,10 @@ if (jsr.version !== manifest.version) {
   );
 }
 
-for (const [name, version] of Object.entries(manifest.dependencies ?? {})) {
+for (const [name, version] of Object.entries({
+  ...manifest.dependencies,
+  ...manifest.peerDependencies,
+})) {
   const mapped = jsr.imports?.[name];
   if (typeof mapped !== "string" || !mapped.startsWith("npm:")) continue;
   if (mapped !== `npm:${name}@${String(version)}`) {
@@ -159,8 +162,8 @@ const studioChecks: Array<[string, unknown, unknown]> = [
   ],
   [
     "studio mongodb driver",
-    studio.dependencies?.mongodb,
-    core.dependencies?.mongodb,
+    studio.peerDependencies?.mongodb,
+    core.peerDependencies?.mongodb,
   ],
 ];
 for (const [label, actual, expected] of studioChecks) {

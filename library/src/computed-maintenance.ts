@@ -407,7 +407,7 @@ async function recomputeAffected(
   const late = new Set<string>();
   const marked = new Set<ComputedField>();
   for (const [field, scopes] of affected.wholeEntries()) {
-    marked.add(field);
+    if (!field.scoped || scopes.has(undefined)) marked.add(field);
     for (const scope of scopes.has(undefined) ? [undefined] : scopes) {
       await markWhole(
         db,
@@ -568,11 +568,24 @@ function scopeOf(filter: Filter<Document>): string | undefined {
   return typeof scope === "string" ? scope : undefined;
 }
 
+function markedScope(
+  filter: Filter<Document>,
+  operation: { readonly update?: UpdateShape; readonly replaces: boolean },
+): string | undefined {
+  if (operation.replaces) return undefined;
+  if (operation.update === undefined) return scopeOf(filter);
+  const touched = touchedPaths(operation.update);
+  return touched !== "all" && !touched.some((path) => overlaps(path, "_scope"))
+    ? scopeOf(filter)
+    : undefined;
+}
+
 async function readTargets(
   context: WriteContext,
   filter: Filter<Document>,
   fields: readonly ComputedField[],
   affected: Affected,
+  scope: string | undefined,
 ): Promise<Document[]> {
   const limit = context.plan.registration.inlineLimit;
   const found = await primaryCollection(context.db, context.name)
@@ -583,7 +596,7 @@ async function readTargets(
     })
     .toArray();
   if (found.length > limit) {
-    affected.whole(fields, scopeOf(filter));
+    affected.whole(fields, scope);
     return [];
   }
   return found;
@@ -698,6 +711,7 @@ async function maintainedCall(
         filter,
         [...fields, ...farFields],
         affected,
+        markedScope(filter, { update: args[1] as UpdateShape, replaces }),
       );
       let upsertedId: unknown;
       let result: unknown;
@@ -767,6 +781,7 @@ async function maintainedCall(
         args[0] as Filter<Document>,
         [...plan.near, ...plan.far],
         affected,
+        scopeOf(args[0] as Filter<Document>),
       );
       const result = await original(...callArgs);
       const remaining = new Set(
@@ -809,6 +824,7 @@ async function maintainedCall(
             operation.filter,
             [...fields, ...farFields],
             affected,
+            markedScope(operation.filter, operation),
           )),
         );
       }

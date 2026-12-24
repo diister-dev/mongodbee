@@ -8,7 +8,7 @@
  * @module
  */
 
-import type { Collection } from "mongodb";
+import { type Collection, ObjectId } from "mongodb";
 import type { Db } from "../mongodb.ts";
 import { getCurrentVersion } from "./utils/package-info.ts";
 import { calculateMigrationStateFromHistory } from "./migration-history.ts";
@@ -110,11 +110,10 @@ export async function recordOperation(
   const collection = getMigrationOperationsCollection(db);
   const mongodbeeVersion = getCurrentVersion();
 
-  const record: MigrationOperation = {
+  const record: Omit<MigrationOperation, "executedAt"> = {
     migrationId,
     migrationName,
     operation,
-    executedAt: new Date(),
     duration,
     error,
     status: error ? "failure" : "success",
@@ -122,8 +121,19 @@ export async function recordOperation(
     ...(options?.adopted ? { adopted: true } : {}),
     ...(options?.steps ? { steps: [...options.steps] } : {}),
   };
+  const literals = Object.fromEntries(
+    Object.entries(record)
+      .filter(([, value]) => value !== undefined)
+      .map(([field, value]) => [field, { $literal: value }]),
+  );
 
-  await collection.insertOne(record as any);
+  // executedAt orders the history that rollback reads, so it comes from the
+  // one clock every writer shares, the server's, never the caller's machine.
+  await collection.updateOne(
+    { _id: new ObjectId() },
+    [{ $set: { ...literals, executedAt: "$$NOW" } }],
+    { upsert: true },
+  );
 }
 
 /**
@@ -141,7 +151,7 @@ export async function getMigrationHistory(
 
   return await collection
     .find({ migrationId })
-    .sort({ executedAt: 1 })
+    .sort({ executedAt: 1, _id: 1 })
     .toArray();
 }
 
@@ -160,7 +170,7 @@ export async function getLastOperation(
 
   const results = await collection
     .find({ migrationId })
-    .sort({ executedAt: -1 })
+    .sort({ executedAt: -1, _id: -1 })
     .limit(1)
     .toArray();
 
@@ -176,7 +186,7 @@ export async function getLastOperation(
 export async function getAllOperations(db: Db): Promise<MigrationOperation[]> {
   const collection = getMigrationOperationsCollection(db);
 
-  return await collection.find({}).sort({ executedAt: 1 }).toArray();
+  return await collection.find({}).sort({ executedAt: 1, _id: 1 }).toArray();
 }
 
 /**

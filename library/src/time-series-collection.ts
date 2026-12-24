@@ -25,6 +25,7 @@ import {
 import { isSchemaManaged } from "./runtime-config.ts";
 import { sanitizeForMongoDB } from "./sanitizer.ts";
 import { ambientSessionCollection, getSessionContext } from "./session.ts";
+import { refuseServerJavaScript } from "./server-javascript.ts";
 import {
   createOperationTracer,
   filterKeys,
@@ -71,6 +72,8 @@ export type TimeSeriesRuntimeOptions = {
   schemaManagement?: "auto" | "managed" | "inherit";
   /** Opt-in OpenTelemetry tracing for this collection's operations. */
   telemetry?: TelemetryOptions;
+  /** Forward `$where`, `$function` and `$accumulator`, refused by default with a `ServerJavaScriptError`. */
+  allowServerJavaScript?: boolean;
 };
 
 type Simplify<T> = { [K in keyof T]: T[K] } & {};
@@ -317,10 +320,9 @@ export async function timeSeriesCollection<
     : undefined;
 
   const sessionContext = getSessionContext(db.client);
-  const collection = readingCollection<m.Document, typeof opts>(
-    db,
-    collectionName,
-    opts,
+  const collection = refuseServerJavaScript(
+    readingCollection<m.Document, typeof opts>(db, collectionName, opts),
+    opts.allowServerJavaScript,
   );
 
   const shouldAutoApply =

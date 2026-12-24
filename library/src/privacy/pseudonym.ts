@@ -103,5 +103,5 @@ export function defaultTimeShiftMs(secret: PrivacySecret): number {
   const digest = hmacBytes(secret, "shift");
   const view = new DataView(digest.buffer, digest.byteOffset);
   const days = 30 + (view.getUint32(0) % 336);
-  return -(days * 86_400_000 + (view.getUint32(4) % 86_400_000));
+  return -days * 86_400_000;
 }

@@ -34,6 +34,7 @@ import { unwrapSchema } from "./schema-shape.ts";
 import {
   indexPath,
   sourceOfTarget,
+  foldInsensitive,
   uniqueKeysOfTarget,
   uniqueMembership,
 } from "./unique-keys.ts";
@@ -257,6 +258,7 @@ export function schemaAtPath(fields: SchemaContent, path: string): unknown {
 interface UniqueKind {
   readonly exact: boolean;
   readonly global: boolean;
+  readonly accents: boolean;
 }
 
 type UniqueMode = false | UniqueKind;
@@ -399,6 +401,7 @@ export function createPrivacyTransformer(
     const at = indexPath(path);
     return {
       exact: !membership.caseInsensitive,
+      accents: membership.accentInsensitive,
       global: keys.some((key) => key.global && key.paths.includes(at)),
     };
   };
@@ -419,7 +422,11 @@ export function createPrivacyTransformer(
       ? b
       : b === false
         ? a
-        : { exact: a.exact || b.exact, global: a.global || b.global };
+        : {
+            exact: a.exact || b.exact,
+            global: a.global || b.global,
+            accents: a.accents || b.accents,
+          };
 
   const spaceModes = new Map<string, UniqueMode>();
 
@@ -431,13 +438,20 @@ export function createPrivacyTransformer(
       for (const path of target.paths) {
         if (path.space === space && path.mirrorOf === undefined) {
           const local = uniqueModeOf(target, path.path);
-          if (local)
-            mode = strongest(mode, { exact: local.exact, global: true });
+          if (local) mode = strongest(mode, { ...local, global: true });
         }
       }
     }
     spaceModes.set(space, mode);
     return mode;
+  };
+
+  const mirrorUnique = (source: MirrorSource): UniqueMode => {
+    const mode =
+      source.cls.space === undefined
+        ? source.unique
+        : strongest(source.unique, spaceUniqueMode(source.cls.space));
+    return mode && { ...mode, global: mode.global || !source.scoped };
   };
 
   const spaceSchemas = new Map<string, unknown>();
@@ -471,12 +485,29 @@ export function createPrivacyTransformer(
     [...plan.targets.values()].map((t) => t.space).filter((s) => s !== ""),
   );
 
+  const knownSpaces: ReadonlySet<string> = new Set([
+    ...mintedSpaces,
+    ...[...plan.targets.values()].flatMap((t) =>
+      t.paths.flatMap((p) => p.spaces),
+    ),
+    ...Object.values(schemas.scopedMultiCollections ?? {}).map((c) =>
+      extractIdPrefix(c.scope),
+    ),
+  ]);
+
+  const remapKnown = (id: string): string => {
+    const prefix = ID_SHAPE.exec(id)?.[1];
+    return prefix !== undefined && knownSpaces.has(prefix)
+      ? remapId(secret, id, shift)
+      : remapUid(secret, id, shift);
+  };
+
   const assigned = new Map<string, unknown>();
   const owners = new Map<string, Map<string, string>>();
 
-  const foldFake = (value: unknown): string =>
+  const foldFake = (value: unknown, accents: boolean): string =>
     typeof value === "string"
-      ? value.toLowerCase()
+      ? foldInsensitive(value, accents)
       : (JSON.stringify(value) ?? String(value));
 
   const pathIndexes = new Map<string, Map<string, PrivacyPath>>();
@@ -600,9 +631,10 @@ export function createPrivacyTransformer(
         );
         produced = generate(schema, seed, path, key);
         if (produced === DROP) return DROP;
-        const holder = taken.get(foldFake(produced));
+        const folded = foldFake(produced, unique.accents);
+        const holder = taken.get(folded);
         if (holder === undefined || holder === identity) {
-          taken.set(foldFake(produced), identity);
+          taken.set(folded, identity);
           assigned.set(identity, produced);
           return produced;
         }
@@ -740,7 +772,7 @@ export function createPrivacyTransformer(
       schema: unknown,
     ): unknown => {
       if (looksLikeId(leaf.value, cls.spaces)) {
-        return remapId(secret, leaf.value, shift);
+        return remapKnown(leaf.value);
       }
       if (isObjectId(leaf.value)) {
         return remapObjectId(secret, leaf.value, shift);
@@ -951,7 +983,7 @@ export function createPrivacyTransformer(
               source.path,
               leaf,
               source.schema,
-              false,
+              cls.normalize === undefined ? mirrorUnique(source) : false,
               source.path.split(".").pop(),
               source.scoped ? scope : "",
             );
@@ -1044,7 +1076,7 @@ export function createPrivacyTransformer(
       const keyPrefix = ID_SHAPE.exec(key)?.[1];
       const mintedKey = keyPrefix !== undefined && mintedSpaces.has(keyPrefix);
       if ((idKey || mintedKey) && looksLikeId(key)) {
-        return remapId(secret, key, shift);
+        return remapKnown(key);
       }
       const day = mapTemporal(key, (wall) => wall + shift);
       if (day !== undefined) return day;
@@ -1068,7 +1100,7 @@ export function createPrivacyTransformer(
       const mapped = produce(
         `key|${targetKey}|${path}`,
         `key|${targetKey}|${path}|${key}`,
-        { exact: true, global: true },
+        { exact: true, global: true, accents: false },
         schema ?? v.string(),
         path,
         "key",
@@ -1092,7 +1124,7 @@ export function createPrivacyTransformer(
               ? fields[path]
               : undefined;
         const pinned = pinSchema !== undefined && keyIsVocabulary(pinSchema);
-        return pinned ? value : remapId(secret, value, shift);
+        return pinned ? value : remapKnown(value);
       }
       if (isObjectId(value)) return remapObjectId(secret, value, shift);
       if (typeof value === "number" && plan.posture === "strict") {

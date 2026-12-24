@@ -21,6 +21,7 @@ import {
 import { EventEmitter } from "./events.ts";
 import { watchEvent } from "./change-stream.ts";
 import { ambientSessionCollection, getSessionContext } from "./session.ts";
+import { refuseServerJavaScript } from "./server-javascript.ts";
 import {
   type DriverCollectionOptions,
   type ReadOptions,
@@ -150,6 +151,8 @@ type CollectionOptions = {
   schemaManagement?: "auto" | "managed" | "inherit";
   /** Opt-in OpenTelemetry tracing for this collection's operations. */
   telemetry?: TelemetryOptions;
+  /** Forward `$where`, `$function` and `$accumulator`, refused by default with a `ServerJavaScriptError`. */
+  allowServerJavaScript?: boolean;
 };
 
 type WithId<T> = T extends { _id: unknown }
@@ -734,17 +737,23 @@ export async function collection<
     }
   }
 
-  const collection = maintainedCollection(
-    db,
-    readingCollection<TInput, typeof opts>(db, collectionName, opts),
-    collectionName,
-    COMPUTED_ROOT in collectionSchema,
+  const collection = refuseServerJavaScript(
+    maintainedCollection(
+      db,
+      readingCollection<TInput, typeof opts>(db, collectionName, opts),
+      collectionName,
+      COMPUTED_ROOT in collectionSchema,
+    ),
+    opts.allowServerJavaScript,
   );
-  const documents = maintainedCollection(
-    db,
-    readingCollection<StoredDocument, typeof opts>(db, collectionName, opts),
-    collectionName,
-    COMPUTED_ROOT in collectionSchema,
+  const documents = refuseServerJavaScript(
+    maintainedCollection(
+      db,
+      readingCollection<StoredDocument, typeof opts>(db, collectionName, opts),
+      collectionName,
+      COMPUTED_ROOT in collectionSchema,
+    ),
+    opts.allowServerJavaScript,
   );
   await init();
 
@@ -1996,7 +2005,10 @@ export async function collection<
     },
 
     // Index operations
-    createIndex(indexSpec, options?) {
+    createIndex(
+      indexSpec: m.IndexSpecification,
+      options?: m.CreateIndexesOptions,
+    ) {
       const session = sessionContext.getSession();
       return collection.createIndex(indexSpec, { session, ...options });
     },

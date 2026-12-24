@@ -210,6 +210,14 @@ async function claim(db: Db, leaseMs: number): Promise<ComputedMark | null> {
   );
 }
 
+function stillClaimed(mark: ComputedMark): Filter<ComputedMark> {
+  return {
+    _id: mark._id,
+    generation: mark.generation,
+    claimedUntil: mark.claimedUntil,
+  };
+}
+
 async function release(db: Db, mark: ComputedMark): Promise<void> {
   await pending(db).updateOne(
     { _id: mark._id },
@@ -260,10 +268,9 @@ async function drainSubject(
             : await readSubjectsById(db, field, [mark.subject], session);
         await recomputeSubjects(db, [field], subjects, session);
         await afterRecompute?.(mark);
-        const removed = await pending(db).deleteOne(
-          { _id: mark._id, generation: mark.generation },
-          { session },
-        );
+        const removed = await pending(db).deleteOne(stillClaimed(mark), {
+          session,
+        });
         return removed.deletedCount === 1;
       }),
     TRANSACTION_REPLAY,
@@ -318,10 +325,7 @@ export async function drainComputedPending(
     if (!mark) break;
     const field = fieldOf(options.topology, mark.field);
     if (!field) {
-      await pending(db).deleteOne({
-        _id: mark._id,
-        generation: mark.generation,
-      });
+      await pending(db).deleteOne(stillClaimed(mark));
       drained++;
       continue;
     }
@@ -333,12 +337,7 @@ export async function drainComputedPending(
         await drainFar(db, field, mark, options.batchSize ?? 100);
         await options.afterRecompute?.(mark);
         done =
-          (
-            await pending(db).deleteOne({
-              _id: mark._id,
-              generation: mark.generation,
-            })
-          ).deletedCount === 1;
+          (await pending(db).deleteOne(stillClaimed(mark))).deletedCount === 1;
       } else {
         await applyComputed(db, options.topology, {
           subject: field.subject,
@@ -348,12 +347,7 @@ export async function drainComputedPending(
         });
         await options.afterRecompute?.(mark);
         done =
-          (
-            await pending(db).deleteOne({
-              _id: mark._id,
-              generation: mark.generation,
-            })
-          ).deletedCount === 1;
+          (await pending(db).deleteOne(stillClaimed(mark))).deletedCount === 1;
       }
     } catch (error) {
       await release(db, mark);

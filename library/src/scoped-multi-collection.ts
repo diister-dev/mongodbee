@@ -33,6 +33,7 @@ import {
   refuseProjection,
 } from "./typed-reads.ts";
 import { ambientSessionCollection, getSessionContext } from "./session.ts";
+import { refuseServerJavaScript } from "./server-javascript.ts";
 import { COMPUTED_ROOT } from "./computed-guard.ts";
 import { maintainedCollection } from "./computed-maintenance.ts";
 import {
@@ -159,6 +160,8 @@ export type ScopedMultiCollectionConfig<
   readPreference?: ReadPreferenceInput;
   /** Read concern of this collection's reads outside a transaction. */
   readConcern?: m.ReadConcernLike;
+  /** Forward `$where`, `$function` and `$accumulator`, refused by default with a `ServerJavaScriptError`. */
+  allowServerJavaScript?: boolean;
 };
 
 // -------- Per-type schema augmentation -----------------------------------
@@ -851,18 +854,21 @@ export async function scopedMultiCollection<S extends AnySchema>(
       .map(([name]) => name),
   );
 
-  const collection = maintainedCollection(
-    db,
-    readingCollection<StoredDocument, DriverCollectionOptions>(
+  const collection = refuseServerJavaScript(
+    maintainedCollection(
       db,
+      readingCollection<StoredDocument, DriverCollectionOptions>(
+        db,
+        collectionName,
+        {
+          readPreference: config.readPreference,
+          readConcern: config.readConcern,
+        },
+      ),
       collectionName,
-      {
-        readPreference: config.readPreference,
-        readConcern: config.readConcern,
-      },
+      Object.values(types).some((fields) => COMPUTED_ROOT in fields),
     ),
-    collectionName,
-    Object.values(types).some((fields) => COMPUTED_ROOT in fields),
+    config.allowServerJavaScript,
   );
   const sessionContext = getSessionContext(db.client);
 
@@ -1189,7 +1195,7 @@ export async function scopedMultiCollection<S extends AnySchema>(
           const session = sessionContext.getSession();
           const raw = await findOneThrough(
             collection,
-            { _id: id, _type: typeName, _scope: scopeId },
+            { _id: toStringId(id), _type: typeName, _scope: scopeId },
             undefined,
             { session },
           );
@@ -1469,7 +1475,7 @@ export async function scopedMultiCollection<S extends AnySchema>(
           const session = sessionContext.getSession();
           const result = await collection.deleteOne(
             {
-              _id: id,
+              _id: toStringId(id),
               _type: typeName,
               _scope: scopeId,
             },
@@ -1570,7 +1576,7 @@ export async function scopedMultiCollection<S extends AnySchema>(
               const session = sessionContext.getSession();
               const result = await collection.updateOne(
                 {
-                  _id: id,
+                  _id: toStringId(id),
                   _type: typeName,
                   _scope: scopeId,
                 },
@@ -1867,7 +1873,11 @@ export async function scopedMultiCollection<S extends AnySchema>(
               .aggregate(
                 [
                   {
-                    $match: { _id: anchorId, _scope: scopeId, _type: typeName },
+                    $match: {
+                      _id: toStringId(anchorId),
+                      _scope: scopeId,
+                      _type: typeName,
+                    },
                   },
                   ...sortStages,
                   { $limit: 1 },
@@ -1880,7 +1890,7 @@ export async function scopedMultiCollection<S extends AnySchema>(
             // sortPipeline excluded it) is a different caller bug than a
             // stale/cross-scope id.
             const exists = await collection.findOne(
-              { _id: anchorId, _scope: scopeId, _type: typeName },
+              { _id: toStringId(anchorId), _scope: scopeId, _type: typeName },
               { session },
             );
             if (exists) {
@@ -1909,7 +1919,7 @@ export async function scopedMultiCollection<S extends AnySchema>(
             direction: "after" | "before",
           ): Promise<Record<string, unknown>[] | null> => {
             const anchor = await collection.findOne(
-              { _id: anchorId, _scope: scopeId, _type: typeName },
+              { _id: toStringId(anchorId), _scope: scopeId, _type: typeName },
               { session },
             );
             if (!anchor) return null;

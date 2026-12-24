@@ -10,6 +10,7 @@ import { withDatabase } from "./+shared.ts";
 import { scopedMultiCollection } from "../src/scoped-multi-collection.ts";
 import * as v from "../src/schema.ts";
 import { refId } from "../src/ids.ts";
+import { partial } from "../src/sanitizer.ts";
 
 const EXPO_A = "exposition:expoaaaaa01";
 const EXPO_B = "exposition:expobbbbb02";
@@ -44,6 +45,25 @@ test("updateOne: rejects a payload carrying _scope (scope-hop) — nothing is wr
     const raw = await db.collection("catalog").findOne({ _id: id as never });
     assertEquals(raw?._scope, EXPO_A);
     assertEquals((raw as unknown as { title: string }).title, "orig");
+  });
+});
+
+test("updateOne: an empty key wrapping partial() cannot smuggle _scope — nothing is written", async () => {
+  await withDatabase("smc2-reserved-update-empty-key", async (db) => {
+    const catalog = await makeCatalog(db);
+    const expo = catalog.scope(EXPO_A);
+    const id = await expo.insertOne("artwork", { title: "orig", year: 1 });
+
+    await assertRejects(
+      () =>
+        expo.updateOne("artwork", id, {
+          "": partial({ _scope: EXPO_B }),
+        } as any),
+      Error,
+    );
+
+    const raw = await db.collection("catalog").findOne({ _id: id as never });
+    assertEquals(raw?._scope, EXPO_A);
   });
 });
 

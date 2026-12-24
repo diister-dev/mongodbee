@@ -192,7 +192,7 @@ export async function appliedMigrationSteps(
 async function latestAppliedRecord(db: Db, migrationId: string) {
   const [latest] = await getMigrationOperationsCollection(db)
     .find({ migrationId, status: "success" })
-    .sort({ executedAt: -1 })
+    .sort({ executedAt: -1, _id: -1 })
     .limit(1)
     .toArray();
   return latest?.operation === "applied" ? latest : undefined;

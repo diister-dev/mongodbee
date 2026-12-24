@@ -29,6 +29,7 @@ import {
   upsertInsertFields,
 } from "./guarded-write.ts";
 import { ambientSessionCollection, getSessionContext } from "./session.ts";
+import { refuseServerJavaScript } from "./server-javascript.ts";
 import { COMPUTED_ROOT } from "./computed-guard.ts";
 import { maintainedCollection } from "./computed-maintenance.ts";
 import {
@@ -119,6 +120,8 @@ type CollectionOptions = {
   schemaManagement?: "auto" | "managed" | "inherit";
   /** Opt-in OpenTelemetry tracing for this collection's operations. */
   telemetry?: TelemetryOptions;
+  /** Forward `$where`, `$function` and `$accumulator`, refused by default with a `ServerJavaScriptError`. */
+  allowServerJavaScript?: boolean;
 };
 
 // Mirrors the runtime `{ _id: dbId(key), ...fields }`: an element's own `_id`
@@ -986,11 +989,14 @@ export async function multiCollection<const T extends MultiCollectionSchema>(
     log.debug(`init(${collectionName}): end`);
   }
 
-  const collection = maintainedCollection(
-    db,
-    readingCollection<StoredDocument, typeof opts>(db, collectionName, opts),
-    collectionName,
-    Object.values(collectionSchema).some((fields) => COMPUTED_ROOT in fields),
+  const collection = refuseServerJavaScript(
+    maintainedCollection(
+      db,
+      readingCollection<StoredDocument, typeof opts>(db, collectionName, opts),
+      collectionName,
+      Object.values(collectionSchema).some((fields) => COMPUTED_ROOT in fields),
+    ),
+    opts.allowServerJavaScript,
   );
   await init();
 
@@ -1154,7 +1160,7 @@ export async function multiCollection<const T extends MultiCollectionSchema>(
         const session = sessionContext.getSession();
         const result = await findOneThrough(
           collection,
-          { $and: [{ _type: key as string }, { _id: id }] },
+          { $and: [{ _type: key as string }, { _id: toStringId(id) }] },
           options,
           readOpts(session, options),
         );
@@ -1429,7 +1435,7 @@ export async function multiCollection<const T extends MultiCollectionSchema>(
           direction: "after" | "before",
         ): Promise<Record<string, unknown>[] | null> => {
           const anchorDoc = await collection.findOne(
-            { _id: anchorId },
+            { _id: toStringId(anchorId) },
             readOptions,
           );
           if (!anchorDoc) return null;
@@ -1504,13 +1510,17 @@ export async function multiCollection<const T extends MultiCollectionSchema>(
         ): Promise<Record<string, unknown>> => {
           const rows = await collection
             .aggregate(
-              [{ $match: { _id: anchorId } }, ...sortStages, { $limit: 1 }],
+              [
+                { $match: { _id: toStringId(anchorId) } },
+                ...sortStages,
+                { $limit: 1 },
+              ],
               readOptions,
             )
             .toArray();
           if (rows[0]) return rows[0] as Record<string, unknown>;
           const exists = await collection.findOne(
-            { _id: anchorId },
+            { _id: toStringId(anchorId) },
             readOptions,
           );
           throw new Error(
@@ -2063,7 +2073,7 @@ export async function multiCollection<const T extends MultiCollectionSchema>(
             }
 
             const result = await collection.updateOne(
-              { _id: id, _type: key as string },
+              { _id: toStringId(id), _type: key as string },
               updateOps,
               {
                 session,

@@ -341,3 +341,29 @@ test("collection: a pipeline update passes as is", async (t) => {
     assertEquals((await accounts.findOne({ owner: "alice" }))?.balance, 11);
   });
 });
+
+test("collection and multiCollection: an upsert filter keyed __proto__ never pollutes Object.prototype", async (t) => {
+  await withDatabase(t.name, async (db) => {
+    const accounts = await collection(db, "accounts", accountFields);
+    const inbox = await multiCollection(db, "inbox", inboxModel);
+    const fromRequest = () =>
+      JSON.parse('{ "owner": "eve", "__proto__.polluted": "yes" }');
+    try {
+      await accounts.updateOne(
+        fromRequest(),
+        { $setOnInsert: { balance: 0, plan: "free" } },
+        { upsert: true },
+      );
+      await inbox.updateWhere(
+        "counter",
+        fromRequest(),
+        { seenUpTo: "a", muted: false },
+        { upsert: true },
+      );
+      assertEquals(({} as Record<string, unknown>).polluted, undefined);
+      assertEquals((await accounts.findOne({ owner: "eve" }))?.plan, "free");
+    } finally {
+      delete (Object.prototype as Record<string, unknown>).polluted;
+    }
+  });
+});

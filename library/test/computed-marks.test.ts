@@ -271,6 +271,55 @@ test("computed marks: a mark renewed while it is being drained is requeued, neve
   });
 });
 
+test("computed marks: a drainer past its lease never deletes the fresh mark a later write left under the same generation", async (t) => {
+  await withDatabase(t.name, async (db) => {
+    const { topology, expositions } = await open(db, 2);
+    const a = expositions.scope(EXPO_A);
+    const participant = await a.insertOne("participant", { name: "Ada" });
+    const addThree = () =>
+      a.insertMany(
+        "org_membership",
+        [0, 1, 2].map(() => ({
+          participantId: participant,
+          organizationId: ORGANIZATION,
+          status: "active" as const,
+        })),
+      );
+    await addThree();
+    await a.deleteMany("org_membership", {});
+
+    let overtaken = false;
+    await drainComputedPending(db, {
+      topology,
+      limit: 1,
+      leaseMs: 1,
+      afterRecompute: async () => {
+        if (overtaken) return;
+        overtaken = true;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        await drainComputedPending(db, { topology });
+        assertEquals(await marks(db), [], "another drainer took it over");
+        await addThree();
+        await a.deleteMany("org_membership", {});
+        assertEquals(
+          (await marks(db)).map((mark) => mark.generation),
+          [1],
+          "a fresh mark starts again at generation 1",
+        );
+      },
+    });
+
+    assertEquals(
+      (await marks(db)).length,
+      1,
+      "the mark of the write the late drainer never read survives it",
+    );
+    await drainComputedPending(db, { topology });
+    assertEquals((await stored(db, participant))?.activeCount, 0);
+    assertEquals((await checkComputed(db, topology)).drifts, []);
+  });
+});
+
 test("computed marks: concurrent drainers and concurrent past-limit writers converge to the truth with no mark left", async (t) => {
   await withDatabase(t.name, async (db) => {
     const { topology, expositions } = await open(db, 2);
@@ -318,6 +367,90 @@ test("computed marks: concurrent drainers and concurrent past-limit writers conv
     await drainComputedPending(db, { topology });
 
     assertEquals((await pendingComputed(db)).count, 0);
+    assertEquals((await checkComputed(db, topology)).drifts, []);
+  });
+});
+
+test("computed marks: a bulkWrite past the limit in one scope still recomputes inline what it changes in another scope", async (t) => {
+  await withDatabase(t.name, async (db) => {
+    const { topology, expositions } = await open(db, 2);
+    const a = expositions.scope(EXPO_A);
+    const b = expositions.scope(EXPO_B);
+    const inA = await a.insertOne("participant", { name: "Ada" });
+    const inB = await b.insertOne("participant", { name: "Bob" });
+    await a.insertMany(
+      "org_membership",
+      [0, 1, 2].map(() => ({
+        participantId: inA,
+        organizationId: ORGANIZATION,
+        status: "active" as const,
+      })),
+    );
+    const membershipInB = await b.insertOne("org_membership", {
+      participantId: inB,
+      organizationId: ORGANIZATION,
+      status: "active",
+    });
+    assertEquals((await stored(db, inB))?.activeCount, 1);
+
+    await expositions.collection.bulkWrite([
+      {
+        updateMany: {
+          filter: { _scope: EXPO_A, _type: "org_membership" },
+          update: { $set: { status: "removed" } },
+        },
+      },
+      {
+        updateOne: {
+          filter: { _id: membershipInB },
+          update: { $set: { status: "removed" } },
+        },
+      },
+    ]);
+
+    assertEquals(
+      (await marks(db)).map((mark) => mark._id),
+      [`participant.activeCount|whole|${EXPO_A}`],
+    );
+    assertEquals(
+      (await stored(db, inB))?.activeCount,
+      0,
+      "the scope the mark does not cover is recomputed inline",
+    );
+    await drainComputedPending(db, { topology });
+    assertEquals((await checkComputed(db, topology)).drifts, []);
+  });
+});
+
+test("computed marks: an update past the limit that moves documents to another scope marks every scope", async (t) => {
+  await withDatabase(t.name, async (db) => {
+    const { topology, expositions } = await open(db, 2);
+    const a = expositions.scope(EXPO_A);
+    const inA = await a.insertOne("participant", { name: "Ada" });
+    const inB = await expositions
+      .scope(EXPO_B)
+      .insertOne("participant", { name: "Bob" });
+    await a.insertMany(
+      "org_membership",
+      [0, 1, 2].map(() => ({
+        participantId: inA,
+        organizationId: ORGANIZATION,
+        status: "active" as const,
+      })),
+    );
+
+    await expositions.collection.updateMany(
+      { _scope: EXPO_A, _type: "org_membership" },
+      { $set: { _scope: EXPO_B, participantId: inB } },
+    );
+
+    assertEquals(
+      (await marks(db)).map((mark) => mark._id),
+      ["participant.activeCount|whole|*"],
+    );
+    await drainComputedPending(db, { topology });
+    assertEquals((await stored(db, inA))?.activeCount, 0);
+    assertEquals((await stored(db, inB))?.activeCount, 3);
     assertEquals((await checkComputed(db, topology)).drifts, []);
   });
 });
