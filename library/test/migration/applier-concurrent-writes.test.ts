@@ -96,6 +96,61 @@ test("transform: a document written while its page is being transformed keeps th
   });
 });
 
+test("transform: only the documents it changes are written", async (t) => {
+  await withDatabase(t.name, async (db) => {
+    const prices = db.collection<Price>("prices");
+    await prices.insertMany([
+      { _id: "p:0", euros: 1 },
+      { _id: "p:1", cents: 100 },
+    ]);
+    const written: unknown[] = [];
+    const observed = withWriterBefore(
+      db,
+      "prices",
+      "bulkWrite",
+      async (_, operations) => {
+        written.push(
+          ...(operations as { updateOne: { filter: { _id: string } } }[]).map(
+            ({ updateOne }) => updateOne.filter._id,
+          ),
+        );
+      },
+    );
+    await applier(observed, 10).applyOperation({
+      ...CENTS_TO_EUROS,
+      up: (doc) =>
+        "cents" in doc ? { _id: doc._id, euros: Number(doc.cents) / 100 } : doc,
+    } as MigrationRule);
+    assertEquals(written, ["p:1"]);
+    assertEquals(await prices.find({}).sort({ _id: 1 }).toArray(), [
+      { _id: "p:0", euros: 1 },
+      { _id: "p:1", euros: 1 },
+    ]);
+  });
+});
+
+test("transform: a binary edited in place is written", async (t) => {
+  await withDatabase(t.name, async (db) => {
+    const files = db.collection<{ _id: string; hash: m.Binary }>("prices");
+    await files.insertOne({
+      _id: "f:1",
+      hash: new m.Binary(new Uint8Array([1, 2, 3])),
+    });
+    let runs = 0;
+    await applier(db, 10).applyOperation({
+      ...CENTS_TO_EUROS,
+      up: (doc) => {
+        runs++;
+        (doc.hash as m.Binary).buffer.fill(9);
+        return doc;
+      },
+    } as MigrationRule);
+    const stored = await files.findOne({ _id: "f:1" });
+    assertEquals([...(stored?.hash.buffer ?? [])], [9, 9, 9]);
+    assertEquals(runs, 1);
+  });
+});
+
 test("transform: a document that keeps changing does not stop the others from being transformed once", async (t) => {
   await withDatabase(t.name, async (db) => {
     const prices = db.collection<Price & { edits?: number }>("prices");

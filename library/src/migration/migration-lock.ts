@@ -465,17 +465,15 @@ class MigrationLease {
   }
 }
 
-/** Refuses, with an error, a command the server starts after `expiresAt`. */
-function sentBefore(expiresAt: Date): m.Document {
+/** `value`, or an error in a command the server starts after `expiresAt`. */
+function ifSentBefore(expiresAt: Date, value: unknown): m.Document {
   return {
-    $expr: {
-      $cond: [
-        { $lt: ["$$NOW", expiresAt] },
-        true,
-        // Read from the document, so that it is not computed beforehand.
-        { $toInt: { $concat: [FENCED, { $type: "$_id" }] } },
-      ],
-    },
+    $cond: [
+      { $lt: ["$$NOW", expiresAt] },
+      value,
+      // Read from the document, so that it is not computed beforehand.
+      { $toInt: { $concat: [FENCED, { $type: "$_id" }] } },
+    ],
   };
 }
 
@@ -524,7 +522,9 @@ type Options =
 
 const fenced = (filter: unknown, expiresAt: Date, options: Options) =>
   // MongoDB takes no $expr in the filter of an upsert.
-  options?.upsert ? filter : { $and: [filter ?? {}, sentBefore(expiresAt)] };
+  options?.upsert
+    ? filter
+    : { $and: [filter ?? {}, { $expr: ifSentBefore(expiresAt, true) }] };
 
 /** Where a write takes its options, for those whose first argument is a filter. */
 const FILTERED_WRITES: Readonly<Record<string, number>> = {
@@ -559,16 +559,30 @@ const DATABASE_WRITES: ReadonlySet<string> = new Set([
   "renameCollection",
 ]);
 
-type BulkOperation = Record<string, { filter?: unknown } & Options>;
+type BulkStatement = { filter?: unknown; update?: unknown } & Options;
+type BulkOperation = Record<string, BulkStatement>;
+
+function fencedStatement(
+  statement: BulkStatement,
+  expiresAt: Date,
+): BulkStatement {
+  // A pipeline can check by itself, which leaves the filter to the `_id`
+  // index alone: under a condition of ours, each statement is planned.
+  if (Array.isArray(statement.update)) {
+    const check = { $replaceWith: ifSentBefore(expiresAt, "$$ROOT") };
+    return { ...statement, update: [check, ...statement.update] };
+  }
+  return "filter" in statement
+    ? { ...statement, filter: fenced(statement.filter, expiresAt, statement) }
+    : statement;
+}
 
 function fencedBulk(operations: unknown, expiresAt: Date): unknown {
   return (operations as BulkOperation[]).map((operation) =>
     Object.fromEntries(
-      Object.entries(operation).map(([kind, body]) => [
+      Object.entries(operation).map(([kind, statement]) => [
         kind,
-        "filter" in body
-          ? { ...body, filter: fenced(body.filter, expiresAt, body) }
-          : body,
+        fencedStatement(statement, expiresAt),
       ]),
     ),
   );

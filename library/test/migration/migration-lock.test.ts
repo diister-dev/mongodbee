@@ -522,6 +522,15 @@ const LATE_WRITES: ((locked: Db) => Promise<unknown>)[] = [
           ordered: false,
         },
       ),
+  (locked) =>
+    locked.collection<Item>("items").bulkWrite([
+      {
+        updateOne: {
+          filter: { _id: "a" },
+          update: [{ $set: { n: { $add: ["$n", 1] } } }],
+        },
+      },
+    ]),
 ];
 
 test("migration lock: a write that reaches the server after its lease is refused, then sent again under a new one", async (t) => {
@@ -536,7 +545,7 @@ test("migration lock: a write that reaches the server after its lease is refused
         leaseMs: 600,
       });
     }
-    assertEquals(await items.find({}).toArray(), [{ _id: "a", n: 3 }]);
+    assertEquals(await items.find({}).toArray(), [{ _id: "a", n: 4 }]);
   });
 });
 

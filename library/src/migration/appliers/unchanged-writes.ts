@@ -147,6 +147,19 @@ function inBulks<T extends Sized>(items: readonly T[]): T[][] {
   return bulks;
 }
 
+/** `items` in order, each one written alone apart from the others. */
+function inRuns<T extends { readonly alone: boolean }>(
+  items: readonly T[],
+): T[][] {
+  const runs: T[][] = [];
+  for (const item of items) {
+    const run = runs.at(-1);
+    if (run === undefined || item.alone || run[0].alone) runs.push([item]);
+    else run.push(item);
+  }
+  return runs;
+}
+
 /** Runs `work` on every bulk, `lanes` at a time, and starts no other one once
  *  a bulk has failed; those already running are waited for. */
 async function runBulks<T, R>(
@@ -211,6 +224,8 @@ export interface UnchangedWrites {
 
 export function createUnchangedWrites(db: Db): UnchangedWrites {
   const collations = new Map<string, Promise<boolean>>();
+  /** Collections where a document took a unique value another one gives up. */
+  const handsOver = new Set<string>();
   /** Documents the guard refused though their bytes did not change: they hold
    *  a value that does not survive decoding (the retired `undefined` type). */
   const incomparable = new Set<string>();
@@ -240,13 +255,15 @@ export function createUnchangedWrites(db: Db): UnchangedWrites {
   }
 
   function snapshotOf(collection: Raw, bytes: Uint8Array): Snapshot {
-    const { _id } = exactly(bytes);
-    return {
-      id: _id,
-      key: keyOf(_id),
-      bytes,
-      document: m.BSON.deserialize(bytes, decodeOptions(collection, {})),
-    };
+    // From a copy: a decoded binary is a view, which a transform may edit.
+    const document = m.BSON.deserialize(
+      new Uint8Array(bytes),
+      decodeOptions(collection, {}),
+    );
+    // Text is the same whatever the options; a number has lost its type.
+    const { _id } =
+      typeof document._id === "string" ? document : exactly(bytes);
+    return { id: _id, key: keyOf(_id), bytes, document };
   }
 
   const pause = () =>
@@ -337,14 +354,7 @@ export function createUnchangedWrites(db: Db): UnchangedWrites {
     return page;
   }
 
-  /** Whether the order of the writes matters: a value one document gives up
-   *  may be the one the next takes. */
-  async function hasUniqueIndex(collection: Raw): Promise<boolean> {
-    const indexes = await collection.listIndexes().toArray();
-    return indexes.some(({ name, unique }) => unique && name !== "_id_");
-  }
-
-  type Guarded = Replacement & Sized;
+  type Guarded = Replacement & Sized & { readonly alone: boolean };
   type Refused = {
     readonly snapshot: Snapshot;
     readonly duplicate?: unknown;
@@ -415,50 +425,54 @@ export function createUnchangedWrites(db: Db): UnchangedWrites {
     replacements: readonly Replacement[],
   ): Promise<Snapshot[]> {
     const collated = await hasCollation(collection);
-    const sized = replacements.map(
-      (replacement): Guarded & { alone: boolean } => {
-        const { snapshot, document } = replacement;
-        const bytes =
-          snapshot.bytes.length + m.BSON.calculateObjectSize(document);
-        return {
-          ...replacement,
-          bytes,
-          alone:
-            collated ||
-            locked.has(snapshot.key) ||
-            incomparable.has(snapshot.key) ||
-            bytes > GUARDED_BYTES_LIMIT ||
-            needsReplaceOne(document),
-        };
-      },
-    );
-    const inOrder =
-      replacements.length > 1 && (await hasUniqueIndex(collection));
-    // In the order of the page, a document written alone ends the bulk before.
-    const bulks = inOrder
-      ? sized
-          .reduce<(typeof sized)[]>((runs, item) => {
-            const run = runs.at(-1);
-            if (run === undefined || item.alone || run[0].alone) {
-              runs.push([item]);
-            } else {
-              run.push(item);
-            }
-            return runs;
-          }, [])
-          .flatMap(inBulks)
-      : [
-          ...inBulks(sized.filter(({ alone }) => !alone)),
-          ...sized.filter(({ alone }) => alone).map((item) => [item]),
-        ];
-    const refused = await runBulks(
-      bulks,
-      inOrder ? 1 : PARALLEL_BULKS,
-      async (bulk) =>
+    const changes: Guarded[] = [];
+    for (const { snapshot, document } of replacements) {
+      const written = m.BSON.serialize(document, { ignoreUndefined: false });
+      const special = needsReplaceOne(document);
+      // Nothing to write. A document changed since it was read holds what it
+      // would if that change had come after this one.
+      if (!special && sameBytes(written, snapshot.bytes)) continue;
+      const bytes = snapshot.bytes.length + written.length;
+      changes.push({
+        snapshot,
+        document,
+        bytes,
+        alone:
+          special ||
+          collated ||
+          locked.has(snapshot.key) ||
+          incomparable.has(snapshot.key) ||
+          bytes > GUARDED_BYTES_LIMIT,
+      });
+    }
+    const write = (items: readonly Guarded[], lanes: number) =>
+      runBulks(inRuns(items).flatMap(inBulks), lanes, (bulk) =>
         bulk[0].alone
-          ? await replaceAlone(collection, bulk[0])
-          : await replaceGuarded(collection, bulk),
+          ? replaceAlone(collection, bulk[0])
+          : replaceGuarded(collection, bulk),
+      );
+    const { collectionName } = collection;
+    let refused = await write(
+      changes,
+      handsOver.has(collectionName) ? 1 : PARALLEL_BULKS,
     );
+    const duplicates = new Set(
+      refused.flatMap(({ snapshot, duplicate }) =>
+        duplicate ? [snapshot] : [],
+      ),
+    );
+    // The value may belong to a document of another bulk that gives it up:
+    // one after the other, in the order of the page, each finds it free.
+    if (duplicates.size > 0 && !handsOver.has(collectionName)) {
+      handsOver.add(collectionName);
+      refused = [
+        ...refused.filter(({ duplicate }) => !duplicate),
+        ...(await write(
+          changes.filter(({ snapshot }) => duplicates.has(snapshot)),
+          1,
+        )),
+      ];
+    }
     // A value may still be held by a document that changed and comes back
     // later: with one of those, the duplicates are tried again after it.
     if (refused.length > 0 && refused.every(({ duplicate }) => duplicate)) {
