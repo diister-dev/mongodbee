@@ -52,6 +52,7 @@ import {
   guardedUpdateOps,
   guardedUpsertFilter,
   type GuardedWriteResult,
+  saysNothing,
   upsertInsertFields,
 } from "./guarded-write.ts";
 import {
@@ -150,6 +151,8 @@ export type ScopedMultiCollectionConfig<
    * is read-only.
    */
   allowUnscoped?: boolean;
+  /** Refuse a `deleteMany` whose filter is empty or only holds undefined values (default: true) */
+  safeDelete?: boolean;
   /** Opt-in OpenTelemetry tracing for this collection's operations. */
   telemetry?: TelemetryOptions;
   /**
@@ -906,6 +909,7 @@ export async function scopedMultiCollection<S extends AnySchema>(
   // `false`, every scope attribute is set to `undefined`, which `prune()`
   // drops before the value ever reaches the SDK.
   const recordScope = config.telemetry?.recordScope !== false;
+  const safeDelete = config.safeDelete ?? true;
 
   function assertScopeValue(id: unknown): string {
     if (id === null || id === undefined || id === "") {
@@ -1544,12 +1548,13 @@ export async function scopedMultiCollection<S extends AnySchema>(
       async deleteMany(type, filter) {
         const run = async () => {
           const typeName = type as string;
+          const own = toStoredFilter(filter);
+          if (safeDelete && saysNothing(own)) {
+            throw new Error("Filter is empty");
+          }
           const session = sessionContext.getSession();
           const result = await collection.deleteMany(
-            guardedFilter(
-              { _type: typeName, _scope: scopeId },
-              filter as Record<string, unknown>,
-            ),
+            guardedFilter({ _type: typeName, _scope: scopeId }, own),
             { session },
           );
           if (!result.acknowledged) throw new Error("Delete failed");

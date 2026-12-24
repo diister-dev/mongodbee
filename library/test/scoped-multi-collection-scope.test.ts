@@ -221,8 +221,8 @@ test(".scope(id).deleteId is scope-checked; deleteMany scoped by filter", async 
     const n = await expoA.deleteId("artwork", idA);
     assertEquals(n, 1);
 
-    // deleteMany with empty filter only deletes within scope+type
-    const removed = await expoA.deleteMany("artwork", {});
+    // deleteMany only deletes within scope+type
+    const removed = await expoA.deleteMany("artwork", { year: { $gt: 0 } });
     assertEquals(removed, 1);
 
     // Scope B is untouched

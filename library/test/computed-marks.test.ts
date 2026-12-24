@@ -232,7 +232,7 @@ test("computed marks: a mark renewed while it is being drained is requeued, neve
         })),
       );
     await addThree();
-    await a.deleteMany("org_membership", {});
+    await a.deleteMany("org_membership", { status: "active" });
     assertEquals(
       (await marks(db)).map((mark) => mark.generation),
       [1],
@@ -246,7 +246,7 @@ test("computed marks: a mark renewed while it is being drained is requeued, neve
         if (renewed) return;
         renewed = true;
         await addThree();
-        await a.deleteMany("org_membership", {});
+        await a.deleteMany("org_membership", { status: "active" });
       },
     });
     assertEquals(
@@ -286,7 +286,7 @@ test("computed marks: a drainer past its lease never deletes the fresh mark a la
         })),
       );
     await addThree();
-    await a.deleteMany("org_membership", {});
+    await a.deleteMany("org_membership", { status: "active" });
 
     let overtaken = false;
     await drainComputedPending(db, {
@@ -300,7 +300,7 @@ test("computed marks: a drainer past its lease never deletes the fresh mark a la
         await drainComputedPending(db, { topology });
         assertEquals(await marks(db), [], "another drainer took it over");
         await addThree();
-        await a.deleteMany("org_membership", {});
+        await a.deleteMany("org_membership", { status: "active" });
         assertEquals(
           (await marks(db)).map((mark) => mark.generation),
           [1],

@@ -28,6 +28,7 @@ import {
   guardedUpdateOps,
   guardedUpsertFilter,
   type GuardedWriteResult,
+  saysNothing,
   upsertInsertFields,
 } from "./guarded-write.ts";
 import { ambientSessionCollection, getSessionContext } from "./session.ts";
@@ -906,14 +907,10 @@ export async function multiCollection<const T extends MultiCollectionSchema>(
     ...options,
   };
 
-  // MongoDB reads an undefined value as null: `{ tenantId: undefined }` would
-  // delete every document without a tenantId. Unlike `collection`, a filter on
-  // `_id` alone passes: it names its documents, and `deleteId` throws on a miss.
+  // Unlike `collection`, a filter on `_id` alone passes: it names its documents,
+  // and `deleteId` throws on a miss.
   function refuseEmptyDelete(filter: unknown): void {
-    if (
-      opts.safeDelete &&
-      Object.values(toStoredFilter(filter)).every((it) => it === undefined)
-    ) {
+    if (opts.safeDelete && saysNothing(toStoredFilter(filter))) {
       throw new Error("Filter is empty");
     }
   }

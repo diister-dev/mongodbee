@@ -272,7 +272,7 @@ test("computed through: changing more far documents than the limit marks the who
     }
     await drainComputedPending(db, { topology });
 
-    await view.deleteMany("expo_organization", {});
+    await view.deleteMany("expo_organization", { status: "validated" });
     assertEquals(await markIds(db), [
       `participant.validatedNames|whole|${EXPO}`,
       `participant.validatedOrganizationIds|whole|${EXPO}`,

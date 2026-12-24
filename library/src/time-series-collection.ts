@@ -15,7 +15,7 @@ import * as v from "./schema.ts";
 import type * as m from "mongodb";
 import { Buffer } from "node:buffer";
 import type { Db } from "./mongodb.ts";
-import { isPlainRecord } from "./guarded-write.ts";
+import { isPlainRecord, saysNothing } from "./guarded-write.ts";
 import { withDatabaseDdlLock } from "./ddl-lock.ts";
 import { applyTimeSeriesIndexes } from "./indexes-applier.ts";
 import {
@@ -500,10 +500,7 @@ export async function timeSeriesCollection<
 
   function assertSafeDelete(filter: unknown): void {
     if (!opts.safeDelete) return;
-    const hasCondition =
-      isRecord(filter) &&
-      Object.values(filter).some((value) => value !== undefined);
-    if (!hasCondition) {
+    if (!isRecord(filter) || saysNothing(filter)) {
       throw new Error(
         `timeSeriesCollection("${collectionName}").deleteMany: the filter is empty; name what to delete, or open the collection with safeDelete: false`,
       );

@@ -82,6 +82,28 @@ function isOperatorRecord(value: unknown): value is Record<string, unknown> {
   );
 }
 
+/** Whether `condition` compares with undefined only, which MongoDB reads as
+ *  null: it matches every document without the field. */
+function comparesNothing(condition: unknown): boolean {
+  return (
+    condition === undefined ||
+    (isOperatorRecord(condition) &&
+      Object.values(condition).every(comparesNothing))
+  );
+}
+
+/** Whether `filter` narrows nothing its caller named, so that a delete would
+ *  take every document. The one definition behind `safeDelete`. */
+export function saysNothing(filter: Record<string, unknown>): boolean {
+  const isNothing = (part: unknown) => isPlainRecord(part) && saysNothing(part);
+  return Object.entries(filter).every(([key, value]) => {
+    if (key === "$comment") return true;
+    if (key === "$and") return Array.isArray(value) && value.every(isNothing);
+    if (key === "$or") return Array.isArray(value) && value.some(isNothing);
+    return comparesNothing(value);
+  });
+}
+
 /** The conditions every match meets, by field: top-level or under a `$and`. */
 function fieldConditions(
   filter: Record<string, unknown>,
