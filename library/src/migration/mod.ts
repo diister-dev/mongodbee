@@ -180,8 +180,8 @@ export {
   calculateMigrationStateFromHistory,
   getAppliedMigrationIdsFromHistory,
   groupOperationsByMigrationId,
-} from "./migration-history.ts";
-export type { BaseMigrationOperation } from "./migration-history.ts";
+} from "./state.ts";
+export type { BaseMigrationOperation } from "./state.ts";
 
 // Migration ID utilities
 export {

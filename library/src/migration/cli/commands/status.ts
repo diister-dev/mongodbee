@@ -20,9 +20,9 @@ import { openProject } from "../utils/project.ts";
 import { buildMigrationChain, loadAllMigrations } from "../../discovery.ts";
 import {
   getAllMigrationStates,
+  getAllOperations,
   type MigrationStateRecord,
 } from "../../state.ts";
-import { getAllOperations } from "../../history.ts";
 import { validateMigrationChainWithProjectSchema } from "../../schema-validation.ts";
 import { migrationBuilder } from "../../builder.ts";
 import { detectInstancesNeedingCatchUp } from "../../catch-up.ts";

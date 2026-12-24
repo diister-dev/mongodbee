@@ -12,8 +12,9 @@ import { getCurrentVersion } from "./utils/package-info.ts";
 import * as v from "valibot";
 import {
   getAppliedMigrationIdsFromHistory,
+  getLastAppliedMigration,
   groupOperationsByMigrationId,
-} from "./migration-history.ts";
+} from "./state.ts";
 import { isMigrationAncestor } from "./definition.ts";
 import type { MigrationDefinition } from "./types.ts";
 import { getSessionContext } from "../session.ts";
@@ -845,7 +846,6 @@ export async function markAsMultiCollection(
   // Get migration ID if not provided
   let migrationId = fromMigrationId;
   if (!migrationId) {
-    const { getLastAppliedMigration } = await import("./state.ts");
     const lastMigration = await getLastAppliedMigration(db);
     migrationId = lastMigration?.id || "current";
   }

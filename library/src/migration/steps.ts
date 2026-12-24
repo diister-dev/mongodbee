@@ -5,7 +5,7 @@ import {
   getAllOperations,
   getMigrationOperationsCollection,
   type MigrationOperation,
-} from "./history.ts";
+} from "./state.ts";
 import type { MigrationDefinition, MigrationRule } from "./types.ts";
 
 export type MigrationStep = {

@@ -6,8 +6,10 @@ import { migrateCommand } from "../../../src/migration/cli/commands/migrate.ts";
 import { rollbackCommand } from "../../../src/migration/cli/commands/rollback.ts";
 import { runCheck } from "../../../src/migration/cli/commands/check.ts";
 import { checkMigrationStatus } from "../../../src/migration/check-status.ts";
-import { getAppliedMigrationIds } from "../../../src/migration/state.ts";
-import { MIGRATION_OPERATIONS_COLLECTION } from "../../../src/migration/history.ts";
+import {
+  getAppliedMigrationIds,
+  MIGRATION_OPERATIONS_COLLECTION,
+} from "../../../src/migration/state.ts";
 import { appendAppliedStep } from "../../../src/migration/steps.ts";
 import { type Db, MongoClient } from "../../../src/mongodb.ts";
 import { withTempDir } from "./shared.ts";

@@ -5,7 +5,7 @@ import { assert, assertEquals, assertRejects } from "./+assert.ts";
 import { collection } from "../src/collection.ts";
 import { multiCollection } from "../src/multi-collection.ts";
 import { scopedMultiCollection } from "../src/scoped-multi-collection.ts";
-import { getMigrationOperationsCollection } from "../src/migration/history.ts";
+import { getMigrationOperationsCollection } from "../src/migration/state.ts";
 import { refId } from "../src/ids.ts";
 import { type Db, MongoClient } from "../src/mongodb.ts";
 import { closeAllWatchers } from "../src/change-stream.ts";

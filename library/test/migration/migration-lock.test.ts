@@ -20,7 +20,7 @@ import {
   recordApplying,
   withMigrationLock,
 } from "../../src/migration/migration-lock.ts";
-import { getAllOperations } from "../../src/migration/history.ts";
+import { getAllOperations } from "../../src/migration/state.ts";
 import { withTempDir } from "./cli/shared.ts";
 
 const SRC = new URL("../../src/", import.meta.url).href;

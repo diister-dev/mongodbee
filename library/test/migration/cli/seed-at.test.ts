@@ -6,8 +6,10 @@ import { type Db, MongoClient } from "../../../src/mongodb.ts";
 import { seedCommand } from "../../../src/migration/cli/commands/seed.ts";
 import { migrateCommand } from "../../../src/migration/cli/commands/migrate.ts";
 import { syncCommand } from "../../../src/migration/cli/commands/sync.ts";
-import { getAppliedMigrationIds } from "../../../src/migration/state.ts";
-import { MIGRATION_OPERATIONS_COLLECTION } from "../../../src/migration/history.ts";
+import {
+  getAppliedMigrationIds,
+  MIGRATION_OPERATIONS_COLLECTION,
+} from "../../../src/migration/state.ts";
 import {
   discoverMultiCollectionInstances,
   getMultiCollectionMigrations,

@@ -10,8 +10,8 @@ import { blue, bold, dim, gray, green, red } from "../../../utils/colors.ts";
 import type { MongoClient } from "../../../mongodb.ts";
 import { openProject } from "../utils/project.ts";
 import { buildMigrationChain, loadAllMigrations } from "../../discovery.ts";
-import { getAllOperations, getMigrationHistory } from "../../history.ts";
-import type { MigrationOperation } from "../../history.ts";
+import { getAllOperations, getMigrationHistory } from "../../state.ts";
+import type { MigrationOperation } from "../../state.ts";
 
 export interface HistoryCommandOptions {
   configPath?: string;

@@ -4,8 +4,10 @@ import * as path from "node:path";
 import { type Db, MongoClient } from "../../../mongodb.ts";
 import { databaseTarget, loadProject } from "../utils/project.ts";
 import { buildMigrationChain, loadAllMigrations } from "../../discovery.ts";
-import { markMigrationAsAdopted } from "../../state.ts";
-import { MIGRATION_OPERATIONS_COLLECTION } from "../../history.ts";
+import {
+  markMigrationAsAdopted,
+  MIGRATION_OPERATIONS_COLLECTION,
+} from "../../state.ts";
 import { MIGRATION_LOCK_COLLECTION } from "../../migration-lock.ts";
 import { VALIDATOR_GUARD_COLLECTION } from "../../validator-guard.ts";
 import type { DatabaseState, MigrationDefinition } from "../../types.ts";
