@@ -71,8 +71,6 @@ class Application {
    *  deleted: the run cannot tell, and takes the document as deleted. */
   readonly #disowned = new Set<unknown>();
   readonly #padding: Doc;
-  /** How long it waits for a document a transaction of the run holds. */
-  readonly #patience: number;
   /** It ends up quiet: a source written faster than it empties never does. */
   #actions = 300;
   #tokens = 0;
@@ -83,7 +81,6 @@ class Application {
     this.#random = random;
     this.#editsCopies = editsCopies !== false;
     this.#padding = heavy ? { pad: "x".repeat(8_500_000) } : {};
-    this.#patience = heavy ? 500 : 30;
   }
 
   /** One action at a time, though the run sends several commands at once: which
@@ -94,14 +91,28 @@ class Application {
     return turn;
   }
 
-  /** Whether `write` went through, and not a document that stayed locked. */
-  async #inTime(write: (options: object) => Promise<unknown>) {
+  /** Whether `write` went through, and not a document the run has locked: in a
+   *  transaction of its own, it does not wait, and an error undoes it. */
+  async #unlessLocked(
+    write: (options: { session: m.ClientSession }) => Promise<unknown>,
+  ): Promise<boolean> {
+    const session = this.#db.client.startSession();
     try {
-      await write({ writeConcern: { w: 1 }, maxTimeMS: this.#patience });
+      session.startTransaction({ writeConcern: { w: 1 } });
+      await write({ session });
+      await session.commitTransaction();
       return true;
     } catch (error) {
-      if ((error as { code?: number }).code !== 50) throw error;
-      return false;
+      if (session.inTransaction()) await session.abortTransaction();
+      if (
+        error instanceof m.MongoError &&
+        error.hasErrorLabel("TransientTransactionError")
+      ) {
+        return false;
+      }
+      throw error;
+    } finally {
+      await session.endSession();
     }
   }
 
@@ -121,7 +132,7 @@ class Application {
     this.#writtenIn.set(token, { source, id });
     const document = { _type: "note", [source]: token, ...this.#padding };
     try {
-      const written = await this.#inTime((options) =>
+      const written = await this.#unlessLocked((options) =>
         this.#db.collection(source).replaceOne({ _id: id } as Doc, document, {
           upsert: true,
           ...options,
@@ -143,14 +154,15 @@ class Application {
     const chance = random();
     if (chance < 0.65) return await this.#write(source, id);
     if (chance < 0.75) {
-      await this.#inTime(async (options) => {
-        const { deletedCount } = await this.#db
+      let deleted = 0;
+      const done = await this.#unlessLocked(async (options) => {
+        ({ deletedCount: deleted } = await this.#db
           .collection(source)
-          .deleteOne({ _id: id }, options);
-        if (deletedCount > 0) {
-          this.#current.delete(`${source} ${m.BSON.EJSON.stringify({ id })}`);
-        }
+          .deleteOne({ _id: id }, options));
       });
+      if (done && deleted > 0) {
+        this.#current.delete(`${source} ${m.BSON.EJSON.stringify({ id })}`);
+      }
       return;
     }
     if (!this.#editsCopies) return;
@@ -163,7 +175,7 @@ class Application {
         last?.startsWith("t") && random() < 0.3
           ? last.toUpperCase()
           : `t${++this.#tokens}`;
-      const written = await this.#inTime((options) =>
+      const written = await this.#unlessLocked((options) =>
         target.updateOne(
           { _id: id },
           {
@@ -177,10 +189,10 @@ class Application {
       return;
     }
     let deleted: Doc | null = null;
-    await this.#inTime(async (options) => {
+    const done = await this.#unlessLocked(async (options) => {
       deleted = await target.findOneAndDelete({ _id: id }, options);
     });
-    if (!deleted) return;
+    if (!done || !deleted) return;
     // What it held is what the application deleted.
     const held = new Set(Object.values(deleted));
     for (const [written, token] of this.#current) {
