@@ -146,7 +146,6 @@ ${yellow("CHECK OPTIONS:")}
                     next one, 0 to 1 (default: 0.5)
   --verbose         Print every warning under the migration that raised it
                     (default: warnings are deduplicated into a single digest)
-  --check-indexes   Check database indexes against schema (requires database connection)
   --require-database
                     Fail when the configured database cannot be reached to
                     compare applied migrations with their files (default:
@@ -294,7 +293,6 @@ async function main(): Promise<void> {
       "auto-sync",
       "verbose",
       "help",
-      "check-indexes",
       "validate",
       "progress",
       "json",
