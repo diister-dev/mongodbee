@@ -149,7 +149,6 @@ export {
   getMultiModelAppliedMigrationIds,
   getMultiModelCurrentState,
   getMultiModelMigrationHistory,
-  isInstanceCreatedAfterMigration,
   markAsMultiCollection,
   markMultiModelMigrationAsFailed,
   markMultiModelMigrationAsReverted,
@@ -157,7 +156,6 @@ export {
   MULTI_COLLECTION_MIGRATIONS_TYPE,
   multiCollectionInstanceExists,
   recordMultiCollectionMigration,
-  shouldInstanceReceiveMigration,
   shouldInstanceReceiveMigrationByChain,
   shouldInstanceReceiveMigrationFromChain,
 } from "./multicollection-registry.ts";

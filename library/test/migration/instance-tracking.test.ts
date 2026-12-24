@@ -14,7 +14,7 @@ import {
   discoverMultiCollectionInstances,
   getMultiCollectionMigrations,
   multiCollectionInstanceExists,
-  shouldInstanceReceiveMigration,
+  shouldInstanceReceiveMigrationFromChain,
 } from "../../src/migration/multicollection-registry.ts";
 import { detectInstancesNeedingCatchUp } from "../../src/migration/catch-up.ts";
 import { catchUpInstances } from "../../src/migration/cli/utils/catch-up.ts";
@@ -188,10 +188,10 @@ test("a read error on an instance's marker is not read as 'not an instance'", as
       );
       await assertRejects(
         () =>
-          shouldInstanceReceiveMigration(
+          shouldInstanceReceiveMigrationFromChain(
             failingRead(db, name, "_migrations", lost),
             name,
-            doubled.id,
+            doubled,
           ),
         Error,
         "connection reset",

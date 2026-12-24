@@ -1,19 +1,11 @@
 /**
- * Regression: the multi-collection instance skip mechanism used two
- * incompatible strategies — timestamp-based (mongodb applier) vs.
- * chain-based (catch-up). They could disagree when migration IDs do
- * not sort the same way as the parent chain (e.g. legacy padded IDs
- * mixed with timestamp+ULID IDs, or out-of-order user-renamed IDs).
- *
- * The chain-based comparison is the source of truth; the timestamp
- * version is unsound in the general case.
+ * Which instances a migration reaches follows the parent chain, never the
+ * order of the ids: they do not sort the same way when legacy padded IDs are
+ * mixed with timestamp+ULID IDs, or when a user renamed one.
  */
 import { test } from "../+harness.ts";
 import { assertEquals } from "../+assert.ts";
-import {
-  isInstanceCreatedAfterMigration,
-  shouldInstanceReceiveMigrationByChain,
-} from "../../src/migration/multicollection-registry.ts";
+import { shouldInstanceReceiveMigrationByChain } from "../../src/migration/multicollection-registry.ts";
 import { migrationDefinition } from "../../src/migration/definition.ts";
 import * as v from "../../src/schema.ts";
 
@@ -28,7 +20,7 @@ function makeMigration(
   });
 }
 
-test("chain-based and timestamp-based skip diverge on out-of-order IDs", () => {
+test("chain-based: an instance of the latest migration skips the first, even when IDs sort the other way", () => {
   // Chain order : m1 -> m2 -> m3, but IDs sort weirdly:
   //   "001"  (m1)         lexically: 001 > 0001
   //   "002"  (m2)
@@ -46,14 +38,6 @@ test("chain-based and timestamp-based skip diverge on out-of-order IDs", () => {
     shouldInstanceReceiveMigrationByChain(m3, m1),
     false,
     "chain-based: instance@m3, current=m1 → false (skip)",
-  );
-
-  // Timestamp-based: "0001" > "001"? false → returns "not after" → would
-  // report "should receive" → WRONG.
-  assertEquals(
-    isInstanceCreatedAfterMigration("0001", "001"),
-    false,
-    "timestamp-based wrongly reports instance was NOT created after m1",
   );
 });
 

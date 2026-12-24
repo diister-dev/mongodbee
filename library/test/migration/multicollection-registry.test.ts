@@ -12,14 +12,15 @@ import {
   discoverMultiCollectionInstances,
   getMultiCollectionInfo,
   getMultiCollectionMigrations,
-  isInstanceCreatedAfterMigration,
   markAsMultiCollection,
   MULTI_COLLECTION_INFO_TYPE,
   MULTI_COLLECTION_MIGRATIONS_TYPE,
   multiCollectionInstanceExists,
   recordMultiCollectionMigration,
-  shouldInstanceReceiveMigration,
+  shouldInstanceReceiveMigrationFromChain,
 } from "../../src/migration/multicollection-registry.ts";
+import { migrationDefinition } from "../../src/migration/definition.ts";
+import type { MigrationDefinition } from "../../src/migration/types.ts";
 
 // ============================================================================
 // Multi-Collection Info Tests
@@ -174,104 +175,36 @@ test("multiCollectionInstanceExists - returns false for non-existent instance", 
 // Version Filtering Tests
 // ============================================================================
 
-test("isInstanceCreatedAfterMigration - compares migration IDs correctly", () => {
-  // Instance created in January
-  const instanceCreatedAt = "2025_01_01_0000_AAAAAAAA@initial";
+test("shouldInstanceReceiveMigrationFromChain - an instance receives what follows its creation", async (t) => {
+  const link = (id: string, parent: MigrationDefinition | null) =>
+    migrationDefinition(id, id, {
+      parent,
+      schemas: { collections: {} },
+      migrate: (builder) => builder.compile(),
+    });
+  const first = link("2025_01_01_0000_AAAAAAAA@first", null);
+  const second = link("2025_06_01_0000_MMMMMMMM@second", first);
+  const third = link("2025_12_31_2359_ZZZZZZZZ@third", second);
 
-  // Current migration in February
-  const currentMigration = "2025_02_01_0000_BBBBBBBB@add_field";
-
-  // Instance was created BEFORE current migration
-  const result = isInstanceCreatedAfterMigration(
-    instanceCreatedAt,
-    currentMigration,
-  );
-
-  assert(!result);
-});
-
-test("isInstanceCreatedAfterMigration - detects future instances", () => {
-  // Instance created in December
-  const instanceCreatedAt = "2025_12_31_2359_ZZZZZZZZ@future";
-
-  // Current migration in January
-  const currentMigration = "2025_01_01_0000_AAAAAAAA@initial";
-
-  // Instance was created AFTER current migration
-  const result = isInstanceCreatedAfterMigration(
-    instanceCreatedAt,
-    currentMigration,
-  );
-
-  assert(result);
-});
-
-test("isInstanceCreatedAfterMigration - handles unknown migration IDs", () => {
-  const instanceCreatedAt = "unknown";
-  const currentMigration = "2025_01_01_0000_AAAAAAAA@initial";
-
-  // Unknown should be treated as old (needs all migrations)
-  const result = isInstanceCreatedAfterMigration(
-    instanceCreatedAt,
-    currentMigration,
-  );
-
-  assert(!result);
-});
-
-test("shouldInstanceReceiveMigration - returns true for old instances", async (t) => {
   await withDatabase(t.name, async (db) => {
-    const collection = db.collection("catalog_old");
-    await collection.insertMany([
-      {
-        _id: MULTI_COLLECTION_INFO_TYPE as any,
-        _type: MULTI_COLLECTION_INFO_TYPE,
-        collectionType: "catalog",
-        createdAt: new Date(),
-      },
-      {
-        _id: MULTI_COLLECTION_MIGRATIONS_TYPE as any,
-        _type: MULTI_COLLECTION_MIGRATIONS_TYPE,
-        fromMigrationId: "2025_01_01_0000_AAAAAAAA@initial",
-        appliedMigrations: [],
-      },
-    ]);
+    const receives = async (from: string | undefined) => {
+      const name = `catalog_${from ?? "unregistered"}`;
+      if (from) await createMultiCollectionInfo(db, name, "catalog", from);
+      const answers = [];
+      for (const migration of [first, second, third]) {
+        answers.push(
+          await shouldInstanceReceiveMigrationFromChain(db, name, migration),
+        );
+      }
+      return answers;
+    };
 
-    const shouldReceive = await shouldInstanceReceiveMigration(
-      db,
-      "catalog_old",
-      "2025_12_31_2359_ZZZZZZZZ@current",
-    );
-
-    assert(shouldReceive);
-  });
-});
-
-test("shouldInstanceReceiveMigration - returns false for new instances", async (t) => {
-  await withDatabase(t.name, async (db) => {
-    const collection = db.collection("catalog_new");
-    await collection.insertMany([
-      {
-        _id: MULTI_COLLECTION_INFO_TYPE as any,
-        _type: MULTI_COLLECTION_INFO_TYPE,
-        collectionType: "catalog",
-        createdAt: new Date(),
-      },
-      {
-        _id: MULTI_COLLECTION_MIGRATIONS_TYPE as any,
-        _type: MULTI_COLLECTION_MIGRATIONS_TYPE,
-        fromMigrationId: "2025_12_31_2359_ZZZZZZZZ@future",
-        appliedMigrations: [],
-      },
-    ]);
-
-    const shouldReceive = await shouldInstanceReceiveMigration(
-      db,
-      "catalog_new",
-      "2025_01_01_0000_AAAAAAAA@initial",
-    );
-
-    assert(!shouldReceive);
+    assertEquals(await receives(first.id), [true, true, true]);
+    assertEquals(await receives(second.id), [false, true, true]);
+    assertEquals(await receives(third.id), [false, false, true]);
+    assertEquals(await receives("unknown"), [true, true, true]);
+    assertEquals(await receives("current"), [true, true, true]);
+    assertEquals(await receives(undefined), [false, false, false]);
   });
 });
 
@@ -352,20 +285,5 @@ test("Multi-collection registry - full lifecycle", async (t) => {
     const instances = await discoverMultiCollectionInstances(db, "catalog");
     assertEquals(instances.length, 1);
     assertEquals(instances[0], "catalog_main");
-
-    // 7. Check version filtering
-    const shouldReceiveOld = await shouldInstanceReceiveMigration(
-      db,
-      "catalog_main",
-      "mig_004",
-    );
-    assert(shouldReceiveOld); // Should receive newer migrations
-
-    const shouldReceiveVeryOld = await shouldInstanceReceiveMigration(
-      db,
-      "catalog_main",
-      "mig_000",
-    );
-    assert(!shouldReceiveVeryOld); // Should not receive older migrations
   });
 });

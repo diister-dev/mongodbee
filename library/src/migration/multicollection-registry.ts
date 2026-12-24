@@ -764,101 +764,13 @@ export function shouldInstanceReceiveMigrationByChain(
 }
 
 /**
- * Checks if an instance was created after a specific migration
- *
- * @deprecated Use shouldInstanceReceiveMigrationByChain instead for proper chain-based comparison
- *
- * Compares migration IDs using timestamp prefix (YYYY_MM_DD_HHMM_ULID@name format)
- * Returns true if the instance was created AFTER the specified migration
- *
- * @param instanceCreatedAtMigrationId - Migration ID when instance was created
- * @param currentMigrationId - Migration ID to compare against
- * @returns True if instance was created after the current migration
- *
- * @example
- * ```typescript
- * const info = await getMultiCollectionInfo(db, "catalog", "louvre");
- * const skipInstance = isInstanceCreatedAfterMigration(
- *   info.createdByMigration,
- *   "2025_09_29_2136_BFMP698V60@initial"
- * );
- * // Returns true if instance was created after the "initial" migration
- * ```
- */
-export function isInstanceCreatedAfterMigration(
-  instanceCreatedAtMigrationId: string,
-  currentMigrationId: string,
-): boolean {
-  // Handle special cases
-  if (
-    instanceCreatedAtMigrationId === "unknown" ||
-    instanceCreatedAtMigrationId === "current"
-  ) {
-    // Unknown creation = assume old, needs all migrations
-    return false;
-  }
-
-  if (currentMigrationId === "unknown") {
-    return false;
-  }
-
-  // Extract timestamp parts (format: YYYY_MM_DD_HHMM_ULID@name)
-  const extractTimestamp = (migrationId: string): string => {
-    const parts = migrationId.split("@")[0];
-    return parts || migrationId;
-  };
-
-  const instanceTimestamp = extractTimestamp(instanceCreatedAtMigrationId);
-  const currentTimestamp = extractTimestamp(currentMigrationId);
-
-  // Lexicographic comparison works because of the date format (YYYY_MM_DD_HHMM)
-  return instanceTimestamp > currentTimestamp;
-}
-
-/**
- * Checks if an instance should receive a specific migration
- *
- * An instance should receive a migration if it was created BEFORE or AT that migration.
- * Instances created AFTER a migration don't need it (they already have that schema).
- *
- * @deprecated Use {@link shouldInstanceReceiveMigrationFromChain} instead. This
- * relies on {@link isInstanceCreatedAfterMigration}, which compares migration
- * IDs lexicographically — unsound when IDs from different generators (legacy
- * padded vs. timestamp+ULID) coexist. The chain-based variant walks the actual
- * parent links and is correct in the general case.
- *
- * @param db - Database instance
- * @param collectionName - Full name of the collection
- * @param migrationId - Migration ID to check
- * @returns True if the instance should receive this migration
- */
-export async function shouldInstanceReceiveMigration(
-  db: Db,
-  collectionName: string,
-  migrationId: string,
-): Promise<boolean> {
-  const migrations = await getMultiCollectionMigrations(db, collectionName);
-  // No migrations document, can't receive migration
-  if (!migrations) return false;
-
-  // Instance should receive migration if it was created before or at this migration
-  return !isInstanceCreatedAfterMigration(
-    migrations.fromMigrationId,
-    migrationId,
-  );
-}
-
-/**
- * Chain-based variant of {@link shouldInstanceReceiveMigration}.
+ * Checks if an instance should receive a migration, from its own registry.
  *
  * Looks up the instance's `fromMigrationId` in the registry, then walks
  * `currentMigration`'s parent chain. Returns `true` iff the instance was
  * created at or before `currentMigration` (i.e. the id is in current's
- * ancestry).
- *
- * Prefer this over {@link shouldInstanceReceiveMigration} — the latter
- * uses lexicographic ID comparison which is unsound when IDs from
- * different generators (legacy padded vs. timestamp+ULID) coexist.
+ * ancestry). Ids are never compared by their text: ids of different
+ * generators (legacy padded vs. timestamp+ULID) do not sort in chain order.
  *
  * Special cases :
  * - `fromMigrationId === "unknown"` or `"current"` → assume legacy
@@ -877,8 +789,7 @@ export async function shouldInstanceReceiveMigrationFromChain(
   const migrations = await getMultiCollectionMigrations(db, collectionName);
   if (!migrations) {
     // No migrations-metadata document on this instance — we can't establish
-    // its creation point, so we don't target it. (Matches the historical
-    // behaviour of shouldInstanceReceiveMigration.)
+    // its creation point, so we don't target it.
     return false;
   }
 
