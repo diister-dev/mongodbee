@@ -1088,11 +1088,16 @@ export interface MigrationBuilder {
       ctx: FlowToScopeContext,
     ) => Record<string, unknown>;
     onConflict?: "error" | "skip" | "merge";
+    /** Called again with the same document after an interrupted or refused
+     *  write. A field it leaves out of its result is lost for good under
+     *  `source: "consume"`. */
     merge?: (
       existing: Record<string, unknown>,
       incoming: Record<string, unknown>,
     ) => Record<string, unknown>;
-    /** "keep" = copy ; "consume" = move (delete/drop source). */
+    /** "keep" = copy ; "consume" = move: a document leaves the source once its
+     *  current content is in the target. While the emptied source is checked
+     *  and dropped, it refuses writes. */
     source?: "keep" | "consume";
   }): MigrationBuilder;
 
