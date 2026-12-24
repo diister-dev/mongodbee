@@ -251,15 +251,11 @@ versions also built, in auto mode only, one `<type>__type` index per type, so
 a test database reached MongoDB's 64-index limit long before the managed
 production one; opening such a collection in auto mode drops them.
 
-**Manual Control**: If you need to manually apply validators/indexes:
+**Without a migration**: `mongodbee sync` applies the validators and indexes of
+the latest migration to the database. A collection outside the chain gets its
+own when it is opened with `schemaManagement: "auto"`:
 ```typescript
-import { applySecurityToCollection, applySecurityToMultiCollection } from "@diister/mongodbee";
-
-// For regular collections
-await applySecurityToCollection(db, "users", usersSchema);
-
-// For multi-collections
-await applySecurityToMultiCollection(db, "comments_main", commentsMultiCollectionSchema);
+await collection(db, "users", usersSchema, { schemaManagement: "auto" });
 ```
 
 **Updating Indexes**: If you add new indexes to your schema:
