@@ -1062,6 +1062,9 @@ export interface MigrationBuilder {
    *   source: "keep", // copy (reversible) ; "consume" = move (irreversible)
    * });
    * ```
+   *
+   * A run resumed after an interruption starts the flow again: a copy edited
+   * in between is overwritten from its source, and a deleted one comes back.
    */
   flow(config: {
     from: { collection: string; where?: Record<string, unknown> };

@@ -640,6 +640,11 @@ the collection stays closed. `status` names it; `migrate` finishes the
 migration, and `sync` opens the collection again without it, with the
 validator, level and action it had, whether or not a schema declares it.
 
+A `flow` that died half-way starts again from its source when `migrate`
+resumes. If the application edited a copy in between, the edit is overwritten;
+if it deleted one, the copy comes back. Keep the application off the target
+until the migration has finished.
+
 ### Required Database Privileges
 
 A migration run is not just reads and writes. Around every migration the applier issues DDL commands: `collMod` to disable and restore validators, `create` for new collections, `createIndexes` / `dropIndexes` to synchronize indexes, `drop` and `renameCollection` for the operations that need them.
