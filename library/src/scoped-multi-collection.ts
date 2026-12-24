@@ -151,7 +151,7 @@ export type ScopedMultiCollectionConfig<
    * is read-only.
    */
   allowUnscoped?: boolean;
-  /** Refuse a `deleteMany` whose filter is empty or only holds undefined values (default: true) */
+  /** Refuse a `deleteMany` whose filter has keys but says nothing; `{}` deletes the type in its scope (default: true) */
   safeDelete?: boolean;
   /** Opt-in OpenTelemetry tracing for this collection's operations. */
   telemetry?: TelemetryOptions;
@@ -429,6 +429,11 @@ export type ScopedView<
    * outcome, so an empty delete returns `0` rather than raising.
    */
   deleteIds<K extends keyof T>(type: K, ids: string[]): Promise<number>;
+  /**
+   * Deletes the documents of `type`, in the bound scope, that match `filter`:
+   * all of them for `{}`. A filter with keys that say nothing, such as
+   * `{ tenant: undefined }`, is refused unless `safeDelete` is false.
+   */
   deleteMany<K extends keyof T>(
     type: K,
     filter: m.Filter<OutputDoc<T, K, S>>,
@@ -1549,7 +1554,9 @@ export async function scopedMultiCollection<S extends AnySchema>(
         const run = async () => {
           const typeName = type as string;
           const own = toStoredFilter(filter);
-          if (safeDelete && saysNothing(own)) {
+          // `{}` means what it says: the type and the scope bound the delete.
+          const wholeType = filter !== undefined && !Object.keys(own).length;
+          if (safeDelete && !wholeType && saysNothing(own)) {
             throw new Error("Filter is empty");
           }
           const session = sessionContext.getSession();
