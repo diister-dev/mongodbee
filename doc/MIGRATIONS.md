@@ -504,13 +504,19 @@ nothing to do.
   refuses to start one after it, and it is sent again under a new one. Inserts
   and upserts, which cannot carry it, go in a transaction that also writes to
   the lock, as every transaction of the run does: a run takes over before it or
-  after its commit, never in between. Three things remain:
+  after its commit, never in between. Four things remain:
   - a command the server had already started, if it lasts more than 10 seconds
     past the expiry;
   - a command on a collection or an index (create, validator, rename, drop) sent
-    in the instant between the check and a freeze. So are the inserts and
-    upserts of a server without transactions, and those of more than 10,000
-    documents at once;
+    in the instant between the check and a freeze. Before a drop or a rename,
+    the check asks the server. One that lands late is seen by neither `status`
+    nor `migrate`: an old validator refuses every insert, one left off refuses
+    nothing, an old unique index refuses valid values. `mongodbee sync` puts
+    validators and indexes back. A late drop loses what the other run had put
+    in the collection, and only a backup gives it back. The run that woke up
+    says all this as it stops;
+  - the inserts and upserts of a server without transactions, and those of more
+    than 10,000 documents at once, sent in that same instant;
   - a primary elected with a clock more than 10 seconds ahead, for what carries
     the expiry.
 - **Where**: one document in `__dbee_migration_lock__`, whose dates are all the

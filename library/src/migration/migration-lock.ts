@@ -190,7 +190,10 @@ export class MigrationLockLostError extends Error {
   constructor(database: string, holder?: MigrationLockHolder) {
     super(
       `This run lost the migration lock of database "${database}"${holder ? ` to ${describe(holder)}` : ""}: it was paused, or cut off from the server, for longer than its lease. ` +
-        "It stopped before its next write. Check what the other run did, then run the command again.",
+        "It stopped before its next write. Check what the other run did, then run the command again. " +
+        "If this run was sending a command on a collection or an index as it was paused, that one may have landed late, and neither status nor migrate sees it: " +
+        "an old validator refuses every insert, one left off refuses nothing, and an old unique index refuses values that are valid by now. Run mongodbee sync once: it puts validators and indexes back. " +
+        "Nothing puts back a collection dropped or renamed late: check that those this migration drops or renames are as the other run left them.",
     );
     this.name = "MigrationLockLostError";
   }
@@ -452,6 +455,17 @@ class MigrationLease {
   /** Resolves once the lease has at least half its time left, to the expiry
    *  the next command goes under. */
   async ensure(): Promise<Date> {
+    return await this.#keep(false);
+  }
+
+  /** The same, asking the server whatever time is left: for a command that
+   *  destroys what another run may have made. */
+  async confirm(): Promise<void> {
+    await this.#keep(true);
+  }
+
+  async #keep(ask: boolean): Promise<Date> {
+    let asked = !ask;
     if (this.#closed) {
       throw new Error(
         `A write on "${this.#locks.dbName}" came after its run had released the migration lock: await every operation of the run`,
@@ -460,9 +474,14 @@ class MigrationLease {
     const tried = stopwatch();
     while (true) {
       if (this.#lost) throw this.#lost;
-      if (this.#remaining() >= this.#leaseMs / 2) return this.#expiresAt;
+      if (asked && this.#remaining() >= this.#leaseMs / 2) {
+        return this.#expiresAt;
+      }
       try {
+        // One already under way may have read the lock a while ago.
+        if (!asked) await this.#renewal?.catch(() => {});
         await this.renew();
+        asked = true;
       } catch (error) {
         if (this.#lost || tried() > RENEWAL_BUDGET_MS) throw error;
         log.debug("the migration lock was not renewed:", error);
@@ -785,16 +804,18 @@ function lockedDatabase(db: Db, lease: MigrationLease): Db {
       });
 
   const writeSchema =
-    (original: Method) =>
+    (method: string, original: Method) =>
     (...args: unknown[]) =>
       lease.track(async () => {
-        await lease.ensure();
+        await (/^(drop|rename)/.test(method)
+          ? lease.confirm()
+          : lease.ensure());
         return await original(...args);
       });
 
   const lockedCollection = (collection: m.Collection) =>
     guarding(collection, (property, original) => {
-      if (SCHEMA_WRITES.has(property)) return writeSchema(original);
+      if (SCHEMA_WRITES.has(property)) return writeSchema(property, original);
       return Object.hasOwn(DOCUMENT_WRITES, property)
         ? writeDocuments(collection, property, original)
         : undefined;
@@ -805,7 +826,9 @@ function lockedDatabase(db: Db, lease: MigrationLease): Db {
       return (...args: unknown[]) =>
         lockedCollection(original(...args) as m.Collection);
     }
-    return DATABASE_WRITES.has(property) ? writeSchema(original) : undefined;
+    return DATABASE_WRITES.has(property)
+      ? writeSchema(property, original)
+      : undefined;
   });
 }
 

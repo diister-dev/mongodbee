@@ -442,6 +442,36 @@ test("migration lock: a run takes over before an insert or an upsert, or after i
   });
 });
 
+const DESTRUCTIVE: ((locked: Db) => Promise<unknown>)[] = [
+  (locked) => locked.collection("items").drop(),
+  (locked) => locked.collection("items").rename("gone"),
+  (locked) => locked.collection("items").dropIndex("n_1"),
+  (locked) => locked.dropCollection("items"),
+  (locked) => locked.renameCollection("items", "gone"),
+];
+
+test("migration lock: a drop or a rename asks the server who holds the lock, however fresh the lease", async (t) => {
+  await withDatabase(t.name, async (db) => {
+    const items = db.collection("items");
+    await items.createIndex({ n: 1 });
+    for (const destroy of DESTRUCTIVE) {
+      const error = await assertRejects(
+        () =>
+          withMigrationLock(db, "migrate", async (locked) => {
+            await db
+              .collection(MIGRATION_LOCK_COLLECTION)
+              .updateOne({}, TAKEN_OVER);
+            await destroy(locked);
+          }),
+        MigrationLockLostError,
+      );
+      assert(error.message.includes("Run mongodbee sync once"), error.message);
+      assertEquals((await items.indexes()).length, 2);
+      await db.collection(MIGRATION_LOCK_COLLECTION).deleteMany({});
+    }
+  });
+});
+
 test("migration lock: a transaction begun before another run took over does not commit", async (t) => {
   await withDatabase(t.name, async (db) => {
     const items = db.collection<Item>("items");
