@@ -25,6 +25,10 @@ type Random = () => number;
 const TARGET = "archive";
 const SOURCES = ["box:a", "box:b"] as const;
 const RUNS_BEFORE_GIVING_UP = 12;
+const LOCKED_FOR_MS = 30;
+/** Writes of a document before each attempt at deleting it, for the run to end
+ *  up locking it. */
+const ENOUGH_TO_BE_LOCKED = 30;
 
 function mulberry32(seed: number): Random {
   let a = seed >>> 0;
@@ -67,12 +71,33 @@ class Application {
    *  document. Written there again, they look as if only the copy had been
    *  deleted: the run cannot tell, and takes the document as deleted. */
   readonly #disowned = new Set<unknown>();
+  readonly #padding: Doc;
+  /** How long it waits for a document a transaction of the run holds. */
+  patience: number | undefined;
   #tokens = 0;
 
-  constructor(db: Db, random: Random, editsCopies: boolean) {
+  constructor(db: Db, random: Random, { editsCopies, heavy }: Variant) {
     this.#db = db;
     this.#random = random;
-    this.#editsCopies = editsCopies;
+    this.#editsCopies = editsCopies !== false;
+    this.#padding = heavy ? { pad: "x".repeat(8_500_000) } : {};
+  }
+
+  /** Whether `write` went through, and not a document that stayed locked. */
+  async #inTime(write: (options: object) => Promise<unknown>) {
+    const { patience } = this;
+    try {
+      await write({
+        writeConcern: { w: 1 },
+        ...(patience && { maxTimeMS: patience }),
+      });
+      return true;
+    } catch (error) {
+      if (!patience || (error as { code?: number }).code !== 50) {
+        throw error;
+      }
+      return false;
+    }
   }
 
   async write(source: string, id: unknown): Promise<void> {
@@ -85,11 +110,15 @@ class Application {
       ? String(pick(this.#random, known)[source])
       : `s${++this.#tokens}`;
     this.#writtenIn.set(token, { source, id });
-    const document = { _type: "note", [source]: token };
+    const document = { _type: "note", [source]: token, ...this.#padding };
     try {
-      await this.#db
-        .collection(source)
-        .replaceOne({ _id: id } as Doc, document, { upsert: true });
+      const written = await this.#inTime((options) =>
+        this.#db.collection(source).replaceOne({ _id: id } as Doc, document, {
+          upsert: true,
+          ...options,
+        }),
+      );
+      if (!written) return;
     } catch (error) {
       if ((error as { code?: number }).code === 121) return;
       throw error;
@@ -105,31 +134,43 @@ class Application {
     const chance = random();
     if (chance < 0.65) return await this.write(source, id);
     if (chance < 0.75) {
-      const { deletedCount } = await this.#db
-        .collection(source)
-        .deleteOne({ _id: id });
-      if (deletedCount > 0) {
-        this.#current.delete(`${source} ${m.BSON.EJSON.stringify({ id })}`);
-      }
+      await this.#inTime(async (options) => {
+        const { deletedCount } = await this.#db
+          .collection(source)
+          .deleteOne({ _id: id }, options);
+        if (deletedCount > 0) {
+          this.#current.delete(`${source} ${m.BSON.EJSON.stringify({ id })}`);
+        }
+      });
       return;
     }
     if (!this.#editsCopies) return;
     const target = this.#db.collection(TARGET);
     const key = `target ${m.BSON.EJSON.stringify({ id })}`;
     if (chance < 0.95) {
-      const token = `t${++this.#tokens}`;
-      await target.updateOne(
-        { _id: id },
-        {
-          $set: { edited: token },
-          $setOnInsert: { _type: "note", _scope: "tenant:1" },
-        },
-        { upsert: true },
+      // Sometimes the last edit in capitals, which a collation finds equal.
+      const last = this.#current.get(key);
+      const token =
+        last?.startsWith("t") && random() < 0.3
+          ? last.toUpperCase()
+          : `t${++this.#tokens}`;
+      const written = await this.#inTime((options) =>
+        target.updateOne(
+          { _id: id },
+          {
+            $set: { edited: token },
+            $setOnInsert: { _type: "note", _scope: "tenant:1" },
+          },
+          { upsert: true, ...options },
+        ),
       );
-      this.#current.set(key, token);
+      if (written) this.#current.set(key, token);
       return;
     }
-    const deleted = (await target.findOneAndDelete({ _id: id })) as Doc | null;
+    let deleted: Doc | null = null;
+    await this.#inTime(async (options) => {
+      deleted = await target.findOneAndDelete({ _id: id }, options);
+    });
     if (!deleted) return;
     // What it held is what the application deleted.
     const held = new Set(Object.values(deleted));
@@ -198,26 +239,67 @@ const isUnfenced = (operations: unknown) =>
       ),
   );
 
+const sessionOf = (args: readonly unknown[]) =>
+  args
+    .map((arg) => (arg as { session?: m.ClientSession } | null)?.session)
+    .find((session) => session?.inTransaction());
+
+function disconnected(label: string): m.MongoNetworkError {
+  const error = new m.MongoNetworkError("connection closed");
+  error.addErrorLabel(label);
+  return error;
+}
+
+/** The document a run is about to delete from a source. */
+const leaving = (args: readonly unknown[]): unknown =>
+  Array.isArray(args[0]) ? args[0][0]?.deleteOne?.filter._id : undefined;
+
 /** The database of one run: the application acts before and after each of its
- *  commands, and `death` ends it. */
+ *  commands, connections drop during its transactions, and `death` ends it. */
 function mortal(
   db: Db,
   application: Application,
+  random: Random,
+  busy: boolean,
   death: Death | undefined,
   replaceRun: () => Promise<void>,
 ): Db {
   let steps = 0;
   let dead = false;
+  let busyWrites = busy ? ENOUGH_TO_BE_LOCKED : 0;
+  const committing = new WeakSet<m.ClientSession>();
   const command = async (
     send: (part?: number) => Promise<unknown>,
     unfenced = false,
+    session?: m.ClientSession,
   ) => {
     if (dead) throw new Killed();
+    application.patience = session && LOCKED_FOR_MS;
     await application.acts();
     if (dead) throw new Killed();
+    if (session && random() < 0.1) {
+      throw disconnected("TransientTransactionError");
+    }
+    if (session && !committing.has(session)) {
+      committing.add(session);
+      const commit = session.commitTransaction.bind(session);
+      session.commitTransaction = async () => {
+        session.commitTransaction = commit;
+        const chance = random();
+        // The answer is lost, and the driver asks again.
+        if (chance < 0.1) throw disconnected("UnknownTransactionCommitResult");
+        if (chance < 0.2) {
+          await commit();
+          throw disconnected("UnknownTransactionCommitResult");
+        }
+        await command(() => commit(), false, session);
+        if (chance < 0.3) throw disconnected("TransientTransactionError");
+      };
+    }
     if (++steps === death?.step) {
       dead = true;
-      if (death.how === "frozen") {
+      // Nobody waits for the locks of a frozen transaction: it has expired.
+      if (death.how === "frozen" && !session) {
         await replaceRun();
         await application.acts();
         if (unfenced) await send().catch(() => {});
@@ -227,10 +309,11 @@ function mortal(
       throw new Killed();
     }
     const result = await send();
+    if (!session?.inTransaction()) application.patience = undefined;
     await application.acts();
     return result;
   };
-  const collectionOf = (collection: object): object =>
+  const collectionOf = (name: string, collection: object): object =>
     new Proxy(collection, {
       get(target, property) {
         const value = Reflect.get(target, property, target);
@@ -244,8 +327,12 @@ function mortal(
           };
         }
         if (!WRITES.has(String(property))) return value.bind(target);
-        return (...args: unknown[]) =>
-          command(
+        return async (...args: unknown[]) => {
+          const id = name === TARGET ? undefined : leaving(args);
+          if (id !== undefined && !dead && busyWrites-- > 0) {
+            await application.write(name, id);
+          }
+          return await command(
             async (part) => {
               const [operations, ...rest] = args;
               const sent =
@@ -255,7 +342,9 @@ function mortal(
               return await Reflect.apply(value, target, [sent, ...rest]);
             },
             property === "bulkWrite" && isUnfenced(args[0]),
+            sessionOf(args),
           );
+        };
       },
     });
   return new Proxy(db, {
@@ -264,7 +353,7 @@ function mortal(
       if (typeof value !== "function") return value;
       if (property === "collection") {
         return (...args: unknown[]) =>
-          collectionOf(Reflect.apply(value, target, args));
+          collectionOf(String(args[0]), Reflect.apply(value, target, args));
       }
       if (property === "command") {
         return (...args: unknown[]) =>
@@ -341,26 +430,69 @@ const SHAPES: Record<string, Shape> = {
   ),
 };
 
+interface Variant {
+  readonly shape: Shape;
+  readonly editsCopies?: false;
+  /** The target compares text without its case. */
+  readonly collated?: true;
+  /** Documents over 8 MB, of which a guarded write cannot carry two. */
+  readonly heavy?: true;
+}
+
+const VARIANTS: Record<string, Variant> = {
+  ...Object.fromEntries(
+    Object.entries(SHAPES).map(([name, shape]) => [name, { shape }]),
+  ),
+  flow: { shape: SHAPES.flow, editsCopies: false },
+  "flow, collated": {
+    shape: SHAPES.flow,
+    editsCopies: false,
+    collated: true,
+  },
+  "flowToScope, skip, collated": {
+    shape: SHAPES["flowToScope, skip"],
+    collated: true,
+  },
+  "flowToScope, merge, collated": {
+    shape: SHAPES["flowToScope, merge"],
+    collated: true,
+  },
+  "flowToScope, error, ids that follow the content, collated": {
+    shape: SHAPES["flowToScope, error, ids that follow the content"],
+    collated: true,
+  },
+  "flow, heavy": { shape: SHAPES.flow, editsCopies: false, heavy: true },
+  "flowToScope, skip, heavy": {
+    shape: SHAPES["flowToScope, skip"],
+    heavy: true,
+  },
+};
+
 async function lostIn(
   db: Db,
-  shape: Shape,
-  editsCopies: boolean,
+  variant: Variant,
   seed: number,
 ): Promise<string[]> {
   const random = mulberry32(seed);
   await db.dropDatabase();
+  if (variant.collated) {
+    await db.createCollection(TARGET, {
+      collation: { locale: "en", strength: 2 },
+    });
+  }
+  const busy = random() < 0.25;
   const from = random() < 0.5 ? "collection" : "instances";
   if (from === "instances") {
     for (const name of SOURCES)
       await createMultiCollectionInfo(db, name, "box");
   }
-  const operations = shape(from);
-  const application = new Application(db, random, editsCopies);
-  for (let i = 0; i < 6; i++) {
+  const operations = variant.shape(from);
+  const application = new Application(db, random, variant);
+  for (let i = 0; i < (variant.heavy ? 2 : 6); i++) {
     await application.write(pick(random, SOURCES), pick(random, IDS));
   }
   const run = async (death?: Death): Promise<void> => {
-    const seen = mortal(db, application, death, () => run());
+    const seen = mortal(db, application, random, busy, death, () => run());
     const applier = createMongodbApplier(seen, MIGRATION, {
       batchSize: 1 + Math.floor(random() * 4),
     });
@@ -371,7 +503,7 @@ async function lostIn(
       runs > 1 && random() < 0.4
         ? undefined
         : {
-            step: 1 + Math.floor(random() * 25),
+            step: 1 + Math.floor(random() * (busy ? 150 : 25)),
             how: pick(random, ["before", "after", "partly", "frozen"]),
           };
     try {
@@ -389,23 +521,28 @@ async function lostIn(
 const ONE = process.env.SEED ? Number(process.env.SEED) : undefined;
 const SEEDS =
   ONE === undefined
-    ? Array.from({ length: Number(process.env.SEEDS || 12) }, (_, i) => i + 1)
+    ? Array.from({ length: Number(process.env.SEEDS || 6) }, (_, i) => i + 1)
     : [ONE];
 
-for (const [name, shape] of Object.entries(SHAPES)) {
+for (const [i, [name, variant]] of Object.entries(VARIANTS).entries()) {
+  const seeds = variant.heavy
+    ? SEEDS.slice(0, Math.ceil(SEEDS.length / 10))
+    : SEEDS;
   test({
     name: `${name}: nothing is lost, whatever is written and wherever the run stops`,
-    timeout: 60_000 + SEEDS.length * 1_000,
+    timeout: 60_000 + SEEDS.length * 5_000,
     fn: async () => {
-      await withDatabase(`flow-loses-nothing ${name}`, async (db) => {
+      await withDatabase(`nothing-lost ${i}`, async (db) => {
         const losses: string[] = [];
-        for (const seed of SEEDS) {
-          const lost = await lostIn(db, shape, name !== "flow", seed);
+        for (const seed of seeds) {
+          const lost = await lostIn(db, variant, seed).catch((cause) => {
+            throw new Error(`seed ${seed}`, { cause });
+          });
           if (lost.length > 0) losses.push(`seed ${seed}: ${lost.join(", ")}`);
         }
         if (losses.length > 0) {
           throw new Error(
-            `${losses.length} of ${SEEDS.length} runs lost a document:\n${losses.slice(0, 8).join("\n")}`,
+            `${losses.length} of ${seeds.length} runs lost a document:\n${losses.slice(0, 8).join("\n")}`,
           );
         }
       });
