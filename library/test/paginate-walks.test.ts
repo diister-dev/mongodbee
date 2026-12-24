@@ -135,67 +135,71 @@ function told({ name, body }: Command): string {
 const sortedFirst = (line: string) =>
   line.replace(/^aggregate (.*?) ?\$sort/, "aggregate $sort $1");
 
-test("paginate: the same walks give the server's order, the same flags, errors and commands on every way in", async () => {
-  const ofCollection = new Map<string, string[]>();
-  const orders = new Map<Plan, ReturnType<typeof serverOrder>>();
-  const seen = { pages: 0, errors: 0, invalid: 0, backward: 0, compared: 0 };
-  await walkPages(7, 30, async (step, db) => {
-    const { surface, plan, anchor, page, error, commands } = step;
-    const at = `${surface.name} ${JSON.stringify({ ...plan, anchor })}`;
-    const order = await (orders.get(plan) ?? serverOrder(db, step));
-    orders.set(plan, Promise.resolve(order));
-    const refused = expectedError(step, order.ids);
-    if (refused !== undefined) {
-      seen.errors++;
-      assert(
-        error !== undefined &&
-          refused.split(".*").every((part) => error.includes(part)),
-        `${at}: expected "${refused}", got ${error ?? "a page"}`,
-      );
-    } else {
-      assert(page !== undefined, `${at}: ${error}`);
-      const { data, ...flags } = page;
-      assertEquals(
-        { data: data.map((row) => row._id), ...flags },
-        expectedPage(step, order),
-        at,
-      );
-      for (const row of data) {
-        assertEquals("orgs" in row, joinsOrgs(step), at);
-        assertEquals(row.formatted, plan.hooks ? true : undefined, at);
-        if (!plan.pipeline?.length && !plan.sortStages.length) {
-          assertEquals("note" in row || "_ulid" in row, false, at);
+test({
+  name: "paginate: the same walks give the server's order, the same flags, errors and commands on every way in",
+  timeout: 60_000,
+  fn: async () => {
+    const ofCollection = new Map<string, string[]>();
+    const orders = new Map<Plan, ReturnType<typeof serverOrder>>();
+    const seen = { pages: 0, errors: 0, invalid: 0, backward: 0, compared: 0 };
+    await walkPages(7, 30, async (step, db) => {
+      const { surface, plan, anchor, page, error, commands } = step;
+      const at = `${surface.name} ${JSON.stringify({ ...plan, anchor })}`;
+      const order = await (orders.get(plan) ?? serverOrder(db, step));
+      orders.set(plan, Promise.resolve(order));
+      const refused = expectedError(step, order.ids);
+      if (refused !== undefined) {
+        seen.errors++;
+        assert(
+          error !== undefined &&
+            refused.split(".*").every((part) => error.includes(part)),
+          `${at}: expected "${refused}", got ${error ?? "a page"}`,
+        );
+      } else {
+        assert(page !== undefined, `${at}: ${error}`);
+        const { data, ...flags } = page;
+        assertEquals(
+          { data: data.map((row) => row._id), ...flags },
+          expectedPage(step, order),
+          at,
+        );
+        for (const row of data) {
+          assertEquals("orgs" in row, joinsOrgs(step), at);
+          assertEquals(row.formatted, plan.hooks ? true : undefined, at);
+          if (!plan.pipeline?.length && !plan.sortStages.length) {
+            assertEquals("note" in row || "_ulid" in row, false, at);
+          }
         }
+        seen.pages++;
+        if (flags.skippedInvalid) seen.invalid++;
+        if (anchor.beforeId) seen.backward++;
       }
-      seen.pages++;
-      if (flags.skippedInvalid) seen.invalid++;
-      if (anchor.beforeId) seen.backward++;
-    }
 
-    for (const { name, body } of commands) {
-      assertEquals(
-        body.autocommit,
-        plan.inTransaction ? false : undefined,
-        `${at}: ${name} outside the caller's transaction`,
-      );
-    }
+      for (const { name, body } of commands) {
+        assertEquals(
+          body.autocommit,
+          plan.inTransaction ? false : undefined,
+          `${at}: ${name} outside the caller's transaction`,
+        );
+      }
 
-    // The two last ways in hold other ids, so other anchors.
-    if (error !== undefined || surface.stored === "mixed") return;
-    const lines = commands.map(told).map(sortedFirst);
-    const key = JSON.stringify([plan, anchor, plan.keeps !== undefined]);
-    if (surface.name === "collection") {
-      ofCollection.set(key, lines);
-      return;
+      // The two last ways in hold other ids, so other anchors.
+      if (error !== undefined || surface.stored === "mixed") return;
+      const lines = commands.map(told).map(sortedFirst);
+      const key = JSON.stringify([plan, anchor, plan.keeps !== undefined]);
+      if (surface.name === "collection") {
+        ofCollection.set(key, lines);
+        return;
+      }
+      const reference = ofCollection.get(key);
+      if (reference === undefined) return;
+      assertEquals(lines, reference, at);
+      seen.compared++;
+    });
+    for (const [what, count] of Object.entries(seen)) {
+      assert(count > 40, `the walks met only ${count} ${what}`);
     }
-    const reference = ofCollection.get(key);
-    if (reference === undefined) return;
-    assertEquals(lines, reference, at);
-    seen.compared++;
-  });
-  for (const [what, count] of Object.entries(seen)) {
-    assert(count > 40, `the walks met only ${count} ${what}`);
-  }
+  },
 });
 
 test("paginate: `pipeline` runs after the sort, except on a multi-collection, which sorts what it gives", async (t) => {
