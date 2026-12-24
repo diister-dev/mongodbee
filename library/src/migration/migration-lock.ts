@@ -137,6 +137,12 @@ function describeInterrupted({
   return `${describe(holder)} stopped in the middle of ${what} ${migration}${instance ? ` on ${instance}` : ""}`;
 }
 
+/** What stops a second run at an operation that is done already. */
+const UNDO_FIRST = {
+  up: "give the collections it has renamed their old name back, and remove the _information and _migrations documents of those it has marked as a multi-model: a second run would stop there",
+  down: "give the collections it has renamed back their new name again, and create those it has dropped, empty: a second run would stop there",
+} as const;
+
 /** What to do about `record`, whose run may only be frozen if `mayBeAlive`. */
 function adviseInterrupted(
   { migration, direction, holder }: ApplyingRecord,
@@ -146,6 +152,7 @@ function adviseInterrupted(
     mayBeAlive &&
       `First make sure that process ${holder.pid} on ${holder.host} is really gone: if it is only frozen, it can wake up and go on, and a document both runs transform is transformed twice.`,
     "Some of the operations, and some pages of a transform, may be done already: check the documents they write, and put back those a second run would damage.",
+    `Also ${UNDO_FIRST[direction]}.`,
     direction === "up"
       ? `As long as ${migration} is pending, migrate starts it again from its first operation.`
       : `As long as ${migration} is applied, rollback undoes all of its operations again.`,
@@ -166,6 +173,7 @@ export class MigrationInterruptedError extends Error {
         `Database "${database}": ${describeInterrupted(record)}. This run waited for its lock, then applied nothing: it would start ${migration} from its first operation, and ${again} a second time the documents already done. What to do:`,
         mayBeAlive &&
           `- make sure that process ${holder.pid} on ${holder.host} is really gone: one that is only frozen can wake up and go on;`,
+        `- in any case, ${UNDO_FIRST[direction]};`,
         `- if running ${migration} twice over the same documents is safe, run the command again: the next run does not refuse, and starts it from its first operation;`,
         "- if it is not (a value multiplied, moved or appended), first put the documents it writes back as they were, from a backup or by hand, then run the command again.",
       ]

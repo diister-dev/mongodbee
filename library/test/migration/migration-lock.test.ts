@@ -47,19 +47,25 @@ async function withPending(
   duringUp = "",
   duringEveryUp = "",
   duringDown = "",
+  renamed = "items",
 ): Promise<void> {
   await withTempDir(async (cwd) => {
     const name = `mongodbee_test_lock_${crypto.randomUUID().slice(0, 8)}`;
     const client = new MongoClient(TEST_URI);
     const db = client.db(name);
-    const migration = (id: string, parent: string | null, steps: string) => `
+    const migration = (
+      id: string,
+      parent: string | null,
+      steps: string,
+      collection = "items",
+    ) => `
 import * as v from "${SRC}schema.ts";
 import { migrationDefinition } from "${SRC}migration/definition.ts";
 ${parent ? `import parent from "./${parent}.ts";` : ""}
 const block = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 export default migrationDefinition(${JSON.stringify(id)}, ${JSON.stringify(id.split("@")[1])}, {
   parent: ${parent ? "parent" : "null"},
-  schemas: { collections: { items: { _id: v.string(), n: v.number() } } },
+  schemas: { collections: { ${collection}: { _id: v.string(), n: v.number() } } },
   migrate: (b) => b${steps}.compile(),
 });
 `;
@@ -68,10 +74,12 @@ export default migrationDefinition(${JSON.stringify(id)}, ${JSON.stringify(id.sp
       `${cwd}/mongodbee.config.ts`,
       `export default { database: { connection: { uri: ${JSON.stringify(TEST_URI)} }, name: ${JSON.stringify(name)} }, paths: { migrations: "./migrations", schemas: "./schemas.ts" }, migration: { validation: { frozen: false } } };`,
     );
-    await writeFile(
-      `${cwd}/schemas.ts`,
-      `import * as v from "${SRC}schema.ts";\nexport const schemas = { collections: { items: { _id: v.string(), n: v.number() } } };\n`,
-    );
+    const writeSchemas = (collection: string) =>
+      writeFile(
+        `${cwd}/schemas.ts`,
+        `import * as v from "${SRC}schema.ts";\nexport const schemas = { collections: { ${collection}: { _id: v.string(), n: v.number() } } };\n`,
+      );
+    await writeSchemas("items");
     await writeFile(
       `${cwd}/migrations/${BASE}.ts`,
       migration(BASE, null, `.createCollection("items").end()`),
@@ -90,9 +98,11 @@ export default migrationDefinition(${JSON.stringify(id)}, ${JSON.stringify(id.sp
         migration(
           TENFOLD,
           BASE,
-          `.collection("items").transform({ up: (doc) => { if (doc._id === "real:0") { ${duringUp} } ${duringEveryUp} return { ...doc, n: doc.n * 10 }; }, down: (doc) => { ${duringDown} return { ...doc, n: doc.n / 10 }; } }).end()`,
+          `${renamed === "items" ? "" : `.renameCollection("items", "${renamed}")`}.collection("${renamed}").transform({ up: (doc) => { if (doc._id === "real:0") { ${duringUp} } ${duringEveryUp} return { ...doc, n: doc.n * 10 }; }, down: (doc) => { ${duringDown} return { ...doc, n: doc.n / 10 }; } }).end()`,
+          renamed,
         ),
       );
+      await writeSchemas(renamed);
       await work({
         db,
         cwd,
@@ -269,6 +279,38 @@ test({
       },
       "",
       `if (doc._id === "real:later:999") { ${elsewhereOnly("block(60_000);")} }`,
+    );
+  },
+});
+
+test({
+  name: "migration lock: a migration interrupted after it renamed a collection says how to undo that, and then runs again",
+  timeout: 60_000,
+  fn: async () => {
+    await withPending(
+      async ({ db, cwd }) => {
+        const killed = await migrateElsewhere(cwd);
+        await until(() => killed.output().includes("AT WORK"), "the first run");
+        killed.child.kill("SIGKILL");
+        await killed.exited;
+        for (const said of [
+          "give the collections it has renamed their old name back",
+          'collection items does not exist, but things does. If an interrupted run renamed it, undo that, then run the command again: db.getCollection("things").renameCollection("items")',
+        ]) {
+          const refused = await migrateElsewhere(cwd, "globalThis.again = 1;");
+          assertEquals(await refused.exited, 3);
+          assert(refused.output().includes(said), refused.output());
+        }
+        await db.collection("things").rename("items");
+        const again = await migrateElsewhere(cwd, "globalThis.again = 1;");
+        assertEquals(await again.exited, 0, again.output());
+        const things = db.collection<Item>("things");
+        assertEquals(await things.countDocuments({ n: 10 }), DOCUMENTS);
+      },
+      `if (!globalThis.again) ${elsewhereOnly("block(60_000);")}`,
+      "",
+      "",
+      "things",
     );
   },
 });
