@@ -24,8 +24,11 @@ import {
   type GuardedFindOneAndUpdateOptions,
   type GuardedUpdateOptions,
   type TypedUpdateOneOptions,
+  guardedFilter,
   guardedUpdateOps,
+  guardedUpsertFilter,
   type GuardedWriteResult,
+  saysNothing,
   upsertInsertFields,
 } from "./guarded-write.ts";
 import { ambientSessionCollection, getSessionContext } from "./session.ts";
@@ -108,6 +111,7 @@ const NON_NULLABLE_SORT_FIELDS: ReadonlySet<string> = new Set([
 export { dbId, refId } from "./ids.ts";
 
 type CollectionOptions = {
+  /** Refuse a `deleteMany` or `deleteAny` whose filter is empty or only holds undefined values (default: true) */
   safeDelete?: boolean;
   enableWatching?: boolean;
   /** How to handle undefined values in updates: 'remove' | 'ignore' | 'error' */
@@ -281,10 +285,7 @@ function createMultiStageBuilder<T extends MultiCollectionSchema>(
 ): StageBuilder<T> {
   const stage: StageBuilder<T> = {
     match: (key, filter) => ({
-      $match: {
-        _type: key as string,
-        ...filter,
-      },
+      $match: guardedFilter({ _type: key as string }, filter),
     }),
     unwind: (_key, field) => ({
       $unwind: `$${field}`,
@@ -891,7 +892,11 @@ export async function multiCollection<const T extends MultiCollectionSchema>(
       });
       if (Object.keys(onInsert).length > 0) ops.$setOnInsert = onInsert;
     }
-    return { ops, guard: { ...filter, _type: typeName }, upsert };
+    const owned = { _type: typeName };
+    const guard = upsert
+      ? guardedUpsertFilter(operation, owned, filter)
+      : guardedFilter(owned, filter);
+    return { ops, guard, upsert };
   }
 
   const opts: DriverCollectionOptions & CollectionOptions = {
@@ -901,6 +906,14 @@ export async function multiCollection<const T extends MultiCollectionSchema>(
     },
     ...options,
   };
+
+  // Unlike `collection`, a filter on `_id` alone passes: it names its documents,
+  // and `deleteId` throws on a miss.
+  function refuseEmptyDelete(filter: unknown): void {
+    if (opts.safeDelete && saysNothing(toStoredFilter(filter))) {
+      throw new Error("Filter is empty");
+    }
+  }
 
   async function applyValidator() {
     const modelValidators = createMetadataSchemas();
@@ -1947,15 +1960,13 @@ export async function multiCollection<const T extends MultiCollectionSchema>(
     },
     async deleteMany(key, filter) {
       const run = async () => {
+        refuseEmptyDelete(filter);
         const session = sessionContext.getSession();
 
-        // Combine the user filter with the type filter
-        const combinedFilter = {
-          ...toStoredFilter(filter),
-          _type: key as string,
-        };
-
-        const result = await collection.deleteMany(combinedFilter, { session });
+        const result = await collection.deleteMany(
+          guardedFilter({ _type: key as string }, toStoredFilter(filter)),
+          { session },
+        );
 
         if (!result.acknowledged) {
           throw new Error("Delete failed");
@@ -1976,6 +1987,7 @@ export async function multiCollection<const T extends MultiCollectionSchema>(
     },
     async deleteAny(filter) {
       const run = async () => {
+        refuseEmptyDelete(filter);
         const session = sessionContext.getSession();
 
         const result = await collection.deleteMany(toStoredFilter(filter), {

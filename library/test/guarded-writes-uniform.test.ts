@@ -518,6 +518,141 @@ test("upsert: a regex the schema's default does not match is refused before writ
   });
 });
 
+test("a filter naming _type or _scope narrows a write, never widens it", async (t) => {
+  await withDatabase(t.name, async (db) => {
+    const types = {
+      person: { name: v.string(), lines: v.array(v.number()) },
+      robot: { name: v.string() },
+    };
+    const multi = await multiCollection(db, "multi", types);
+    const scoped = await scopedMultiCollection(db, "scoped", {
+      schemaManagement: "auto",
+      scope: v.string(),
+      types,
+    });
+    const view = scoped.scope("a");
+    await scoped.scope("b").insertOne("person", { name: "bob", lines: [] });
+    const elsewhere = [
+      { _type: "robot" },
+      { _type: { $ne: "person" } },
+      { $and: [{ _type: "robot" }] },
+    ];
+    const outside = [
+      ...elsewhere,
+      { _scope: "b" },
+      { _scope: { $in: ["b", "c"] } },
+      { $and: [{ _scope: "b" }] },
+    ];
+    for (const [name, on, contradictory, redundant] of [
+      ["multi", multi, elsewhere, { _type: "person" }],
+      ["scoped", view, outside, { _type: "person", _scope: "a" }],
+    ] as const) {
+      const people = on as typeof multi;
+      const raw = db.collection(name);
+      await people.insertOne("person", { name: "ann", lines: [1, 2] });
+      await people.insertOne("robot", { name: "r2" });
+      const before = await raw.find().sort({ _id: 1 }).toArray();
+
+      for (const given of contradictory) {
+        const filter = given as never;
+        const set = { name: "changed", lines: [0] };
+        assertEquals(await people.deleteMany("person", filter), 0);
+        assertEquals(
+          (await people.updateWhere("person", filter, set)).matched,
+          0,
+        );
+        assertEquals(
+          await people.findOneAndUpdate("person", filter, set),
+          null,
+        );
+        for (const upserting of [
+          () => people.updateWhere("person", filter, set, { upsert: true }),
+          () =>
+            people.findOneAndUpdate("person", filter, set, { upsert: true }),
+        ]) {
+          await assertRejects(upserting, Error, "cannot constrain");
+        }
+        assertEquals(
+          await people.aggregate((stage) => [stage.match("person", filter)]),
+          [],
+        );
+      }
+      assertEquals(await raw.find().sort({ _id: 1 }).toArray(), before);
+
+      const same = redundant as never;
+      const eva = { ...redundant, name: "eva" } as never;
+      for (const upsertedNow of [true, false]) {
+        const { upsertedId } = await people.updateWhere(
+          "person",
+          eva,
+          {},
+          { upsert: true, setOnInsert: { lines: [] } },
+        );
+        assertEquals(upsertedId !== null, upsertedNow);
+      }
+      await people.updateWhere(
+        "person",
+        { ...redundant, lines: 2 } as never,
+        { "lines.$": 5 } as never,
+      );
+      assertEquals(
+        (await people.findOne("person", { name: "ann" }))?.lines,
+        [1, 5],
+      );
+      assertEquals(await people.deleteMany("person", same), 2);
+      assertEquals(await people.countDocuments("robot"), 1);
+    }
+    assertEquals(await scoped.scope("b").countDocuments("person"), 1);
+  });
+});
+
+test("a dotted update under an optional or nullable parent is checked against the schema", async (t) => {
+  await withDatabase(t.name, async (db) => {
+    const size = v.object({ n: v.number() });
+    const fields = {
+      plain: size,
+      maybe: v.optional(size),
+      nullish: v.nullish(v.object({ deep: v.nullable(size) })),
+      tags: v.optional(v.array(v.string())),
+    };
+    const box = {
+      plain: { n: 0 },
+      maybe: { n: 0 },
+      nullish: { deep: { n: 0 } },
+      tags: ["a"],
+    };
+    const single = await collection(db, "single", fields);
+    const multi = await multiCollection(db, "multi", { box: fields });
+    const scoped = await scopedMultiCollection(db, "scoped", {
+      schemaManagement: "auto",
+      scope: v.string(),
+      types: { box: fields },
+    });
+    const view = scoped.scope("a");
+    const singleId = await single.insertOne(box);
+    const multiId = await multi.insertOne("box", box);
+    const scopedId = await view.insertOne("box", box);
+    for (const update of [
+      (set: never) => single.updateOne({ _id: singleId }, { $set: set }),
+      (set: never) => multi.updateOne("box", multiId, set),
+      (set: never) => view.updateOne("box", scopedId, set),
+    ]) {
+      for (const [path, good, bad] of [
+        ["plain.n", 1, "x"],
+        ["maybe.n", 1, "x"],
+        ["nullish.deep.n", 1, "x"],
+        ["tags.0", "b", 1],
+      ] as const) {
+        await update({ [path]: good } as never);
+        const refused = await assertRejects(() =>
+          update({ [path]: bad } as never),
+        );
+        assertEquals((refused as Error).name, "ValiError", path);
+      }
+    }
+  });
+});
+
 test("collection: a pipeline update passes as is", async (t) => {
   await withDatabase(t.name, async (db) => {
     const accounts = await collection(db, "accounts", accountFields);

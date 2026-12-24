@@ -63,7 +63,7 @@ function normalise(byName: Record<string, Doc[]>): Record<string, Doc[]> {
   const out: Record<string, Doc[]> = {};
   for (const name of Object.keys(byName).sort()) {
     const docs = byName[name]
-      .filter((d) => !(typeof d._type === "string" && d._type.startsWith("_")))
+      .filter((d) => d._type !== "_information" && d._type !== "_migrations")
       .map((d) => canonical(d) as Doc)
       .sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
     if (docs.length > 0) out[name] = docs;
@@ -247,6 +247,32 @@ for (const source of ["keep", "consume"] as const) {
     );
   });
 }
+
+test("parity flowToScope: of an instance's types, only the bookkeeping ones stay behind", async () => {
+  const result = await assertParity(
+    "fts-instance-underscore",
+    SCOPED_SCHEMAS,
+    (b) =>
+      b.flowToScope({
+        from: { kind: "multiModelInstances", model: "shop" },
+        into: { collection: "+shops" },
+        scope: () => "shop:1",
+        source: "keep",
+      }),
+    {
+      multiModels: {
+        "shop:1": {
+          modelType: "shop",
+          content: [
+            { _id: "item:1", _type: "item", n: 1 },
+            { _id: "_audit:1", _type: "_audit", n: 2 },
+          ],
+        },
+      },
+    },
+  );
+  assertEquals(result.threw ? -1 : result.physical["+shops"]?.length, 2);
+});
 
 test("parity flowToScope: whole multi-collection consumed by name", async () => {
   await assertParity(

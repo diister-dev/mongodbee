@@ -48,8 +48,11 @@ import {
   type GuardedFindOneAndUpdateOptions,
   type GuardedUpdateOptions,
   type TypedUpdateOneOptions,
+  guardedFilter,
   guardedUpdateOps,
+  guardedUpsertFilter,
   type GuardedWriteResult,
+  saysNothing,
   upsertInsertFields,
 } from "./guarded-write.ts";
 import {
@@ -148,6 +151,8 @@ export type ScopedMultiCollectionConfig<
    * is read-only.
    */
   allowUnscoped?: boolean;
+  /** Refuse a `deleteMany` whose filter has keys but says nothing; `{}` deletes the type in its scope (default: true) */
+  safeDelete?: boolean;
   /** Opt-in OpenTelemetry tracing for this collection's operations. */
   telemetry?: TelemetryOptions;
   /**
@@ -424,6 +429,11 @@ export type ScopedView<
    * outcome, so an empty delete returns `0` rather than raising.
    */
   deleteIds<K extends keyof T>(type: K, ids: string[]): Promise<number>;
+  /**
+   * Deletes the documents of `type`, in the bound scope, that match `filter`:
+   * all of them for `{}`. A filter with keys that say nothing, such as
+   * `{ tenant: undefined }`, is refused unless `safeDelete` is false.
+   */
   deleteMany<K extends keyof T>(
     type: K,
     filter: m.Filter<OutputDoc<T, K, S>>,
@@ -904,6 +914,7 @@ export async function scopedMultiCollection<S extends AnySchema>(
   // `false`, every scope attribute is set to `undefined`, which `prune()`
   // drops before the value ever reaches the SDK.
   const recordScope = config.telemetry?.recordScope !== false;
+  const safeDelete = config.safeDelete ?? true;
 
   function assertScopeValue(id: unknown): string {
     if (id === null || id === undefined || id === "") {
@@ -1028,7 +1039,10 @@ export async function scopedMultiCollection<S extends AnySchema>(
         );
         if (Object.keys(onInsert).length > 0) ops.$setOnInsert = onInsert;
       }
-      const guard = { ...filter, _type: typeName, _scope: scopeId };
+      const owned = { _type: typeName, _scope: scopeId };
+      const guard = upsert
+        ? guardedUpsertFilter(operation, owned, filter)
+        : guardedFilter(owned, filter);
       return { ops, guard, upsert };
     }
 
@@ -1539,13 +1553,15 @@ export async function scopedMultiCollection<S extends AnySchema>(
       async deleteMany(type, filter) {
         const run = async () => {
           const typeName = type as string;
+          const own = toStoredFilter(filter);
+          // `{}` means what it says: the type and the scope bound the delete.
+          const wholeType = filter !== undefined && !Object.keys(own).length;
+          if (safeDelete && !wholeType && saysNothing(own)) {
+            throw new Error("Filter is empty");
+          }
           const session = sessionContext.getSession();
           const result = await collection.deleteMany(
-            {
-              ...(filter as Record<string, unknown>),
-              _type: typeName,
-              _scope: scopeId,
-            },
+            guardedFilter({ _type: typeName, _scope: scopeId }, own),
             { session },
           );
           if (!result.acknowledged) throw new Error("Delete failed");
@@ -2122,6 +2138,12 @@ export async function scopedMultiCollection<S extends AnySchema>(
             ...pageBatchSize(limit, customFilter),
           };
 
+          const findRows = (query: Record<string, unknown>) =>
+            collection.find(query, scanOptions).sort(sort as m.Sort);
+          // Rows the server cap still allows; undefined on an uncapped cursor.
+          let unread: number | undefined;
+          let lastRead: StoredDocument | undefined;
+
           let cursor:
             | m.FindCursor<StoredDocument>
             | m.AggregationCursor<StoredDocument>;
@@ -2158,13 +2180,9 @@ export async function scopedMultiCollection<S extends AnySchema>(
             ];
             cursor = collection.aggregate(dataPipeline, pageOptions);
           } else {
-            const findCursor = collection
-              .find(finalQuery, scanOptions)
-              .sort(sort as m.Sort);
-            cursor =
-              serverCap !== undefined
-                ? findCursor.limit(serverCap)
-                : findCursor;
+            const rows = findRows(finalQuery);
+            cursor = serverCap === undefined ? rows : rows.limit(serverCap);
+            unread = serverCap;
           }
 
           // Stream rows: the `limit` is applied in JS so a rejecting
@@ -2176,8 +2194,25 @@ export async function scopedMultiCollection<S extends AnySchema>(
           const data: R[] = [];
           try {
             while (hardLimit-- > 0 && limit > 0) {
+              // The cap counted rows the schema refused: the page goes on after
+              // the last row read.
+              if (unread === 0 && lastRead) {
+                await cursor.close();
+                const following = buildCursorLadderBranches({
+                  sortObj,
+                  anchorDoc: lastRead,
+                  direction: beforeId ? "before" : "after",
+                  nonNullable: NON_NULLABLE_SORT_FIELDS,
+                });
+                cursor = findRows(
+                  composeCursorQuery(baseQuery, following),
+                ).limit(limit);
+                unread = limit;
+              }
               const doc = await cursor.next();
               if (!doc) break;
+              lastRead = doc;
+              if (unread !== undefined) unread--;
               const parsed = v.safeParse(storageSchemas[typeName], doc);
               if (!parsed.success) {
                 skippedInvalid++;
@@ -2754,10 +2789,7 @@ function buildScopedStageBuilder<T extends ScopedMultiCollectionTypes>(
   };
   const stage: ScopedStageBuilder<T> = {
     match: (type, filter) => ({
-      $match: {
-        _type: type as string,
-        ...filter,
-      },
+      $match: guardedFilter({ _type: type as string }, filter),
     }),
     unwind: (_type, field) => ({ $unwind: `$${field}` }),
     lookup: (type, localField, foreignField, asOrOptions) =>

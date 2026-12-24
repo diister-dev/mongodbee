@@ -131,6 +131,7 @@ const RUN_ARGS = "Deno" in globalThis ? ["run", "-A", "--no-check"] : [];
 async function migrateElsewhere(
   cwd: string,
   prelude = "",
+  leaseMs = LEASE_MS,
 ): Promise<{
   readonly child: ChildProcess;
   readonly output: () => string;
@@ -142,7 +143,7 @@ async function migrateElsewhere(
     `import { MongoClient } from "${SRC}mongodb.ts";
 import { migrateCommand } from "${SRC}migration/cli/commands/migrate.ts";
 ${prelude}
-await migrateCommand({ cwd: ${JSON.stringify(cwd)}, force: true, lock: { leaseMs: ${LEASE_MS} } }).catch(() => process.exit(3));
+await migrateCommand({ cwd: ${JSON.stringify(cwd)}, force: true, lock: { leaseMs: ${leaseMs} } }).catch(() => process.exit(3));
 process.exit(0);
 `,
   );
@@ -254,18 +255,20 @@ test({
             n: 1,
           })),
         );
-        const killed = await migrateElsewhere(cwd);
+        // The restart must start before the lease ends, however loaded the machine.
+        const leaseMs = 9_000;
+        const killed = await migrateElsewhere(cwd, "", leaseMs);
         await until(() => killed.output().includes("AT WORK"), "the first run");
         killed.child.kill("SIGKILL");
         await killed.exited;
         const halfWay = [10, 1];
         assertEquals(await items(), halfWay);
 
-        const restarted = await migrateElsewhere(cwd);
+        const restarted = await migrateElsewhere(cwd, "", leaseMs);
         assertEquals(await restarted.exited, 3);
         for (const said of [
           "Waiting for mongodbee migrate",
-          "If it is dead, its lock frees itself within 2 s",
+          "If it is dead, its lock frees itself within 12 s",
           `process ${killed.child.pid} on`,
           "the next run does not refuse",
           "first put the documents it writes back as they were",

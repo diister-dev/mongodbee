@@ -14,6 +14,7 @@ import {
   insertedValues,
   checkPositionalValues,
   isPlainRecord,
+  saysNothing,
   upsertInsertFields,
   VALUE_OPERATORS,
   writtenPaths,
@@ -1896,23 +1897,9 @@ export async function collection<
     },
     deleteMany(filter, options?) {
       const run = () => {
-        if (opts.safeDelete) {
-          const filterSize = Object.keys(filter ?? {}).length;
-          if (filterSize === 0) throw new Error("Filter is empty");
-
-          let anyValidFilter = false;
-          for (const key in filter) {
-            if (key === "_id") continue;
-            const value = filter[key];
-            if (value !== undefined) {
-              anyValidFilter = true;
-              break;
-            }
-          }
-
-          if (!anyValidFilter) {
-            throw new Error("Filter is empty or only contains _id");
-          }
+        const { _id, ...named } = filter ?? {};
+        if (opts.safeDelete && saysNothing(named)) {
+          throw new Error("Filter is empty or only contains _id");
         }
 
         const session = sessionContext.getSession();

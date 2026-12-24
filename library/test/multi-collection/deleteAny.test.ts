@@ -1,7 +1,9 @@
 import { test } from "../+harness.ts";
 import * as v from "../../src/schema.ts";
-import { assertEquals } from "../+assert.ts";
+import { assertEquals, assertRejects } from "../+assert.ts";
+import { collection } from "../../src/collection.ts";
 import { multiCollection } from "../../src/multi-collection.ts";
+import { scopedMultiCollection } from "../../src/scoped-multi-collection.ts";
 import { withDatabase } from "../+shared.ts";
 import { defineModel } from "../../src/multi-collection-model.ts";
 
@@ -34,6 +36,96 @@ test("deleteAny - basic functionality", async (t) => {
     const remainingGroups = await collection.find("group");
     assertEquals(remainingGroups.length, 1);
     assertEquals(remainingGroups[0].name, "Users");
+  });
+});
+
+test("safeDelete: every kind refuses a filter that says nothing, unless opted out", async (t) => {
+  await withDatabase(t.name, async (db) => {
+    const types = { user: { name: v.string() }, group: { name: v.string() } };
+    const inScopes = { scope: v.string(), types };
+    const people = await collection(db, "people", types.user);
+    const safe = await multiCollection(db, "test", types);
+    const scoped = (await scopedMultiCollection(db, "scoped", inScopes)).scope(
+      "a",
+    );
+    await people.insertOne({ name: "Jane" });
+    const jane = await safe.insertOne("user", { name: "Jane" });
+    const scopedJane = await scoped.insertOne("user", { name: "Jane" });
+    for (const target of [safe, scoped]) {
+      await target.insertOne("user", { name: "John" });
+      await target.insertOne("group", { name: "Admins" });
+    }
+
+    for (const filter of [
+      {},
+      undefined,
+      { tenant: undefined },
+      { _id: undefined },
+      { $and: [{}] },
+      { $or: [{ name: "Jane" }, {}] },
+      { $and: [{ $or: [{ tenant: undefined }] }] },
+      { tenant: { $exists: undefined } },
+      { tenant: { $eq: undefined } },
+      { tenant: { $not: { $eq: undefined } } },
+      { $comment: "cleanup" },
+    ]) {
+      const given = filter as never;
+      for (const deletion of [
+        () => people.deleteMany(given),
+        () => safe.deleteAny(given),
+        () => safe.deleteMany("user", given),
+        ...(filter && Object.keys(filter).length === 0
+          ? []
+          : [() => scoped.deleteMany("user", given)]),
+      ]) {
+        await assertRejects(deletion, Error, "Filter is empty");
+      }
+    }
+    assertEquals(await people.countDocuments({}), 1);
+    assertEquals(await safe.countDocuments("user"), 2);
+    assertEquals(await scoped.countDocuments("user"), 2);
+
+    for (const filter of [
+      { $or: [{ name: "Nobody" }, { name: null }] },
+      { name: undefined, _type: "nothing" },
+      { $nor: [{}] },
+      { name: { $exists: false } },
+    ]) {
+      const given = filter as never;
+      assertEquals((await people.deleteMany(given)).deletedCount, 0);
+      assertEquals(await safe.deleteMany("user", given), 0);
+      assertEquals(await scoped.deleteMany("user", given), 0);
+    }
+    assertEquals(await safe.deleteMany("user", { _id: jane }), 1);
+    assertEquals(await scoped.deleteMany("user", { _id: scopedJane }), 1);
+
+    const safeDelete = false;
+    const unsafe = await multiCollection(db, "test", types, { safeDelete });
+    assertEquals(await unsafe.deleteMany("user", {}), 1);
+    assertEquals(await unsafe.deleteAny({ tenant: undefined } as never), 1);
+    const unsafeScopes = await scopedMultiCollection(db, "scoped", {
+      ...inScopes,
+      safeDelete,
+    });
+    const nothing = { tenant: undefined } as never;
+    assertEquals(await unsafeScopes.scope("a").deleteMany("user", nothing), 1);
+  });
+});
+
+test("safeDelete: `{}` deletes a whole type of a scope, and nothing else", async (t) => {
+  await withDatabase(t.name, async (db) => {
+    const scoped = await scopedMultiCollection(db, "scoped", {
+      scope: v.string(),
+      types: { user: { name: v.string() }, group: { name: v.string() } },
+    });
+    const [a, b] = [scoped.scope("a"), scoped.scope("b")];
+    for (const view of [a, b]) {
+      await view.insertOne("user", { name: "Jane" });
+      await view.insertOne("group", { name: "Admins" });
+    }
+    assertEquals(await a.deleteMany("user", {}), 1);
+    assertEquals(await a.countDocuments("group"), 1);
+    assertEquals(await b.countDocuments("user"), 1);
   });
 });
 

@@ -8,6 +8,38 @@ import { withDatabase } from "./+shared.ts";
 import { MongoServerError } from "mongodb";
 import { defineModel } from "../src/multi-collection-model.ts";
 
+test("exactOptional: the collection opens with its validator and the index under it", async (t) => {
+  await withDatabase(t.name, async (db) => {
+    const users = await collection(
+      db,
+      "users",
+      {
+        nickname: v.exactOptional(withIndex(v.string(), { unique: true })),
+        address: v.exactOptional(v.object({ zip: withIndex(v.string()) })),
+        plan: v.exactOptional(v.string(), "free"),
+      },
+      { schemaManagement: "auto" },
+    );
+    const id = await users.insertOne({});
+    assertEquals((await users.findOne({ _id: id }))?.plan, "free");
+    await users.insertOne({ nickname: "ada", address: { zip: "75001" } });
+
+    const raw = users.collection as unknown as ReturnType<typeof db.collection>;
+    for (const invalid of [{ nickname: 1, plan: "free" }, { nickname: "x" }]) {
+      await assertRejects(() => raw.insertOne(invalid), MongoServerError);
+    }
+    const indexes = await raw.listIndexes().toArray();
+    assertEquals(
+      indexes.map(({ key, unique = false }) => ({ key, unique })),
+      [
+        { key: { _id: 1 }, unique: false },
+        { key: { nickname: 1 }, unique: true },
+        { key: { "address.zip": 1, _id: 1 }, unique: false },
+      ],
+    );
+  });
+});
+
 test("withIndex - Basic index creation", async (t) => {
   await withDatabase(t.name, async (db) => {
     const userSchema = {

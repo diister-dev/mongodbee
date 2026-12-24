@@ -269,6 +269,26 @@ export function createMongodbApplier(
   // Track which multi-model instances have been recorded for this migration
   // to avoid duplicate recordings when multiple operations target the same instance
   const recordedInstances = new Set<string>();
+  const recordKeyOf = (instance: string, operation: "applied" | "reverted") =>
+    `${instance}:${opts.currentMigrationId}:${operation}`;
+
+  /** Writes the current migration in the history of `instance`, once per run. */
+  async function recordOnInstance(
+    instance: string,
+    operation: "applied" | "reverted",
+  ): Promise<void> {
+    // A catch-up records its instance itself, when every operation is through.
+    if (!opts.currentMigrationId || options.onlyInstance !== undefined) return;
+    const key = recordKeyOf(instance, operation);
+    if (recordedInstances.has(key)) return;
+    await recordMultiCollectionMigration(
+      db,
+      instance,
+      opts.currentMigrationId,
+      operation,
+    );
+    recordedInstances.add(key);
+  }
 
   /**
    * Build a progress reporter for one operation. Emits a `start` event now, a
@@ -1565,10 +1585,9 @@ export function createMongodbApplier(
 
           // Mark this migration as already recorded for this instance
           // createMultiCollectionInfo already added it to the appliedMigrations array
-          if (opts.currentMigrationId) {
-            const recordKey = `${operation.collectionName}:${opts.currentMigrationId}:applied`;
-            recordedInstances.add(recordKey);
-          }
+          recordedInstances.add(
+            recordKeyOf(operation.collectionName, "applied"),
+          );
         }
 
         // Apply indexes using shared applier
@@ -1666,10 +1685,7 @@ export function createMongodbApplier(
 
         // Mark this migration as already recorded for this instance
         // createMultiCollectionInfo already added it to the appliedMigrations array
-        if (opts.currentMigrationId) {
-          const recordKey = `${operation.collectionName}:${opts.currentMigrationId}:applied`;
-          recordedInstances.add(recordKey);
-        }
+        recordedInstances.add(recordKeyOf(operation.collectionName, "applied"));
 
         // Apply indexes using shared applier (critical for multi-model tracking)
         const modelCollection = primaryCollection(db, operation.collectionName);
@@ -2017,18 +2033,7 @@ export function createMongodbApplier(
             collectionName,
           );
 
-          // Record migration for this instance (only once per migration, even if multiple seed operations)
-          if (opts.currentMigrationId) {
-            const recordKey = `${collectionName}:${opts.currentMigrationId}`;
-            if (!recordedInstances.has(recordKey)) {
-              await recordMultiCollectionMigration(
-                db,
-                collectionName,
-                opts.currentMigrationId,
-              );
-              recordedInstances.add(recordKey);
-            }
-          }
+          await recordOnInstance(collectionName, "applied");
         }
       },
       reverse: async (operation) => {
@@ -2054,19 +2059,7 @@ export function createMongodbApplier(
             >);
           }
 
-          // Record rollback for this instance (only once per migration, even if multiple seed operations)
-          if (opts.currentMigrationId) {
-            const recordKey = `${collectionName}:${opts.currentMigrationId}:reverted`;
-            if (!recordedInstances.has(recordKey)) {
-              await recordMultiCollectionMigration(
-                db,
-                collectionName,
-                opts.currentMigrationId,
-                "reverted",
-              );
-              recordedInstances.add(recordKey);
-            }
-          }
+          await recordOnInstance(collectionName, "reverted");
         }
       },
     },
@@ -2215,18 +2208,7 @@ export function createMongodbApplier(
             operation.type,
           );
 
-          // Record migration for this instance (only once per migration, even if multiple operations)
-          if (opts.currentMigrationId) {
-            const recordKey = `${collectionName}:${opts.currentMigrationId}`;
-            if (!recordedInstances.has(recordKey)) {
-              await recordMultiCollectionMigration(
-                db,
-                collectionName,
-                opts.currentMigrationId,
-              );
-              recordedInstances.add(recordKey);
-            }
-          }
+          await recordOnInstance(collectionName, "applied");
         }
       },
       reverse: async (operation) => {
@@ -2243,19 +2225,7 @@ export function createMongodbApplier(
             (doc: Record<string, unknown>) => operation.down(doc, context),
           );
 
-          // Record rollback for this instance (only once per migration, even if multiple operations)
-          if (opts.currentMigrationId) {
-            const recordKey = `${collectionName}:${opts.currentMigrationId}:reverted`;
-            if (!recordedInstances.has(recordKey)) {
-              await recordMultiCollectionMigration(
-                db,
-                collectionName,
-                opts.currentMigrationId,
-                "reverted",
-              );
-              recordedInstances.add(recordKey);
-            }
-          }
+          await recordOnInstance(collectionName, "reverted");
         }
       },
     },
@@ -3466,40 +3436,15 @@ export function createMongodbApplier(
    */
   async function recordMigrationOnAllMultiModelInstances(
     operation: "applied" | "reverted",
-    multiModels: SchemasDefinition["multiModels"],
+    multiModels: NonNullable<SchemasDefinition["multiModels"]>,
   ): Promise<void> {
-    if (!opts.currentMigrationId) return;
-    if (!multiModels) return;
-
-    const modelTypes = Object.keys(multiModels);
-    const recordedKey = `${opts.currentMigrationId}:${operation}:all`;
-
-    // Prevent duplicate recording
-    if (recordedInstances.has(recordedKey)) {
-      return;
-    }
-
-    for (const modelType of modelTypes) {
+    for (const modelType of Object.keys(multiModels)) {
       const instances = await instancesOfModel(modelType);
 
-      await forEachBounded(instances, async (collectionName) => {
-        const instanceKey = `${collectionName}:${opts.currentMigrationId}:${operation}`;
-
-        // Skip if already recorded by operation handlers
-        if (recordedInstances.has(instanceKey)) return;
-
-        await recordMultiCollectionMigration(
-          db,
-          collectionName,
-          opts.currentMigrationId,
-          operation,
-        );
-
-        recordedInstances.add(instanceKey);
-      });
+      await forEachBounded(instances, (instance) =>
+        recordOnInstance(instance, operation),
+      );
     }
-
-    recordedInstances.add(recordedKey);
   }
 
   return {

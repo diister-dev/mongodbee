@@ -30,6 +30,10 @@ import {
 } from "../utils/transform-context.ts";
 import { getIrreversibleOperations } from "../builder.ts";
 import {
+  MULTI_COLLECTION_INFO_TYPE,
+  MULTI_COLLECTION_MIGRATIONS_TYPE,
+} from "../multicollection-registry.ts";
+import {
   migrationComputedField,
   parentDeclaresComputed,
   withComputedRevisionBumped,
@@ -1280,8 +1284,12 @@ export function createMemoryApplier(migration: MigrationDefinition) {
               // Skip the multi-collection's internal bookkeeping docs
               // (`_information`/`_migrations`) — mongodbee plumbing, not real
               // sub-documents (mirrors the mongodb applier).
-              if (typeof doc._type === "string" && doc._type.startsWith("_"))
+              if (
+                doc._type === MULTI_COLLECTION_INFO_TYPE ||
+                doc._type === MULTI_COLLECTION_MIGRATIONS_TYPE
+              ) {
                 continue;
+              }
               items.push({
                 doc,
                 ctx: { instanceName },

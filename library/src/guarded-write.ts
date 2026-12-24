@@ -82,6 +82,28 @@ function isOperatorRecord(value: unknown): value is Record<string, unknown> {
   );
 }
 
+/** Whether `condition` compares with undefined only, which MongoDB reads as
+ *  null: it matches every document without the field. */
+function comparesNothing(condition: unknown): boolean {
+  return (
+    condition === undefined ||
+    (isOperatorRecord(condition) &&
+      Object.values(condition).every(comparesNothing))
+  );
+}
+
+/** Whether `filter` narrows nothing its caller named, so that a delete would
+ *  take every document. The one definition behind `safeDelete`. */
+export function saysNothing(filter: Record<string, unknown>): boolean {
+  const isNothing = (part: unknown) => isPlainRecord(part) && saysNothing(part);
+  return Object.entries(filter).every(([key, value]) => {
+    if (key === "$comment") return true;
+    if (key === "$and") return Array.isArray(value) && value.every(isNothing);
+    if (key === "$or") return Array.isArray(value) && value.some(isNothing);
+    return comparesNothing(value);
+  });
+}
+
 /** The conditions every match meets, by field: top-level or under a `$and`. */
 function fieldConditions(
   filter: Record<string, unknown>,
@@ -95,6 +117,39 @@ function fieldConditions(
     }
     return key.startsWith("$") || ignored.includes(key) ? [] : [[key, value]];
   });
+}
+
+/** `filter` within `guard`. A field both name must meet the two conditions, as
+ *  in the reads: neither replaces the other, which would widen the write. */
+export function guardedFilter(
+  guard: Record<string, unknown>,
+  filter: Record<string, unknown> = {},
+): Record<string, unknown> {
+  return Object.keys(guard).some((key) => key in filter)
+    ? { $and: [guard, filter] }
+    : { ...guard, ...filter };
+}
+
+/** `guardedFilter` for an upsert, whose insert always holds the guard's own
+ *  values: a filter that may ask for others is refused. MongoDB also refuses
+ *  the same equality twice, so the guard's is the only one sent. */
+export function guardedUpsertFilter(
+  operation: string,
+  guard: Record<string, unknown>,
+  filter: Record<string, unknown>,
+): Record<string, unknown> {
+  for (const [key, condition] of fieldConditions(filter, [])) {
+    if (!(key in guard)) continue;
+    const { $eq: value = condition } = isPlainRecord(condition)
+      ? condition
+      : {};
+    if (value !== guard[key]) {
+      throw new Error(
+        `${operation}: an upsert's filter cannot constrain "${key}" to anything else than the value it inserts, which is already part of the filter. Leave "${key}" out`,
+      );
+    }
+  }
+  return { ...filter, ...guard };
 }
 
 /** The pattern of a regex condition, or undefined when it is not one, or one
