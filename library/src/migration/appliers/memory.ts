@@ -1143,7 +1143,7 @@ export function createMemoryApplier(migration: MigrationDefinition) {
               flowDocumentPrefix(operation.targetIsTyped, prefix, mapped),
               migrationId,
               operation.from.collection,
-              String(doc._id),
+              doc._id,
             );
             return mapped;
           }),
@@ -1181,7 +1181,7 @@ export function createMemoryApplier(migration: MigrationDefinition) {
                 ),
                 migrationId,
                 operation.from.collection,
-                String(doc._id),
+                doc._id,
               ),
             ),
         );
@@ -1358,7 +1358,7 @@ export function createMemoryApplier(migration: MigrationDefinition) {
                 toType,
                 migrationId,
                 source.srcColl,
-                String(doc._id),
+                doc._id,
               );
             }
             const outDoc = { ...mapped, _id: id, _type: toType, _scope: scope };

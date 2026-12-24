@@ -190,6 +190,40 @@ for (const operation of [
   });
 }
 
+test("flow consume: two documents whose _id print the same are two documents in the target", async (t) => {
+  await withDatabase(t.name, async (db) => {
+    const ids: unknown[] = [
+      4,
+      "4",
+      "string:4",
+      new m.ObjectId("66e0c8a80000000000000001"),
+      "66e0c8a80000000000000001",
+      { day: 1 },
+      { day: 2 },
+      new Date(1_000),
+      new Date(1_001),
+      m.Long.fromString("9007199254740993"),
+      m.Long.fromString("9007199254740994"),
+    ];
+    const inbox = db.collection("inbox");
+    await inbox.insertMany(ids.map((_id, n) => ({ _id, n })) as never);
+    await applier(db, 3).applyOperation({
+      type: "flow",
+      from: { collection: "inbox" },
+      into: { collection: "archive" },
+      map: ({ n }) => ({ n }),
+      sourceDisposition: "consume",
+      irreversible: true,
+    });
+    const moved = await db.collection("archive").find({}).toArray();
+    assertEquals(
+      moved.map(({ n }) => n).sort((a, b) => a - b),
+      ids.map((_, n) => n),
+    );
+    assertEquals(await inbox.countDocuments({}), 0);
+  });
+});
+
 test("flow consume: a document that stops matching after its copy stays in the source, and one that changes is copied again", async (t) => {
   await withDatabase(t.name, async (db) => {
     const inbox = db.collection<{ _id: string; label: string; open: boolean }>(

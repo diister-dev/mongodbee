@@ -2241,13 +2241,13 @@ export function createMongodbApplier(
         await ensureCollection(operation.into.collection);
 
         const copy = async (snapshots: readonly Snapshot[]) => {
-          const mapped = snapshots.map(({ document: doc }) => {
+          const mapped = snapshots.map(({ id, document: doc }) => {
             const out = operation.map({ ...doc }) as Record<string, unknown>;
             out._id = flowTargetId(
               flowDocumentPrefix(operation.targetIsTyped, prefix, out),
               migration.id,
               operation.from.collection,
-              String(doc._id),
+              id,
             );
             return out;
           });
@@ -2309,31 +2309,29 @@ export function createMongodbApplier(
         // delete those copies, batched by _id cursor.
         let lastId: unknown = undefined;
         while (true) {
-          const pageFilter =
+          const page = await writes.read(
+            source,
             lastId === undefined
               ? baseFilter
-              : { $and: [baseFilter, idAfter(lastId)] };
-          const docs = await source
-            .find(pageFilter as Record<string, unknown>)
-            .sort({ _id: 1 })
-            .limit(opts.batchSize)
-            .toArray();
-          if (docs.length === 0) break;
+              : { $and: [baseFilter, idAfter(lastId)] },
+            opts.batchSize,
+          );
+          if (page.length === 0) break;
 
-          const ids = docs.map((doc) => {
-            const out = operation.map({ ...doc }) as Record<string, unknown>;
+          const ids = page.map(({ id, document }) => {
+            const out = operation.map({ ...document });
             return flowTargetId(
               flowDocumentPrefix(operation.targetIsTyped, prefix, out),
               migration.id,
               operation.from.collection,
-              String(doc._id),
+              id,
             );
           });
           await target.deleteMany({ _id: { $in: ids } } as Record<
             string,
             unknown
           >);
-          lastId = docs[docs.length - 1]._id;
+          lastId = page[page.length - 1].id;
         }
       },
     },
@@ -2432,7 +2430,8 @@ export function createMongodbApplier(
           // One bulk existence read + one bulkWrite per page.
           const copy = async (snapshots: readonly Snapshot[]) => {
             // Compute the target shape for every source doc up front.
-            const computed = snapshots.map(({ key, document: doc }) => {
+            const computed = snapshots.map((read) => {
+              const { id: sourceId, key, document: doc } = read;
               const scope = operation.scope(doc, src.ctx);
               const mapped = operation.map
                 ? operation.map({ ...doc }, src.ctx)
@@ -2449,7 +2448,7 @@ export function createMongodbApplier(
                   toType,
                   migration.id,
                   src.coll,
-                  String(doc._id),
+                  sourceId,
                 );
               }
               const outDoc = {

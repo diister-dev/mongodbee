@@ -14,6 +14,7 @@
  * @module
  */
 
+import { BSON } from "mongodb";
 import * as v from "../../schema.ts";
 
 /**
@@ -137,6 +138,33 @@ export function deterministicSeedId(
   return prefix ? `${prefix}:${fingerprint}` : fingerprint;
 }
 
+/** A string that prints like an `_id` of another type, or like the mark below. */
+const PRINTS_LIKE_ANOTHER_TYPE =
+  /^(?:string:|\{|[0-9a-f]{24}$|[-+]?(?:\d+(?:\.\d+)?(?:e[-+]?\d+)?|NaN|Infinity)$)/i;
+
+/**
+ * An `_id` as a text no other `_id` of its collection has: the number 4 and the
+ * string "4" are two documents, and so are two `_id`s that are objects.
+ */
+export function idText(id: unknown): string {
+  if (typeof id === "string") {
+    return PRINTS_LIKE_ANOTHER_TYPE.test(id) ? `string:${id}` : id;
+  }
+  const type = (id as { _bsontype?: string } | null)?._bsontype;
+  const printsWhole =
+    typeof id === "number" ||
+    typeof id === "bigint" ||
+    type === "ObjectId" ||
+    type === "Int32" ||
+    type === "Double" ||
+    type === "Long" ||
+    type === "Decimal128";
+  // MongoDB holds 4, 4.0 and Long(4) for one `_id`: so does the number's text.
+  return printsWhole
+    ? String(id)
+    : BSON.EJSON.stringify({ _id: id }, { relaxed: false });
+}
+
 /**
  * Deterministic target `_id` for a document produced by a `flow` operation.
  *
@@ -154,12 +182,12 @@ export function flowTargetId(
   prefix: string,
   migrationId: string,
   sourceCollection: string,
-  sourceId: string,
+  sourceId: unknown,
 ): string {
   return deterministicSeedId(
     prefix,
     migrationId,
-    `flow:${sourceCollection}:${sourceId}`,
+    `flow:${sourceCollection}:${idText(sourceId)}`,
     0,
   );
 }
@@ -185,12 +213,12 @@ export function flowScopeTargetId(
   toType: string,
   migrationId: string,
   sourceCollection: string,
-  sourceId: string,
+  sourceId: unknown,
 ): string {
   return deterministicSeedId(
     toType,
     migrationId,
-    `flow_to_scope:${sourceCollection}:${sourceId}`,
+    `flow_to_scope:${sourceCollection}:${idText(sourceId)}`,
     0,
   );
 }
