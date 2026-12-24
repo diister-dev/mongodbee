@@ -836,6 +836,16 @@ export async function keepMigrationLock(db: Db): Promise<void> {
   await leases.get(db)?.ensure();
 }
 
+/** Runs `transaction` once the others of this run are over: they all write to
+ *  the lock, and side by side they would refuse each other. */
+export function inLockTurn<T>(
+  db: Db,
+  transaction: () => Promise<T>,
+): Promise<T> {
+  const lease = leases.get(db);
+  return lease ? lease.inTurn(transaction) : transaction();
+}
+
 /** Whether the history says that the run which left `applying` did not finish
  *  it: it stopped before recording it. */
 async function isUnfinished(

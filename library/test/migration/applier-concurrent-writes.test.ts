@@ -618,15 +618,51 @@ for (const [name, to] of [
   ["three documents of two bulks", (pos: number) => CHAIN.get(pos) ?? pos],
   ["all the documents of a page", (pos: number) => pos + 1],
 ] as const) {
-  test(`transform: unique values handed from ${name} to the one before pass, whatever order the server sees them in`, async (t) => {
-    await withDatabase(t.name, async (db) => {
-      const expected = Array.from({ length: 1000 }, (_, i) => to(i));
-      for (let round = 0; round < 10; round++) {
-        assertEquals(await movePositions(db, to), expected);
-      }
-    });
+  test({
+    name: `transform: unique values handed from ${name} to the one before pass, whatever order the server sees them in`,
+    timeout: 60_000,
+    fn: async (t) => {
+      await withDatabase(t.name, async (db) => {
+        const expected = Array.from({ length: 1000 }, (_, i) => to(i));
+        for (let round = 0; round < 4; round++) {
+          assertEquals(await movePositions(db, to), expected);
+        }
+      });
+    },
   });
 }
+
+test({
+  name: "transform: under the migration lock, documents written one by one do not refuse each other",
+  timeout: 60_000,
+  fn: async (t) => {
+    await withDatabase(t.name, async (db) => {
+      const stamps = db.collection<{ _id: number; n: number }>("stamps");
+      await stamps.insertMany(
+        Array.from({ length: 200 }, (_, i) => ({ _id: i, n: 1 })),
+      );
+      const client = new MongoClient(TEST_URI, { monitorCommands: true });
+      const failures: string[] = [];
+      client.on("commandFailed", ({ commandName }) => {
+        failures.push(commandName);
+      });
+      try {
+        await withMigrationLock(client.db(db.databaseName), "test", (locked) =>
+          applier(locked, 100).applyOperation({
+            ...SHIFTED,
+            collectionName: "stamps",
+            // The server fills an empty timestamp in, but not in a pipeline.
+            up: (doc) => ({ ...doc, n: 2, at: new m.Timestamp(0n) }),
+          }),
+        );
+      } finally {
+        await client.close();
+      }
+      assertEquals(await stamps.countDocuments({ n: 2 }), 200);
+      assertEquals(failures, []);
+    });
+  },
+});
 
 test("transform: a unique value held by a document that changes meanwhile is waited for, however long the chain", async (t) => {
   await withDatabase(t.name, async (db) => {

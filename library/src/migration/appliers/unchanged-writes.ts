@@ -28,6 +28,7 @@ import {
   isRetryableTransactionFailure,
   isWriteConflictError,
 } from "../../utils/retry.ts";
+import { inLockTurn } from "../migration-lock.ts";
 
 type Doc = Record<string, unknown>;
 type Raw = m.Collection<m.Document>;
@@ -309,7 +310,7 @@ export function createUnchangedWrites(db: Db): UnchangedWrites {
     const deadline = Date.now() + CONTENTION_BUDGET_MS;
     while (true) {
       try {
-        return await withSession(work, ONE_DOCUMENT);
+        return await inLockTurn(db, () => withSession(work, ONE_DOCUMENT));
       } catch (error) {
         const code = (error as { code?: unknown } | null)?.code;
         if (code === OPERATION_NOT_SUPPORTED_IN_TRANSACTION) {
