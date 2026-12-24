@@ -30,7 +30,7 @@ import type { Db } from "../mongodb.ts";
 import { PRIMARY } from "../read-preference.ts";
 import { checkTransactionEnabled, getSessionContext } from "../session.ts";
 import { createLogger } from "../utils/logger.ts";
-import { getAppliedMigrationIds } from "./history.ts";
+import { getAppliedMigrationIds } from "./state.ts";
 import { getMultiModelAppliedMigrationIds } from "./multicollection-registry.ts";
 
 const log = createLogger("migration-lock");

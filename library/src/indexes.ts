@@ -1,5 +1,4 @@
 import {
-  computePath,
   createSimpleVisitor,
   type NavigationNode,
   SchemaNavigator,
@@ -180,10 +179,9 @@ export function withIndex<
 }
 
 function fieldPathOf(node: NavigationNode): string {
-  return computePath(
-    node.context,
-    (element) => !element.toString().startsWith("$"),
-  ).join(".");
+  return node.context.path
+    .filter((element) => !element.startsWith("$"))
+    .join(".");
 }
 
 /**

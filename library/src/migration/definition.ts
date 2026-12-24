@@ -183,11 +183,41 @@ export function migrationDefinition<Schema extends SchemasDefinition>(
   };
 }
 
+/** What keeps `migrations` from being one straight chain, oldest first. */
+export function chainLinkErrors(migrations: MigrationDefinition[]): string[] {
+  const errors: string[] = [];
+  const seenIds = new Set<string>();
+
+  for (const [i, migration] of migrations.entries()) {
+    const label = `${migration.name} (${migration.id})`;
+    if (seenIds.has(migration.id)) {
+      errors.push(`Duplicate migration ID found: ${migration.id}`);
+    }
+    seenIds.add(migration.id);
+
+    if (i === 0) {
+      if (migration.parent !== null) {
+        errors.push(
+          `First migration ${label} should have no parent, but has parent ${migration.parent?.id}`,
+        );
+      }
+    } else if (migration.parent?.id !== migrations[i - 1].id) {
+      const { name, id } = migrations[i - 1];
+      errors.push(
+        `Migration ${label} parent is not the previous migration ${name} (${id}), got ${migration.parent?.id ?? "null"}`,
+      );
+    }
+  }
+
+  return errors;
+}
+
 /**
  * Validates a chain of migrations for consistency and proper linking
  *
  * This function checks that migrations are properly linked in a parent-child
- * relationship and that IDs are unique and in proper sequence.
+ * relationship, that IDs are unique, and that they are safe identifiers:
+ * letters, digits, underscore, dash and `@`, as `generateMigrationId` makes.
  *
  * @param migrations - Array of migrations in order
  * @returns Validation result with any errors found
@@ -206,53 +236,16 @@ export function validateMigrationChain(migrations: MigrationDefinition[]): {
   valid: boolean;
   errors: string[];
 } {
-  const errors: string[] = [];
-  const seenIds = new Set<string>();
-
-  for (let i = 0; i < migrations.length; i++) {
-    const migration = migrations[i];
-    const expectedParent = i > 0 ? migrations[i - 1] : null;
-
-    // Check for duplicate IDs
-    if (seenIds.has(migration.id)) {
-      errors.push(`Duplicate migration ID found: ${migration.id}`);
-    }
-    seenIds.add(migration.id);
-
-    // Check parent-child relationship
-    if (i === 0) {
-      // First migration should have no parent
-      if (migration.parent !== null) {
-        errors.push(
-          `First migration ${migration.name} (${migration.id}) should have no parent, but has parent ${migration.parent?.id}`,
-        );
-      }
-    } else {
-      // Subsequent migrations should have the previous migration as parent
-      if (migration.parent?.id !== expectedParent?.id) {
-        errors.push(
-          `Migration ${migration.name} (${migration.id}) parent is not the previous migration ${expectedParent?.name} (${expectedParent?.id})`,
-        );
-      }
-    }
-
-    // Validate ID format. Migration IDs must be safe identifiers — letters,
-    // digits, underscore, dash, and `@` (the name separator). The actual
-    // ordering relies on **lexicographic** comparison, which the
-    // generator's `YYYY_MM_DD_HHMM_<ULID>[@name]` format respects. Numeric
-    // padded ids ("001", "002", …) also satisfy this and remain valid.
-    if (!/^[a-zA-Z0-9_@-]+$/.test(migration.id)) {
+  const errors = chainLinkErrors(migrations);
+  for (const { id } of migrations) {
+    if (!/^[a-zA-Z0-9_@-]+$/.test(id)) {
       errors.push(
-        `Migration ID "${migration.id}" contains invalid characters. ` +
+        `Migration ID "${id}" contains invalid characters. ` +
           `Use only letters, digits, underscores, hyphens, and "@".`,
       );
     }
   }
-
-  return {
-    valid: errors.length === 0,
-    errors,
-  };
+  return { valid: errors.length === 0, errors };
 }
 
 /**

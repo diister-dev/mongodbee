@@ -251,15 +251,11 @@ versions also built, in auto mode only, one `<type>__type` index per type, so
 a test database reached MongoDB's 64-index limit long before the managed
 production one; opening such a collection in auto mode drops them.
 
-**Manual Control**: If you need to manually apply validators/indexes:
+**Without a migration**: `mongodbee sync` applies the validators and indexes of
+the latest migration to the database. A collection outside the chain gets its
+own when it is opened with `schemaManagement: "auto"`:
 ```typescript
-import { applySecurityToCollection, applySecurityToMultiCollection } from "@diister/mongodbee";
-
-// For regular collections
-await applySecurityToCollection(db, "users", usersSchema);
-
-// For multi-collections
-await applySecurityToMultiCollection(db, "comments_main", commentsMultiCollectionSchema);
+await collection(db, "users", usersSchema, { schemaManagement: "auto" });
 ```
 
 **Updating Indexes**: If you add new indexes to your schema:
@@ -300,7 +296,7 @@ migrate(migration) {
 
 **Accessing Version Information**:
 ```typescript
-import { getAllOperations } from "@diister/mongodbee/migration";
+import { getAllOperations } from "@diister/mongodbee/inspect";
 
 const operations = await getAllOperations(db);
 operations.forEach(op => {
@@ -342,13 +338,13 @@ import { defineConfig } from "@diister/mongodbee";
 export default defineConfig({
   database: {
     connection: {
-      uri: process.env.MONGODB_URI || "mongodb://localhost:27017",
+      uri: process.env.MONGODB_URI,
       options: {
         maxPoolSize: 10,
         connectTimeoutMS: 5000
       }
     },
-    name: process.env.MONGODB_DATABASE || "myapp"
+    name: process.env.MONGODB_DATABASE
   },
   paths: {
     migrations: "./migrations",
@@ -363,6 +359,11 @@ export default defineConfig({
 - `database.connection.uri` - MongoDB connection URI (required)
 - `database.connection.options` - MongoDB driver options (optional)
 - `database.name` - Target database name (required)
+
+Neither has a default. A command that works on the database refuses to run when
+one is missing, as when it reads an environment variable that is not set; it
+never falls back to `localhost`. `check` still validates the files, and warns
+that applied migrations were not compared (`--require-database` makes it fail).
 
 **Paths Configuration**:
 - `paths.migrations` - Directory containing migration files (default: `"./migrations"`)
@@ -380,9 +381,9 @@ You can use environment variables in your configuration:
 export default {
   database: {
     connection: {
-      uri: Deno.env.get("MONGODB_URI") || "mongodb://localhost:27017"
+      uri: process.env.MONGODB_URI
     },
-    name: Deno.env.get("MONGODB_DATABASE") || "myapp"
+    name: process.env.MONGODB_DATABASE
   },
   paths: {
     migrations: "./migrations",

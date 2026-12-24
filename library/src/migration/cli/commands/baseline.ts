@@ -7,7 +7,6 @@
  * @module
  */
 
-import process from "node:process";
 import { blue, bold, dim, green, red, yellow } from "../../../utils/colors.ts";
 import type { Db, MongoClient } from "../../../mongodb.ts";
 import type { MigrationDefinition } from "../../types.ts";
@@ -17,10 +16,7 @@ import {
   withMigrationLock,
 } from "../../migration-lock.ts";
 
-import { createMigrationClient } from "../utils/client.ts";
-import * as path from "node:path";
-
-import { loadConfig } from "../../config/loader.ts";
+import { openProject } from "../utils/project.ts";
 import { buildMigrationChain, loadAllMigrations } from "../../discovery.ts";
 import { getAppliedMigrationIds, markMigrationAsAdopted } from "../../state.ts";
 import { confirm } from "../utils/confirm.ts";
@@ -59,22 +55,10 @@ export async function baselineCommand(
   let client: MongoClient | undefined;
 
   try {
-    const cwd = options.cwd || process.cwd();
-    const config = await loadConfig({ configPath: options.configPath, cwd });
+    const project = await openProject(options);
+    client = project.client;
 
-    const migrationsDir = path.resolve(
-      cwd,
-      config.paths?.migrations || "./migrations",
-    );
-    const connectionUri =
-      config.database?.connection?.uri || "mongodb://localhost:27017";
-    const dbName = config.database?.name || "myapp";
-
-    console.log(dim(`Migrations directory: ${migrationsDir}`));
-    console.log(dim(`Database: ${dbName}`));
-    console.log();
-
-    const migrationsWithFiles = await loadAllMigrations(migrationsDir);
+    const migrationsWithFiles = await loadAllMigrations(project.migrationsDir);
     if (migrationsWithFiles.length === 0) {
       console.log(yellow("No migrations found."));
       return;
@@ -87,12 +71,8 @@ export async function baselineCommand(
       ? resolveMigrationRef(allMigrations, options.target)
       : allMigrations[allMigrations.length - 1];
 
-    client = createMigrationClient(connectionUri, config);
-    await client.connect();
-    const db = client.db(dbName);
-
     await withMigrationLock(
-      db,
+      project.db,
       "baseline",
       (locked) => recordUpTo(locked, target, allMigrations, options),
       migrationLockOptions(options),

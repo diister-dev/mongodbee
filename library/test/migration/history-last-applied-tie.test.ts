@@ -3,12 +3,12 @@ import { assertEquals } from "../+assert.ts";
 import { withDatabase } from "../+shared.ts";
 import { ObjectId } from "mongodb";
 import {
-  getCurrentState,
+  getAllMigrationStates,
   getLastAppliedMigration,
   getMigrationOperationsCollection,
   type MigrationOperation,
-  recordOperation,
-} from "../../src/migration/history.ts";
+  markMigrationAsApplied,
+} from "../../src/migration/state.ts";
 
 // One `migrate` run applies its migrations back to back, so several land on
 // the same executedAt millisecond. The last applied one used to be whichever
@@ -45,7 +45,7 @@ test("getLastAppliedMigration: same-millisecond applies resolve to the latest id
     ]);
 
     const last = await getLastAppliedMigration(db);
-    assertEquals(last?.migrationId, THIRD);
+    assertEquals(last?.id, THIRD);
   });
 });
 
@@ -59,13 +59,13 @@ test("getLastAppliedMigration: a later execution still wins over a later id", as
     ]);
 
     const last = await getLastAppliedMigration(db);
-    assertEquals(last?.migrationId, SECOND);
+    assertEquals(last?.id, SECOND);
   });
 });
 
 test("getLastAppliedMigration: a migration applied from a machine whose clock is behind is still the last one", async () => {
   await withDatabase("history-clock-behind", async (db) => {
-    await recordOperation(db, SECOND, "second", "applied");
+    await markMigrationAsApplied(db, SECOND, "second");
     const RealDate = Date;
     const behind = RealDate.now() - 60 * 60 * 1000;
     class LateDate extends RealDate {
@@ -77,17 +77,17 @@ test("getLastAppliedMigration: a migration applied from a machine whose clock is
     }
     globalThis.Date = LateDate as DateConstructor;
     try {
-      await recordOperation(db, THIRD, "third", "applied");
+      await markMigrationAsApplied(db, THIRD, "third");
     } finally {
       globalThis.Date = RealDate;
     }
 
     const last = await getLastAppliedMigration(db);
-    assertEquals(last?.migrationId, THIRD);
+    assertEquals(last?.id, THIRD);
   });
 });
 
-test("getCurrentState: two operations of one migration in the same millisecond are read in _id order, not storage order", async () => {
+test("getAllMigrationStates: two operations of one migration in the same millisecond are read in _id order, not storage order", async () => {
   await withDatabase("history-same-ms-one-migration", async (db) => {
     const at = new Date("2026-09-10T22:30:00.000Z");
     const appliedFirst = new ObjectId("66e0c8a80000000000000001");
@@ -97,7 +97,7 @@ test("getCurrentState: two operations of one migration in the same millisecond a
       { _id: appliedFirst, ...applied(THIRD, at) },
     ]);
 
-    const state = (await getCurrentState(db)).get(THIRD);
-    assertEquals(state?.status, "reverted");
+    const [state] = await getAllMigrationStates(db);
+    assertEquals(state.status, "reverted");
   });
 });

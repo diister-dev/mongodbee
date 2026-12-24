@@ -15,6 +15,7 @@
 import { test } from "../../+harness.ts";
 import { mkdir, writeFile } from "node:fs/promises";
 import { assertEquals, assertStringIncludes } from "../../+assert.ts";
+import { TEST_URI } from "../../+shared.ts";
 import { runCli, withTempDir } from "./shared.ts";
 
 const AUTO_DISCOVERED_DB = "mongodbee_test_autodiscovered";
@@ -25,7 +26,7 @@ async function writeTwoConfigs(dir: string): Promise<void> {
   await mkdir(`${dir}/migrations`, { recursive: true });
   await writeFile(`${dir}/schemas.ts`, `export default { collections: {} };\n`);
   const config = (dbName: string) =>
-    `export default { database: { connection: { uri: "mongodb://localhost:27017" }, name: "${dbName}" }, ` +
+    `export default { database: { connection: { uri: ${JSON.stringify(TEST_URI)} }, name: "${dbName}" }, ` +
     `paths: { migrations: "./migrations", schemas: "./schemas.ts" } };\n`;
   await writeFile(`${dir}/mongodbee.config.ts`, config(AUTO_DISCOVERED_DB));
   await writeFile(`${dir}/elsewhere.config.ts`, config(EXPLICIT_DB));

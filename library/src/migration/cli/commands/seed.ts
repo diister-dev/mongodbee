@@ -1,12 +1,13 @@
-import process from "node:process";
 import { blue, bold, dim, green, red, yellow } from "../../../utils/colors.ts";
 import * as path from "node:path";
 
 import { type Db, MongoClient } from "../../../mongodb.ts";
-import { loadConfig } from "../../config/loader.ts";
+import { databaseTarget, loadProject } from "../utils/project.ts";
 import { buildMigrationChain, loadAllMigrations } from "../../discovery.ts";
-import { markMigrationAsAdopted } from "../../state.ts";
-import { MIGRATION_OPERATIONS_COLLECTION } from "../../history.ts";
+import {
+  markMigrationAsAdopted,
+  MIGRATION_OPERATIONS_COLLECTION,
+} from "../../state.ts";
 import { MIGRATION_LOCK_COLLECTION } from "../../migration-lock.ts";
 import { VALIDATOR_GUARD_COLLECTION } from "../../validator-guard.ts";
 import type { DatabaseState, MigrationDefinition } from "../../types.ts";
@@ -214,12 +215,10 @@ export async function seedCommand(
       "--replay mongo runs the real migrations on the database; it has no dry run (use --replay memory --dry-run)",
     );
   }
-  const cwd = options.cwd || process.cwd();
-  const config = await loadConfig({ configPath: options.configPath, cwd });
-  const migrationsDir = path.resolve(
-    cwd,
-    config.paths?.migrations || "./migrations",
-  );
+  const { cwd, config, migrationsDir } = await loadProject(options);
+  const target = dryRun
+    ? undefined
+    : databaseTarget(config, { uri: options.uri, dbName: options.db });
   const chain = buildMigrationChain(await loadAllMigrations(migrationsDir));
   if (chain.length === 0) {
     throw new Error("No migrations found; a scenario needs a birth migration");
@@ -254,11 +253,11 @@ export async function seedCommand(
 
   let write: { state: DatabaseState; at: MigrationDefinition };
   let birth: ScenarioBirth | undefined;
-  if (replay === "memory") {
+  if (replay === "memory" || !target) {
     const run = await runScenario({ migrations: chain, scenario, at });
     printReport(run.report);
     refuseViolations(run.report);
-    if (dryRun) {
+    if (!target) {
       if (!options.json) console.log(yellow("Dry run: nothing written"));
       return;
     }
@@ -272,11 +271,7 @@ export async function seedCommand(
     write = { state: birth.state, at: birth.birth };
   }
 
-  const uri =
-    options.uri ||
-    config.database?.connection?.uri ||
-    "mongodb://localhost:27017";
-  const dbName = options.db || config.database?.name || "myapp";
+  const { uri, dbName } = target;
   const writeIndex = chain.findIndex((m) => m.id === write.at.id);
   const touched = chain.slice(
     writeIndex,

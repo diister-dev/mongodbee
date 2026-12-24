@@ -9,10 +9,7 @@
 import process from "node:process";
 import { blue, bold, dim, green, red, yellow } from "../../../utils/colors.ts";
 import type { MongoClient } from "../../../mongodb.ts";
-import { createMigrationClient } from "../utils/client.ts";
-import * as path from "node:path";
-
-import { loadConfig } from "../../config/loader.ts";
+import { openProject } from "../utils/project.ts";
 import {
   buildMigrationChain,
   getPendingMigrations,
@@ -421,28 +418,12 @@ export async function migrateCommand(
     const docsPerCollection = parseDocsPerCollection(cliArgs.docs);
     const stateRetentionRatio = parseRetention(cliArgs.retention);
 
-    // Load configuration
-    const cwd = opts.cwd || process.cwd();
-    const config = await loadConfig({ configPath: opts.configPath, cwd });
-
-    const migrationsDir = path.resolve(
-      cwd,
-      config.paths?.migrations || "./migrations",
-    );
-    const connectionUri =
-      options.connectionUri ||
-      config.database?.connection?.uri ||
-      "mongodb://localhost:27017";
-    const dbName = options.databaseName || config.database?.name || "myapp";
-
-    console.log(dim(`Migrations directory: ${migrationsDir}`));
-    console.log(dim(`Database: ${dbName}`));
-    console.log();
-
-    client = createMigrationClient(connectionUri, config);
-    await client.connect();
-
-    const db = client.db(dbName);
+    const project = await openProject(opts, {
+      uri: options.connectionUri,
+      dbName: options.databaseName,
+    });
+    client = project.client;
+    const { db } = project;
 
     // Pre-flight: refuse to start when the account cannot finish. Every
     // migration disables and restores validators with `collMod`, an action
@@ -454,7 +435,7 @@ export async function migrateCommand(
     });
 
     // Discover and load migrations
-    const migrationsWithFiles = await loadAllMigrations(migrationsDir);
+    const migrationsWithFiles = await loadAllMigrations(project.migrationsDir);
 
     if (migrationsWithFiles.length === 0) {
       console.log(yellow("⚠ No migrations found"));
@@ -468,15 +449,10 @@ export async function migrateCommand(
     console.log();
 
     // Validate that last migration matches project schema
-    const schemaPath = path.resolve(
-      cwd,
-      config.paths?.schemas || "./schemas.ts",
-    );
-
     console.log(bold("📋 Validating schema consistency..."));
     const schemaValidation = await validateMigrationChainWithProjectSchema(
       allMigrations,
-      schemaPath,
+      project.schemaPath,
     );
 
     if (schemaValidation.warnings.length > 0) {

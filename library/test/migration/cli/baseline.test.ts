@@ -23,8 +23,10 @@ import { initCommand } from "../../../src/migration/cli/commands/init.ts";
 import { generateCommand } from "../../../src/migration/cli/commands/generate.ts";
 import { migrateCommand } from "../../../src/migration/cli/commands/migrate.ts";
 import { baselineCommand } from "../../../src/migration/cli/commands/baseline.ts";
-import { getAppliedMigrationIds } from "../../../src/migration/state.ts";
-import { getMigrationOperationsCollection } from "../../../src/migration/history.ts";
+import {
+  getAppliedMigrationIds,
+  getMigrationOperationsCollection,
+} from "../../../src/migration/state.ts";
 import {
   delay,
   getMigrationPath,

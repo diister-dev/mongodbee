@@ -2,9 +2,10 @@ import { test } from "./+harness.ts";
 import { assertEquals, assertRejects } from "./+assert.ts";
 import { MongoClient } from "../src/mongodb.ts";
 import { lockedDatabases, withDatabaseDdlLock } from "../src/ddl-lock.ts";
+import { TEST_URI } from "./+shared.ts";
 
-const client = new MongoClient("mongodb://localhost:27017");
-const otherClient = new MongoClient("mongodb://localhost:27017");
+const client = new MongoClient(TEST_URI);
+const otherClient = new MongoClient(TEST_URI);
 
 function gate() {
   let open: () => void = () => {};

@@ -14,9 +14,11 @@ import {
   getMultiCollectionMigrations,
   shouldInstanceReceiveMigrationByChain,
 } from "./multicollection-registry.ts";
-import { getAppliedMigrationIdsFromHistory } from "./migration-history.ts";
 import { migrationBuilder } from "./builder.ts";
-import { getAppliedMigrationIds } from "./state.ts";
+import {
+  getAppliedMigrationIds,
+  getAppliedMigrationIdsFromHistory,
+} from "./state.ts";
 import { createLogger } from "../utils/logger.ts";
 
 const log = createLogger("catch-up");

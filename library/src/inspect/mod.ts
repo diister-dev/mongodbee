@@ -34,13 +34,11 @@ export {
   loadAllMigrations,
 } from "../migration/discovery.ts";
 export {
+  getAllMigrationStates,
   getAllOperations,
   getAppliedMigrationIds,
   MIGRATION_OPERATIONS_COLLECTION,
   type MigrationOperation,
-} from "../migration/history.ts";
-export {
-  getAllMigrationStates,
   type MigrationStateRecord,
 } from "../migration/state.ts";
 export {

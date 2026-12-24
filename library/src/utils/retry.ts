@@ -214,26 +214,3 @@ export async function retryOnWriteConflict<T>(
   // This should never be reached, but TypeScript needs it
   throw lastError || new Error("Max retries reached");
 }
-
-/**
- * Creates a retry wrapper function with preset options
- *
- * This is useful when you want to apply the same retry logic
- * to multiple operations without repeating the options.
- *
- * @param options - Default retry options
- * @returns A function that wraps operations with retry logic
- *
- * @example
- * ```typescript
- * const retryDB = createRetryWrapper({ maxRetries: 5, initialDelay: 100 });
- *
- * const result1 = await retryDB(() => collection.updateOne(...));
- * const result2 = await retryDB(() => collection.insertOne(...));
- * ```
- */
-export function createRetryWrapper(options: RetryOptions = {}) {
-  return <T>(operation: () => Promise<T>): Promise<T> => {
-    return retryOnWriteConflict(operation, options);
-  };
-}

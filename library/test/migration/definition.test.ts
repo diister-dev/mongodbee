@@ -15,6 +15,7 @@ import {
   migrationDefinition,
   validateMigrationChain,
 } from "../../src/migration/definition.ts";
+import type { MigrationDefinition } from "../../src/migration/types.ts";
 
 // ============================================================================
 // Migration Definition Tests
@@ -198,6 +199,41 @@ test("validateMigrationChain - fails on incorrect parent reference", () => {
   assert(!result.valid);
   // m2 should have m1 as parent but has null, so validation should fail
   assert(result.errors.some((e) => e.includes("parent")));
+});
+
+test("validateMigrationChain - reports a parent outside the chain, a cycle and a branch", () => {
+  const link = (id: string, parent: MigrationDefinition | null) =>
+    migrationDefinition(id, id, {
+      parent,
+      schemas: { collections: {} },
+      migrate: (builder) => builder.compile(),
+    });
+  const refused = (chain: MigrationDefinition[]) =>
+    validateMigrationChain(chain).errors.map((e) => e.split(" (")[0]);
+
+  const root = link("root", null);
+  assertEquals(refused([root, link("orphan", link("missing", null))]), [
+    "Migration orphan",
+  ]);
+  assertEquals(refused([root, link("a", root), link("b", root)]), [
+    "Migration b",
+  ]);
+
+  const first = link("first", null);
+  const second = link("second", first);
+  first.parent = second;
+  assertEquals(refused([first, second]), ["First migration first"]);
+});
+
+test("validateMigrationChain - refuses an id a filename cannot carry", () => {
+  const spaced = migrationDefinition("has spaces/and-slash", "spaced", {
+    parent: null,
+    schemas: { collections: {} },
+    migrate: (builder) => builder.compile(),
+  });
+  const { valid, errors } = validateMigrationChain([spaced]);
+  assert(!valid);
+  assert(errors[0].includes("invalid characters"));
 });
 
 test("validateMigrationChain - fails on duplicate IDs", () => {

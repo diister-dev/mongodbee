@@ -6,7 +6,6 @@
  * @module
  */
 
-import process from "node:process";
 import {
   blue,
   bold,
@@ -17,16 +16,13 @@ import {
   yellow,
 } from "../../../utils/colors.ts";
 import type { MongoClient } from "../../../mongodb.ts";
-import { createMigrationClient } from "../utils/client.ts";
-import * as path from "node:path";
-
-import { loadConfig } from "../../config/loader.ts";
+import { openProject } from "../utils/project.ts";
 import { buildMigrationChain, loadAllMigrations } from "../../discovery.ts";
 import {
   getAllMigrationStates,
+  getAllOperations,
   type MigrationStateRecord,
 } from "../../state.ts";
-import { getAllOperations } from "../../history.ts";
 import { validateMigrationChainWithProjectSchema } from "../../schema-validation.ts";
 import { migrationBuilder } from "../../builder.ts";
 import { detectInstancesNeedingCatchUp } from "../../catch-up.ts";
@@ -85,27 +81,9 @@ export async function statusCommand(
   let client: MongoClient | undefined;
 
   try {
-    // Load configuration
-    const cwd = options.cwd || process.cwd();
-    const config = await loadConfig({ configPath: options.configPath, cwd });
-
-    const migrationsDir = path.resolve(
-      cwd,
-      config.paths?.migrations || "./migrations",
-    );
-    const connectionUri =
-      config.database?.connection?.uri || "mongodb://localhost:27017";
-    const dbName = config.database?.name || "myapp";
-
-    console.log(dim(`Migrations directory: ${migrationsDir}`));
-    console.log(dim(`Database: ${dbName}`));
-    console.log();
-
-    // Connect to database
-    client = createMigrationClient(connectionUri, config);
-    await client.connect();
-
-    const db = client.db(dbName);
+    const project = await openProject(options);
+    client = project.client;
+    const { db } = project;
 
     // Read-only: report validators an interrupted run left off; `migrate`,
     // `rollback` and `sync` repair them.
@@ -119,7 +97,7 @@ export async function statusCommand(
     }
 
     // Load migrations from filesystem
-    const migrationsWithFiles = await loadAllMigrations(migrationsDir);
+    const migrationsWithFiles = await loadAllMigrations(project.migrationsDir);
 
     if (migrationsWithFiles.length === 0) {
       console.log(yellow("⚠ No migrations found"));
@@ -137,15 +115,10 @@ export async function statusCommand(
       const powerLevel = parseSimulationMode(options.mode);
       const lastN = options.last && options.last > 0 ? options.last : undefined;
 
-      const schemaPath = path.resolve(
-        cwd,
-        config.paths?.schemas || "./schemas.ts",
-      );
-
       console.log(bold("📋 Validating schema consistency..."));
       const schemaValidation = await validateMigrationChainWithProjectSchema(
         allMigrations,
-        schemaPath,
+        project.schemaPath,
       );
 
       if (schemaValidation.warnings.length > 0) {
