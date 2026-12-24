@@ -9,6 +9,7 @@
  */
 
 import { setImmediate } from "node:timers/promises";
+import { isDeepStrictEqual } from "node:util";
 import type { Collection, Document } from "mongodb";
 import type { Db } from "../../mongodb.ts";
 import type {
@@ -98,6 +99,14 @@ const log = createLogger("migration-applier");
 const YIELD_AFTER_MS = 50;
 
 const NOTHING_REFUSED: ReadonlySet<string> = new Set();
+
+const REFUSES_EVERY_DOCUMENT = { $nor: [{}] };
+
+/** The validator a collection had before a run closed it and died. */
+function closedValidatorOf(validator: Document): Document | undefined {
+  const [before, closed] = validator.$and ?? [];
+  return isDeepStrictEqual(closed, REFUSES_EVERY_DOCUMENT) ? before : undefined;
+}
 
 /**
  * Resolve the `_id` of a seed document: honour an explicit `_id`, else
@@ -491,6 +500,57 @@ export function createMongodbApplier(
       const e = error as { code?: number; codeName?: string };
       if (e?.code === 26 || e?.codeName === "NamespaceNotFound") return;
       throw error;
+    }
+  }
+
+  /**
+   * Drops `name` once `drain` says nothing is left in it. A drop takes no
+   * condition, so the collection first refuses every write: a document the
+   * application inserts between the last read and the drop gets an error
+   * instead of vanishing. It accepts writes again whenever it is not dropped;
+   * without `drain`, it is only that: an earlier run may have left it closed.
+   */
+  async function dropOnceEmpty(
+    name: string,
+    drain: (() => Promise<boolean>) | undefined,
+  ): Promise<void> {
+    const [info] = (await db
+      .listCollections({ name }, { readPreference: PRIMARY })
+      .toArray()) as { options?: Document }[];
+    if (!info) return;
+    const {
+      validator = {},
+      validationLevel = "strict",
+      validationAction = "error",
+    } = info.options ?? {};
+    const leftClosed = closedValidatorOf(validator);
+    const before = leftClosed ?? validator;
+    const reopen = () =>
+      db.command({
+        collMod: name,
+        validator: before,
+        validationLevel,
+        validationAction,
+      });
+    if (!drain) {
+      if (leftClosed) await reopen();
+      return;
+    }
+    await db.command({
+      collMod: name,
+      // The validator stays readable inside: a run may die before reopening.
+      validator: { $and: [before, REFUSES_EVERY_DOCUMENT] },
+      validationLevel: "strict",
+      validationAction: "error",
+    });
+    let dropped = false;
+    try {
+      if (await drain()) {
+        await dropToleratingMissing(name);
+        dropped = true;
+      }
+    } finally {
+      if (!dropped) await reopen();
     }
   }
 
@@ -2580,15 +2640,11 @@ export function createMongodbApplier(
           // Delete ONLY what landed: a skipped document exists nowhere else. A
           // source consumed whole goes entirely, a multi-model instance with
           // its bookkeeping documents.
-          const drained = await drainSource(
-            sourceColl,
-            baseWhere,
-            copied,
-            copy,
-            skipped,
-          );
+          const drain = () =>
+            drainSource(sourceColl, baseWhere, copied, copy, skipped);
           const whole = src.where === undefined || src.ctx.instanceName;
-          if (whole && drained) await dropToleratingMissing(src.coll);
+          const drained = await drain();
+          if (whole) await dropOnceEmpty(src.coll, drained ? drain : undefined);
         }
         reporter.done();
       },

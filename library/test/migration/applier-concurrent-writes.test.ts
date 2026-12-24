@@ -259,6 +259,76 @@ test("flow consume: a document changed, copied again, then changed back is in th
   });
 });
 
+for (const onConflict of ["error", "skip"] as const) {
+  test(`flow_to_scope consume, ${onConflict}: a document written just before the source is dropped is not dropped with it`, async (t) => {
+    await withDatabase(t.name, async (db) => {
+      const validator = { label: { $type: "string" } };
+      await db.createCollection("inbox", { validator });
+      const inbox = db.collection<{ _id: string; label: string }>("inbox");
+      await inbox.insertOne({ _id: "m:1", label: "first" });
+      if (onConflict === "skip") {
+        await db
+          .collection<{ _id: string }>("archive")
+          .insertOne({ _id: "m:2" });
+      }
+      const attempts: string[] = [];
+      const write = async (_id: string) => {
+        await inbox.insertOne({ _id, label: "late" }).then(
+          () => attempts.push("written"),
+          () => attempts.push("refused"),
+        );
+      };
+      const contended = new Proxy(db, {
+        get(target, property) {
+          const value = Reflect.get(target, property, target);
+          if (typeof value !== "function") return value;
+          if (property === "command") {
+            return async (command: Doc) => {
+              if (attempts.length === 0) await write("m:2");
+              return await target.command(command);
+            };
+          }
+          if (property !== "collection") return value.bind(target);
+          return (name: string, options?: object) => {
+            const collection = target.collection(name, options);
+            const drop = collection.drop.bind(collection);
+            collection.drop = async () => {
+              await write("m:3");
+              return await drop();
+            };
+            return collection;
+          };
+        },
+      });
+      await applier(contended, 10).applyOperation({
+        type: "flow_to_scope",
+        from: { kind: "collection", name: "inbox" },
+        into: { collection: "archive" },
+        scope: () => "tenant:1",
+        toType: () => "message",
+        onConflict,
+        sourceDisposition: "consume",
+      });
+      if (onConflict === "error") {
+        assertEquals(attempts, ["written", "refused"]);
+        assertEquals(await db.collection("archive").countDocuments(), 2);
+        assertEquals(await db.listCollections({ name: "inbox" }).toArray(), []);
+        return;
+      }
+      // The late one meets a document of the target: it stays, and so does the
+      // source, open again under its own validator.
+      assertEquals(attempts, ["written"]);
+      assertEquals(await inbox.find({}).toArray(), [
+        { _id: "m:2", label: "late" },
+      ]);
+      await inbox.insertOne({ _id: "m:4", label: "after" });
+      await assertRejects(() =>
+        inbox.insertOne({ _id: "m:5", label: 5 } as never),
+      );
+    });
+  });
+}
+
 test("flow consume: a document that stops matching after its copy stays in the source, and one that changes is copied again", async (t) => {
   await withDatabase(t.name, async (db) => {
     const inbox = db.collection<{ _id: string; label: string; open: boolean }>(
