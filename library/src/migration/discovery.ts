@@ -9,6 +9,7 @@
 
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { chainLinkErrors } from "./definition.ts";
 import type { MigrationDefinition } from "./types.ts";
 import { pathToFileUrl } from "./utils/platform.ts";
 
@@ -105,56 +106,6 @@ export async function loadAllMigrations(
 }
 
 /**
- * Validates the parent-child chain of migrations
- *
- * @param migrations - Array of migrations to validate
- * @returns Validation errors (empty array if valid)
- */
-export function validateMigrationChain(
-  migrations: MigrationDefinition[],
-): string[] {
-  const errors: string[] = [];
-
-  if (migrations.length === 0) {
-    return errors;
-  }
-
-  // Check first migration has no parent
-  if (migrations[0].parent !== null) {
-    errors.push(
-      `First migration "${migrations[0].name}" (${
-        migrations[0].id
-      }) should not have a parent`,
-    );
-  }
-
-  // Check subsequent migrations have correct parent
-  for (let i = 1; i < migrations.length; i++) {
-    const migration = migrations[i];
-    const expectedParent = migrations[i - 1];
-
-    if (migration.parent?.id !== expectedParent.id) {
-      errors.push(
-        `Migration "${migration.name}" (${migration.id}) has incorrect parent. Expected ${expectedParent.id}, got ${
-          migration.parent?.id ?? "null"
-        }`,
-      );
-    }
-  }
-
-  // Check for duplicate IDs
-  const seenIds = new Set<string>();
-  for (const migration of migrations) {
-    if (seenIds.has(migration.id)) {
-      errors.push(`Duplicate migration ID found: ${migration.id}`);
-    }
-    seenIds.add(migration.id);
-  }
-
-  return errors;
-}
-
-/**
  * Builds a migration chain from individual migrations
  *
  * This reconstructs the parent-child relationships by sorting migrations
@@ -173,8 +124,9 @@ export function buildMigrationChain(
 
   const chain = sorted.map((m) => m.migration);
 
-  // Validate the chain
-  const errors = validateMigrationChain(chain);
+  // The links only: an id already applied somewhere cannot be renamed, so its
+  // characters are validateMigrationChain's business, not a reason to refuse it.
+  const errors = chainLinkErrors(chain);
   if (errors.length > 0) {
     throw new Error(`Migration chain validation failed:\n${errors.join("\n")}`);
   }

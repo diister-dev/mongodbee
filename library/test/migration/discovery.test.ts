@@ -15,9 +15,11 @@ import {
   getPendingMigrations,
   loadAllMigrations,
   loadMigrationFile,
-  validateMigrationChain,
 } from "../../src/migration/discovery.ts";
-import { migrationDefinition } from "../../src/migration/definition.ts";
+import {
+  generateMigrationId,
+  migrationDefinition,
+} from "../../src/migration/definition.ts";
 
 // Get absolute path to the definition module for dynamic imports in temp files
 const DEFINITION_IMPORT_PATH = new URL(
@@ -256,107 +258,6 @@ test("loadAllMigrations - returns empty array for empty directory", async () => 
 });
 
 // ============================================================================
-// Chain Validation Tests
-// ============================================================================
-
-test("validateMigrationChain - passes for valid chain", () => {
-  const schemas = {
-    collections: {},
-  };
-
-  const m1 = migrationDefinition("001", "First", {
-    parent: null,
-    schemas,
-    migrate: (builder) => builder.compile(),
-  });
-
-  const m2 = migrationDefinition("002", "Second", {
-    parent: m1,
-    schemas,
-    migrate: (builder) => builder.compile(),
-  });
-
-  const errors = validateMigrationChain([m1, m2]);
-
-  assertEquals(errors.length, 0);
-});
-
-test("validateMigrationChain - detects first migration with parent", () => {
-  const schemas = {
-    collections: {},
-  };
-
-  const dummy = migrationDefinition("000", "Dummy", {
-    parent: null,
-    schemas,
-    migrate: (builder) => builder.compile(),
-  });
-
-  const m1 = migrationDefinition("001", "First", {
-    parent: dummy,
-    schemas,
-    migrate: (builder) => builder.compile(),
-  });
-
-  const errors = validateMigrationChain([m1]);
-
-  assert(errors.length > 0);
-  assert(errors.some((e) => e.includes("should not have a parent")));
-});
-
-test("validateMigrationChain - detects incorrect parent", () => {
-  const schemas = {
-    collections: {},
-  };
-
-  const m1 = migrationDefinition("001", "First", {
-    parent: null,
-    schemas,
-    migrate: (builder) => builder.compile(),
-  });
-
-  const m2 = migrationDefinition("002", "Second", {
-    parent: null, // Wrong - should be m1
-    schemas,
-    migrate: (builder) => builder.compile(),
-  });
-
-  const errors = validateMigrationChain([m1, m2]);
-
-  assert(errors.length > 0);
-  assert(errors.some((e) => e.includes("incorrect parent")));
-});
-
-test("validateMigrationChain - detects duplicate IDs", () => {
-  const schemas = {
-    collections: {},
-  };
-
-  const m1 = migrationDefinition("001", "First", {
-    parent: null,
-    schemas,
-    migrate: (builder) => builder.compile(),
-  });
-
-  const m2 = migrationDefinition("001", "Second", {
-    parent: m1,
-    schemas,
-    migrate: (builder) => builder.compile(),
-  });
-
-  const errors = validateMigrationChain([m1, m2]);
-
-  assert(errors.length > 0);
-  assert(errors.some((e) => e.includes("Duplicate")));
-});
-
-test("validateMigrationChain - returns empty for empty array", () => {
-  const errors = validateMigrationChain([]);
-
-  assertEquals(errors.length, 0);
-});
-
-// ============================================================================
 // Build Migration Chain Tests
 // ============================================================================
 
@@ -470,6 +371,20 @@ test("buildMigrationChain - throws on invalid chain", () => {
     assert(error instanceof Error);
     assert(error.message.includes("validation failed"));
   }
+});
+
+test("buildMigrationChain - an empty directory and an already generated accented id both load", () => {
+  assertEquals(buildMigrationChain([]), []);
+
+  const accented = migrationDefinition(generateMigrationId("été"), "été", {
+    parent: null,
+    schemas: { collections: {} },
+    migrate: (builder) => builder.compile(),
+  });
+  assertEquals(
+    buildMigrationChain([{ fileName: "1.ts", migration: accented }]),
+    [accented],
+  );
 });
 
 // ============================================================================
