@@ -3429,28 +3429,15 @@ export function createMongodbApplier(
    */
   async function recordMigrationOnAllMultiModelInstances(
     operation: "applied" | "reverted",
-    multiModels: SchemasDefinition["multiModels"],
+    multiModels: NonNullable<SchemasDefinition["multiModels"]>,
   ): Promise<void> {
-    if (!opts.currentMigrationId) return;
-    if (!multiModels) return;
-
-    const modelTypes = Object.keys(multiModels);
-    const recordedKey = `${opts.currentMigrationId}:${operation}:all`;
-
-    // Prevent duplicate recording
-    if (recordedInstances.has(recordedKey)) {
-      return;
-    }
-
-    for (const modelType of modelTypes) {
+    for (const modelType of Object.keys(multiModels)) {
       const instances = await instancesOfModel(modelType);
 
       await forEachBounded(instances, (instance) =>
         recordOnInstance(instance, operation),
       );
     }
-
-    recordedInstances.add(recordedKey);
   }
 
   return {

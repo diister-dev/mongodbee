@@ -147,6 +147,24 @@ test("a migration is recorded once on each instance: applied, reverted, then cau
   });
 });
 
+test("an instance a migration creates or marks holds that migration once in its history", async (t) => {
+  await withDatabase(t.name, async (db) => {
+    await db.createCollection("corner_store");
+    const { operations } = migrationBuilder({ schemas })
+      .createMultiModelInstance("shop:paris", "shop")
+      .end()
+      .markMultiModelType("corner_store", "shop")
+      .end()
+      .compile();
+    await createMongodbApplier(db, created, {
+      currentMigrationId: created.id,
+    }).applyMigration(operations, "up");
+    for (const name of ["shop:paris", "corner_store"]) {
+      assertEquals(await historyOf(db, name), [`applied ${created.id}`]);
+    }
+  });
+});
+
 test("a read error on an instance's marker is not read as 'not an instance'", async (t) => {
   await withDatabase(t.name, async (db) => {
     const lost = new Error("connection reset");

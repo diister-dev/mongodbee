@@ -292,6 +292,16 @@ test("SchemaNavigator: Tuple schema navigation", () => {
   assertEquals(secondItem.schema.type, "number");
 });
 
+test("SchemaNavigator: an exactOptional is a container, like an optional", () => {
+  const typesEntered = (schema: Parameters<SchemaNavigator["navigate"]>[0]) => {
+    const visitor = new CollectingVisitor();
+    new SchemaNavigator().navigate(schema, visitor);
+    return visitor.containers.map((node) => node.schema.type);
+  };
+  assertEquals(typesEntered(v.optional(v.string())), ["optional"]);
+  assertEquals(typesEntered(v.exactOptional(v.string())), ["exact_optional"]);
+});
+
 test("SchemaNavigator: Record schema navigation", () => {
   const navigator = new SchemaNavigator();
   const visitor = new CollectingVisitor();
