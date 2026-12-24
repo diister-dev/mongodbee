@@ -131,7 +131,7 @@ Uniquement pour nourrir le rapport art. 30. Pas de mécanique derrière. À ne m
 
 ### `notPersonal` : l'échappatoire inversée
 
-Même doctrine que `uncorrelatedSpaces` dans le moteur de corrélation : on déclare ce qu'on assume ne **pas** être personnel, avec une raison écrite. `company` sur une fiche participant en est le cas limite : le registre ST-01 le classe comme identifiant, `anonymize.ts` le supprime, une entreprise n'est pourtant pas une personne. La raison écrite dans le schéma vaut mieux qu'un silence.
+Même doctrine que `uncorrelatedSpaces` dans le moteur de corrélation : on déclare ce qu'on assume ne **pas** être personnel, avec une raison écrite. `company` sur une fiche participant en est le cas limite : il aide à identifier quelqu'un, une entreprise n'est pourtant pas une personne. La raison écrite dans le schéma vaut mieux qu'un silence.
 
 ## 4. Les champs dynamiques : la classification vit dans la donnée
 
@@ -143,7 +143,7 @@ Aucune métadonnée statique ne peut classer `fields.religion` créé par un org
 resolveDynamic: (node, ctx) => Classification | SKIP
 ```
 
-où `node` porte le chemin, la valeur, le document parent et le scope, et où Diivento répond en lisant `t` (un `typeId` `email` est un `direct`, un `checkbox` est `technical`) et la `FieldDefinition` correspondante (le futur drapeau `sensitive` de l'écart 9 du registre). Inconnu : `drop`, jamais `keep`.
+où `node` porte le chemin, la valeur, le document parent et le scope, et où Diivento répond en lisant `t` (un `typeId` `email` est un `direct`, un `checkbox` est `technical`) et la `FieldDefinition` correspondante. Inconnu : `drop`, jamais `keep`.
 
 Le point qui compte : **le seeding a besoin du même résolveur dans l'autre sens.** Générer des `fields` réalistes pour une exposition, c'est lire ses `FieldDefinition` et produire une valeur par `typeId`. Un seul hook, deux directions, exactement comme `resolve` dans valibot-mock sert aujourd'hui à la fois la corrélation et les overrides.
 
@@ -171,9 +171,7 @@ Ce qui manque et qui est neuf :
 
 Le rapport de classification est d'abord un verrou. Il peut devenir plus.
 
-L'art. 30(1)(c) demande les catégories de données par traitement, l'art. 30(1)(f) les délais d'effacement. Les deux sont dans le schéma dès que `role` et `expireAfterSeconds` y sont. Une section du registre Diivento (le tableau « Catégories de données traitées » de chaque fiche, et la ligne « Durée de conservation ») pourrait être **dérivée** plutôt que rédigée, et comparée à la version rédigée comme le gate compare le dernier snapshot de migration à `schemas.ts`.
-
-Le document 01, section 7, donne l'exemple : ST-03 décrit un bloc `identity` sur `exhibitor_contact` que le schéma actuel ne porte plus. Une section dérivée ne dériverait pas.
+L'art. 30(1)(c) demande les catégories de données par traitement, l'art. 30(1)(f) les délais d'effacement. Les deux sont dans le schéma dès que `role` et `expireAfterSeconds` y sont. Une section du registre du consommateur (les catégories de données et la durée de conservation de chaque fiche) pourrait être **dérivée** plutôt que rédigée, et comparée à la version rédigée comme le gate compare le dernier snapshot de migration à `schemas.ts`.
 
 C'est un usage secondaire. Il ne justifie pas seul le vocabulaire, mais il justifie que le rapport soit une donnée structurée et pas seulement un affichage.
 

@@ -13,7 +13,6 @@ Statut : analyse de brainstorm. Textes lus le 2026-09-01. Les citations sont rep
 | CJUE, C-413/23 P, EDPS c/ SRB, arrêt du 4 septembre 2025 | Le caractère relationnel de la donnée pseudonymisée | [fpf.org](https://fpf.org/blog/rethinking-personal-data-the-cjeus-contextual-turn-in-edps-vs-srb/), [jonesday.com](https://www.jonesday.com/en/insights/2025/09/cjeu-clarifies-scope-of-personal-data-in-edps-v-srb-decision) |
 | ENISA, Pseudonymisation techniques and best practices (2019) | Techniques et politiques, cité par l'EDPB au chapitre 5 | [enisa.europa.eu](https://www.enisa.europa.eu/publications/pseudonymisation-techniques-and-best-practices) |
 | CNIL, Guide RGPD du développeur, fiche 11 « Tester vos applications » | Données réelles en développement | [github.com/LINCnil](https://github.com/LINCnil/Guide-RGPD-du-developpeur/blob/main/11-Tester%20vos%20applications.md) |
-| Diivento, `projects/legal/rgpd/` | Registre art. 30, audit des écarts, questions ouvertes | dépôt diivento |
 
 Réserve : la version EDPB lue est celle soumise à consultation. Une version finale a pu amender des paragraphes. Les numéros de paragraphes cités ci-dessous sont ceux de cette version.
 
@@ -71,14 +70,14 @@ Ce que ça change pour l'outil : la question « le poste de dev détient-il une 
 
 > « racial or ethnic origin, political opinions, religious or philosophical beliefs, or trade union membership, and the processing of genetic data, biometric data for the purpose of uniquely identifying a natural person, data concerning health or data concerning a natural person's sex life or sexual orientation »
 
-Ce que ça change pour l'outil : une classe `sensitive` distincte des autres, avec le traitement le plus fermé par défaut. Le registre Diivento constate déjà le manque (AUDIT-ECARTS écart 9) : aucun drapeau lisible par la machine sur les champs personnalisés. La CNIL exige en plus que les données sensibles soient traitées « avec parcimonie ».
+Ce que ça change pour l'outil : une classe `sensitive` distincte des autres, avec le traitement le plus fermé par défaut. La CNIL exige en plus que les données sensibles soient traitées « avec parcimonie ».
 
 ## 2. Les obligations qui créent un besoin outillé
 
 | Article | Ce qu'il dit | Capacité outil correspondante |
 |---|---|---|
 | 5(1)(c) minimisation | « adequate, relevant and limited to what is necessary » | Projection : ne sortir que les champs nécessaires à la finalité de l'extrait. |
-| 5(1)(e) limitation de la conservation | « kept in a form which permits identification of data subjects for no longer than is necessary » | La pseudonymisation à échéance est une façon de satisfaire 5(1)(e) sans supprimer. C'est le choix de la politique de confidentialité Diivento (2 ans après l'événement). Le TTL `expireAfterSeconds` porté par `withIndex` est déjà une déclaration de durée dans le schéma. |
+| 5(1)(e) limitation de la conservation | « kept in a form which permits identification of data subjects for no longer than is necessary » | La pseudonymisation à échéance est une façon de satisfaire 5(1)(e) sans supprimer. Le TTL `expireAfterSeconds` porté par `withIndex` est déjà une déclaration de durée dans le schéma. |
 | 5(1)(f) et 32(1)(a) | La pseudonymisation et le chiffrement sont **la première mesure nommée** à l'art. 32 | La transformation elle-même. |
 | 5(2) accountability | « be able to demonstrate compliance » | Le rapport de classification. Sans lui, on ne peut pas montrer ce qui a été transformé et ce qui ne l'a pas été. |
 | 25(1) et (2) by design et by default | Pseudonymisation citée comme exemple de mesure ; « by default, only personal data which are necessary for each specific purpose » | Porter la classification dans le schéma, à côté du type et de l'index, c'est du by design au sens propre. |
@@ -153,12 +152,3 @@ Ce que ça change pour l'outil : la CNIL nomme les deux directions, dans cet ord
 | **chiffré** | Réversible avec la clé, valeur inutilisable sans. Pas une pseudonymisation au sens de l'outil : le champ garde son sens, il change de forme. | pseudonymisé |
 | **minimisé** | Champs retirés parce que non nécessaires à la finalité. | pseudonymisé |
 | **opaque** | Valeur qu'on ne sait ni générer ni transformer sans casser sa cohérence : texte chiffré, hachage, jeton. | technique |
-
-## 7. Points repérés dans le registre Diivento en lisant
-
-Ces points ne sont pas des questions d'outil, mais l'outil les rendrait visibles.
-
-- **La politique de confidentialité promet une pseudonymisation à 2 ans.** La fonction en place, `anonymize.ts`, **supprime** cinq clés bien connues. Pas de pseudonyme, pas de secret. Au sens de l'EDPB c'est une suppression partielle, pas une pseudonymisation. Les champs personnalisés ne sont pas touchés, le fichier le dit lui-même. Le rapport de classification montrerait l'écart entre la promesse et le parcours réel.
-- **ST-03 décrit `exhibitor_contact` comme portant une copie de l'identité du visiteur.** Le schéma actuel de `lead.schemas.ts` référence `participantId` et ne porte pas de bloc `identity`. Si c'est confirmé, la question ouverte 7.1 du registre (cascade de la pseudonymisation vers la fiche exposant) est en partie sans objet, et la fiche ST-03 est à jour à faire. C'est un exemple concret de dérive entre registre et schéma, celle-là même qu'une section de registre dérivée du schéma empêcherait.
-- **L'écart 7 du registre (TTL partiel par `kind` sur `+emails`)** est bloqué côté mongodbee : impossible de déclarer plusieurs index TTL sur un même champ avec des filtres partiels différents. C'est un manque de la même famille que ce document : le schéma devrait pouvoir porter la durée de conservation par discriminant.
-- **L'enveloppe chiffrée de `+emails`** (`ciphertext`, `dekRef`, `iv`, `authTag`) est le cas d'école de la classe opaque. La mémoire du chantier de corrélation garde la trace d'une migration qui a gelé `refId("dek")` contre des valeurs base64 réelles. Un transformateur naïf ferait la même erreur.
