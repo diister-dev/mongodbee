@@ -514,7 +514,7 @@ export type ScopedPaginateOptions<
   afterId?: string;
   beforeId?: string;
   sort?: m.Sort | m.SortDirection;
-  /** Scope-safe pipeline stages run server-side before pagination (lookups, addFields, …). */
+  /** Scope-safe stages run server-side on the rows once sorted (lookups, addFields, …). */
   pipeline?: (stage: ScopedStageBuilder<T>) => AggregationStage[];
   /**
    * Scope-safe stages that run BEFORE the cursor match and the `$sort`,

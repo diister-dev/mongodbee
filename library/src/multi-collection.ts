@@ -433,14 +433,18 @@ export type MultiPaginateOptions<
   afterId?: string;
   beforeId?: string;
   sort?: m.Sort | m.SortDirection;
-  /** Pipeline stages to execute server-side before pagination (lookups, addFields, etc.) */
+  /**
+   * Server-side stages (lookups, addFields, etc.) that run BEFORE the `$sort`,
+   * on every row past the cursor. With a `sortPipeline` they run after it, on
+   * the page: move what the sort needs there when a display join is slow.
+   */
   pipeline?: (stage: StageBuilder<T>) => AggregationStage[];
   /**
    * Stages that run BEFORE the cursor match and the `$sort`, so `sort`
    * may reference fields they compute (e.g. sort by a `$lookup`ed
-   * document's field). Unlike `pipeline` (which runs after the sort,
-   * lazily over ~`limit` docs), these stages run over the whole filtered
-   * set: keep them lean (join just what the sort needs). Fields they
+   * document's field). These stages run over the whole filtered set: keep
+   * them lean (join just what the sort needs). `pipeline` then runs after
+   * the sort, lazily over ~`limit` docs. Fields they
    * add survive into the returned docs. Sort keys must be scalar
    * (`$first` a lookup result before sorting on it).
    */
