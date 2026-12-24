@@ -308,13 +308,3 @@ export async function getLastAppliedMigration(
   );
   return appliedMigrations[0];
 }
-
-/**
- * Clears all migration operations (dangerous, use with caution)
- *
- * @param db - Database instance
- */
-export async function clearAllOperations(db: Db): Promise<void> {
-  const collection = getMigrationOperationsCollection(db);
-  await collection.deleteMany({});
-}

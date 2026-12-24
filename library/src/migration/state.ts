@@ -10,7 +10,6 @@
 import type { Db } from "../mongodb.ts";
 import {
   calculateMigrationState,
-  clearAllOperations,
   getAppliedMigrationIds as getAppliedIdsFromHistory,
   getCurrentState,
   getLastAppliedMigration as getLastAppliedFromHistory,
@@ -49,12 +48,6 @@ export type MigrationStateRecord = {
   /** Duration of migration execution in milliseconds */
   duration?: number;
 };
-
-/**
- * Name of the collection used to track migration state (deprecated, use history)
- * @deprecated Use history.ts instead
- */
-export const MIGRATION_STATE_COLLECTION = "mongodbee_state";
 
 /**
  * Converts a migration operation to a state record
@@ -116,34 +109,6 @@ export async function getAllMigrationStates(
     const dateB = b.appliedAt || b.revertedAt || new Date(0);
     return dateA.getTime() - dateB.getTime();
   });
-}
-
-/**
- * Gets the state of a specific migration
- */
-export async function getMigrationState(
-  db: Db,
-  migrationId: string,
-): Promise<MigrationStateRecord | null> {
-  const history = await getMigrationHistory(db, migrationId);
-
-  if (history.length === 0) {
-    return null;
-  }
-
-  const migrationName = history[0].migrationName;
-  return operationToStateRecord(migrationId, migrationName, history);
-}
-
-/**
- * Checks if a migration has been applied
- */
-export async function isMigrationApplied(
-  db: Db,
-  migrationId: string,
-): Promise<boolean> {
-  const state = await getMigrationState(db, migrationId);
-  return state?.status === "applied";
 }
 
 /**
@@ -248,13 +213,3 @@ export async function getLastAppliedMigration(
     history,
   );
 }
-
-/**
- * Clears all migration state (dangerous, use with caution)
- */
-export async function clearMigrationState(db: Db): Promise<void> {
-  await clearAllOperations(db);
-}
-
-// Re-export multi-collection functions for convenience
-export { createMultiCollectionInfo } from "./multicollection-registry.ts";
