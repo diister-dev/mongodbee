@@ -339,7 +339,8 @@ function anchorFrom(
     return id === undefined ? {} : toEnd ? { afterId: id } : { beforeId: id };
   }
   const id = move < 0.85 ? surface.idOf(row) : ghost;
-  if (move > 1.97) return { afterId: surface.idOf(row), beforeId: id };
+  // `afterId` wins.
+  if (move > 0.95) return { afterId: surface.idOf(row), beforeId: id };
   return toEnd ? { afterId: id } : { beforeId: id };
 }
 

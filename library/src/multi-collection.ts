@@ -1351,6 +1351,7 @@ export async function multiCollection<const T extends MultiCollectionSchema>(
           filter: customFilter,
           format,
         } = options || {};
+        if (afterId) beforeId = undefined;
         // Both features rewrite how the sort key is produced; combining them
         // is untested territory — refuse rather than risk a silent bad order.
         if (sortPipelineBuilder && naturalIdSort) {

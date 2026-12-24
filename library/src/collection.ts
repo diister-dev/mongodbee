@@ -1248,6 +1248,7 @@ export async function collection<
           pipeline: pipelineBuilder,
           sortPipeline: sortPipelineBuilder,
         } = options || {};
+        if (afterId) beforeId = undefined;
         const session = sessionContext.getSession();
         const readOptions = readOpts(
           session,

@@ -1823,7 +1823,7 @@ export async function scopedMultiCollection<S extends AnySchema>(
           const requestedLimit = options?.limit ?? 100;
           let limit = peek ? requestedLimit + 1 : requestedLimit;
           const afterId = options?.afterId;
-          const beforeId = options?.beforeId;
+          const beforeId = afterId ? undefined : options?.beforeId;
           const prepare = options?.prepare;
           const customFilter = options?.filter;
           const format = options?.format;
