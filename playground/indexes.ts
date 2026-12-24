@@ -2,7 +2,7 @@ import { MongoClient, collection, dbId, multiCollection } from "mongodbee";
 import { withIndex } from "../library/src/indexes.ts"
 import * as v from "mongodbee/schema.ts";
 import { ulid } from "@std/ulid";
-import { SchemaNavigator, computePath, createSimpleVisitor } from '../library/src/schema-navigator.ts';
+import { SchemaNavigator, createSimpleVisitor } from '../library/src/schema-navigator.ts';
 
 const url = 'mongodb://localhost:27017';
 const client = new MongoClient(url);
