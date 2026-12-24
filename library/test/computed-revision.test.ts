@@ -17,34 +17,34 @@ import { withDatabase } from "./+shared.ts";
 
 const Membership = defineType({
   schema: v.object({
-    participantId: withIndex(refId("participant")),
-    organizationId: refId("expo_organization"),
+    playerId: withIndex(refId("player")),
+    clubId: refId("club"),
     status: v.picklist(["active", "removed"]),
   }),
 });
 
-const Participant = defineType({
+const Player = defineType({
   schema: v.object({ name: v.string() }),
   computed: {
-    organizationIds: from("org_membership", Membership)
-      .by((m) => m.participantId)
+    clubIds: from("club_membership", Membership)
+      .by((m) => m.playerId)
       .where((m) => [m.status, "active"])
-      .collect((m) => m.organizationId)
+      .collect((m) => m.clubId)
       .distinct(),
   },
 });
 
 const schemas = {
   scopedMultiCollections: {
-    "+expositions": {
-      scope: refId("exposition"),
-      types: { participant: Participant, org_membership: Membership },
+    "+leagues": {
+      scope: refId("league"),
+      types: { player: Player, club_membership: Membership },
     },
   },
 };
 
-const SCOPE = "exposition:skewaaaaaaaaaaaaaaaaaaaaa1";
-const ORG = "expo_organization:01aaaaaaaaaaaaaaaaaaaaaaaa";
+const SCOPE = "league:skewaaaaaaaaaaaaaaaaaaaaa1";
+const CLUB = "club:01aaaaaaaaaaaaaaaaaaaaaaaa";
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -59,20 +59,20 @@ function gate() {
 }
 
 async function openWorld(db: Db) {
-  const expositions = await scopedMultiCollection(db, "+expositions", {
+  const leagues = await scopedMultiCollection(db, "+leagues", {
     schemaManagement: "auto",
-    scope: refId("exposition"),
-    types: schemas.scopedMultiCollections["+expositions"].types,
+    scope: refId("league"),
+    types: schemas.scopedMultiCollections["+leagues"].types,
   });
-  const view = expositions.scope(SCOPE);
-  const participant = await view.insertOne("participant", { name: "P" });
+  const view = leagues.scope(SCOPE);
+  const player = await view.insertOne("player", { name: "P" });
   const membership = (status: "active" | "removed") =>
-    view.insertOne("org_membership", {
-      participantId: participant,
-      organizationId: ORG,
+    view.insertOne("club_membership", {
+      playerId: player,
+      clubId: CLUB,
       status,
     });
-  return { expositions, view, participant, membership };
+  return { leagues, view, player, membership };
 }
 
 type World = Awaited<ReturnType<typeof openWorld>>;
@@ -84,13 +84,13 @@ async function interleave(
 ): Promise<void> {
   const firstWrote = gate();
   const firstMayCommit = gate();
-  const a = world.expositions.withSession(async () => {
+  const a = world.leagues.withSession(async () => {
     await first();
     firstWrote.open();
     await firstMayCommit.opened;
   });
   await firstWrote.opened;
-  const b = world.expositions.withSession(second, { retry: true });
+  const b = world.leagues.withSession(second, { retry: true });
   await Promise.race([
     b.then(
       () => {},
@@ -126,7 +126,7 @@ test("computed write skew: a write that leaves the value unchanged in its snapsh
     await interleave(
       world,
       () =>
-        world.view.updateOne("org_membership", first, { status: "removed" }),
+        world.view.updateOne("club_membership", first, { status: "removed" }),
       () => world.membership("active"),
     );
   });
@@ -139,9 +139,9 @@ test("computed write skew: two writes that each leave the value unchanged still 
     await interleave(
       world,
       () =>
-        world.view.updateOne("org_membership", first, { status: "removed" }),
+        world.view.updateOne("club_membership", first, { status: "removed" }),
       () =>
-        world.view.updateOne("org_membership", second, { status: "removed" }),
+        world.view.updateOne("club_membership", second, { status: "removed" }),
     );
   });
 });
@@ -161,7 +161,7 @@ async function withRevisionWorld(
 }
 
 async function revisionOf(world: World): Promise<number | undefined> {
-  const stored = await world.view.getById("participant", world.participant);
+  const stored = await world.view.getById("player", world.player);
   return stored._computed?._rev;
 }
 
@@ -179,7 +179,7 @@ test("computed revision: every write that recomputes a subject bumps _rev, even 
 test("computed revision: a write that touches no computed input leaves _rev alone", async (t) => {
   await withRevisionWorld(t.name, async (world) => {
     const before = await revisionOf(world);
-    await world.view.updateOne("participant", world.participant, {
+    await world.view.updateOne("player", world.player, {
       name: "Renamed",
     });
     assertEquals(await revisionOf(world), before);
@@ -190,7 +190,7 @@ test("computed revision: the application cannot write _rev", async (t) => {
   await withRevisionWorld(t.name, async (world) => {
     await assertRejects(
       () =>
-        world.view.updateOne("participant", world.participant, {
+        world.view.updateOne("player", world.player, {
           _computed: { _rev: 99 },
         } as never),
       ComputedFieldWriteError,

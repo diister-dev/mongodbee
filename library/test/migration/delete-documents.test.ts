@@ -39,8 +39,8 @@ const SCHEMAS = {
     },
   },
   scopedMultiCollections: {
-    "+expo": {
-      scope: refId("exposition"),
+    "+league": {
+      scope: refId("league"),
       types: {
         ticket: { _id: refId("ticket"), holder: v.string(), used: v.boolean() },
       },
@@ -79,15 +79,13 @@ function parentMigration(): MigrationDefinition {
         .seed([{ _id: "item:3", sku: "C", stock: 0 }])
         .end()
         .end();
-      b.createScopedMultiCollection("+expo")
+      b.createScopedMultiCollection("+league")
         .type("ticket")
-        .seed("exposition:x", [
+        .seed("league:x", [
           { _id: "ticket:1", holder: "alice", used: true },
           { _id: "ticket:2", holder: "bob", used: false },
         ])
-        .seed("exposition:y", [
-          { _id: "ticket:3", holder: "carol", used: true },
-        ])
+        .seed("league:y", [{ _id: "ticket:3", holder: "carol", used: true }])
         .end()
         .end();
       return b.compile();
@@ -178,15 +176,15 @@ test("deleteWhere on a collection: operators, irreversibility, memory and mongo 
 test("deleteWhere on a scoped type honours the scope filter and never leaves its type", async () => {
   const parent = parentMigration();
   const child = childMigration(parent, (b) => {
-    b.scopedMultiCollection("+expo")
+    b.scopedMultiCollection("+league")
       .type("ticket")
-      .deleteWhere({ used: true }, { scopeFilter: ["exposition:x"] })
+      .deleteWhere({ used: true }, { scopeFilter: ["league:x"] })
       .end()
       .end();
     return b.compile();
   });
   const { state, childOps } = await memoryStateAfter(parent, child);
-  const remaining = state.scopedMultiCollections["+expo"].content
+  const remaining = state.scopedMultiCollections["+league"].content
     .map((d) => String(d._id))
     .sort();
   assertEquals(remaining, ["ticket:2", "ticket:3"]);
@@ -203,7 +201,7 @@ test("deleteWhere on a scoped type honours the scope filter and never leaves its
     }).applyMigration(childOps, "up");
     const ids = (
       await db
-        .collection("+expo")
+        .collection("+league")
         .find({ _type: "ticket" })
         .sort({ _id: 1 })
         .toArray()
@@ -309,8 +307,8 @@ const ISOLATION = {
     },
   },
   scopedMultiCollections: {
-    "+expo": {
-      scope: refId("exposition"),
+    "+league": {
+      scope: refId("league"),
       types: {
         ticket: {
           _id: refId("ticket"),
@@ -340,20 +338,20 @@ function isolationParent(): MigrationDefinition {
         .seed([{ _id: "member:1", name: "x", flagged: true }])
         .end()
         .end();
-      b.createScopedMultiCollection("+expo")
+      b.createScopedMultiCollection("+league")
         .type("ticket")
-        .seed("exposition:a", [
+        .seed("league:a", [
           { _id: "ticket:a1", holder: "x", flagged: true },
           { _id: "ticket:a2", holder: "x", flagged: false },
         ])
-        .seed("exposition:b", [
+        .seed("league:b", [
           {
             _id: "ticket:b1",
             holder: "x",
             flagged: true,
           },
         ])
-        .seed("exposition:c", [
+        .seed("league:c", [
           {
             _id: "ticket:c1",
             holder: "x",
@@ -362,7 +360,7 @@ function isolationParent(): MigrationDefinition {
         ])
         .end()
         .type("badge")
-        .seed("exposition:a", [{ _id: "badge:a1", holder: "x", flagged: true }])
+        .seed("league:a", [{ _id: "badge:a1", holder: "x", flagged: true }])
         .end()
         .end();
       return b.compile();
@@ -397,11 +395,11 @@ async function isolationRun(
     tenants: state.multiCollections["+tenants"].content
       .map((d) => String(d._id))
       .sort(),
-    expo: state.scopedMultiCollections["+expo"].content
+    league: state.scopedMultiCollections["+league"].content
       .map((d) => String(d._id))
       .sort(),
   };
-  let mongoIds = { tenants: [] as string[], expo: [] as string[] };
+  let mongoIds = { tenants: [] as string[], league: [] as string[] };
   await withDatabase("delete-isolation", async (db) => {
     await createMongodbApplier(db, parent, {
       currentMigrationId: parent.id,
@@ -413,7 +411,7 @@ async function isolationRun(
       tenants: (await db.collection("+tenants").find({}).toArray())
         .map((d) => String(d._id))
         .sort(),
-      expo: (await db.collection("+expo").find({}).toArray())
+      league: (await db.collection("+league").find({}).toArray())
         .map((d) => String(d._id))
         .sort(),
     };
@@ -433,7 +431,7 @@ test("deleteWhere never crosses a type boundary, in a multi-collection or a scop
         .deleteWhere({ flagged: true })
         .end()
         .end();
-      b.scopedMultiCollection("+expo")
+      b.scopedMultiCollection("+league")
         .type("ticket")
         .deleteWhere({
           flagged: true,
@@ -445,7 +443,7 @@ test("deleteWhere never crosses a type boundary, in a multi-collection or a scop
   });
   const ids = await isolationRun(child, parent);
   assertEquals(ids.tenants, ["member:1"]);
-  assertEquals(ids.expo, ["badge:a1", "ticket:a2"]);
+  assertEquals(ids.league, ["badge:a1", "ticket:a2"]);
 });
 
 test("deleteWhere with a scope filter touches only the listed scopes, and reserved keys are refused", async () => {
@@ -456,12 +454,12 @@ test("deleteWhere with a scope filter touches only the listed scopes, and reserv
         parent,
         schemas: ISOLATION,
         migrate: (b) => {
-          b.scopedMultiCollection("+expo")
+          b.scopedMultiCollection("+league")
             .type("ticket")
             .deleteWhere(
-              { flagged: true, _scope: "exposition:c" },
+              { flagged: true, _scope: "league:c" },
               {
-                scopeFilter: ["exposition:a"],
+                scopeFilter: ["league:a"],
               },
             )
             .end()
@@ -500,12 +498,12 @@ test("deleteWhere with a scope filter touches only the listed scopes, and reserv
     parent,
     schemas: ISOLATION,
     migrate: (b) => {
-      b.scopedMultiCollection("+expo")
+      b.scopedMultiCollection("+league")
         .type("ticket")
         .deleteWhere(
           { flagged: true },
           {
-            scopeFilter: ["exposition:a", "exposition:b"],
+            scopeFilter: ["league:a", "league:b"],
           },
         )
         .end()
@@ -514,7 +512,7 @@ test("deleteWhere with a scope filter touches only the listed scopes, and reserv
     },
   });
   const after = await isolationRun(honest, parent);
-  assertEquals(after.expo, ["badge:a1", "ticket:a2", "ticket:c1"]);
+  assertEquals(after.league, ["badge:a1", "ticket:a2", "ticket:c1"]);
   assertEquals(after.tenants, ["member:1", "role:1"]);
 });
 
@@ -525,7 +523,7 @@ test("simulation exercises a scoped deletion and reports the unexercised one", a
     parent,
     schemas: ISOLATION,
     migrate: (b) => {
-      b.scopedMultiCollection("+expo")
+      b.scopedMultiCollection("+league")
         .type("ticket")
         .deleteWhere({
           flagged: true,
@@ -546,7 +544,7 @@ test("simulation exercises a scoped deletion and reports the unexercised one", a
     parent,
     schemas: ISOLATION,
     migrate: (b) => {
-      b.scopedMultiCollection("+expo")
+      b.scopedMultiCollection("+league")
         .type("ticket")
         .deleteWhere({
           holder: "nobody-is-called-this",

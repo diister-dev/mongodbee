@@ -12,7 +12,7 @@ import { type LogRecord, setLogSink } from "../src/utils/logger.ts";
 import { TEST_URI, withDatabase } from "./+shared.ts";
 
 const SECRET = "PII_SENTINEL_SKIPPED_7f3a";
-const SCOPE = "exposition:aaaaaaaaaaaaaaaaaaaaaaaaaa";
+const SCOPE = "league:aaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 async function capture<T>(work: () => Promise<T>) {
   const records: LogRecord[] = [];
@@ -63,16 +63,16 @@ const kinds: {
   },
   {
     kind: "scopedMultiCollection",
-    name: "+expositions",
+    name: "+leagues",
     page: async (db) => {
-      const scoped = await scopedMultiCollection(db, "+expositions", {
+      const scoped = await scopedMultiCollection(db, "+leagues", {
         schemaManagement: "auto",
-        scope: refId("exposition"),
+        scope: refId("league"),
         types: { person: { name: v.string() } },
       });
       const view = scoped.scope(SCOPE);
       await view.insertOne("person", { name: "Ada" });
-      await db.collection<StoredDocument>("+expositions").insertOne(
+      await db.collection<StoredDocument>("+leagues").insertOne(
         {
           _id: "person:invalid",
           _type: "person",

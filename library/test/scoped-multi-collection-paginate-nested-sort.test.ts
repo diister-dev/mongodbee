@@ -16,16 +16,16 @@ import { scopedMultiCollection } from "../src/scoped-multi-collection.ts";
 import * as v from "../src/schema.ts";
 import { refId } from "../src/ids.ts";
 
-const EXPO = "exposition:expoaaaaa01";
+const LEAGUE = "league:leagaaaaa01";
 
 async function makeCatalog(
   db: Parameters<Parameters<typeof withDatabase>[1]>[0],
 ) {
   return await scopedMultiCollection(db, "catalog", {
     schemaManagement: "auto",
-    scope: refId("exposition"),
+    scope: refId("league"),
     types: {
-      participant: {
+      player: {
         name: v.string(),
         // Nested object → sort target is the dot path "meta.rank".
         meta: v.object({ rank: v.number(), tier: v.string() }),
@@ -35,12 +35,12 @@ async function makeCatalog(
 }
 
 /**
- * Seed `count` participants whose nested `meta.rank` repeats (rank = floor(i/3))
+ * Seed `count` players whose nested `meta.rank` repeats (rank = floor(i/3))
  * so many docs share a sort value and the `_id` tie-breaker decides their order.
  */
 async function seed(view: any, count: number): Promise<void> {
   for (let i = 0; i < count; i++) {
-    await view.insertOne("participant", {
+    await view.insertOne("player", {
       name: `P${String(i).padStart(3, "0")}`,
       meta: { rank: Math.floor(i / 3), tier: i % 2 === 0 ? "gold" : "silver" },
     });
@@ -57,7 +57,7 @@ async function walkAll(
   let afterId: string | undefined = undefined;
   let pages = 0;
   for (let guard = 0; guard < 1000; guard++) {
-    const page = await view.paginate("participant", undefined, {
+    const page = await view.paginate("player", undefined, {
       limit,
       sort,
       afterId,
@@ -75,7 +75,7 @@ async function groundTruth(
   view: any,
   sort: Record<string, 1 | -1>,
 ): Promise<string[]> {
-  const page = await view.paginate("participant", undefined, {
+  const page = await view.paginate("player", undefined, {
     limit: 100_000,
     sort,
   });
@@ -85,7 +85,7 @@ async function groundTruth(
 test("paginate nested-path sort ASC: afterId walk over 3+ pages == Mongo's (meta.rank asc, _id asc)", async () => {
   await withDatabase("smc2-pag-nested-sort-asc", async (db) => {
     const catalog = await makeCatalog(db);
-    const view = catalog.scope(EXPO);
+    const view = catalog.scope(LEAGUE);
     await seed(view, 31); // 31 / 4 → 8 pages, well past the "3+ pages" bar
 
     const { ids: walked, pages } = await walkAll(view, { "meta.rank": 1 }, 4);
@@ -105,7 +105,7 @@ test("paginate nested-path sort ASC: afterId walk over 3+ pages == Mongo's (meta
 test("paginate nested-path sort DESC: afterId walk over 3+ pages == Mongo's (meta.rank desc, _id desc)", async () => {
   await withDatabase("smc2-pag-nested-sort-desc", async (db) => {
     const catalog = await makeCatalog(db);
-    const view = catalog.scope(EXPO);
+    const view = catalog.scope(LEAGUE);
     await seed(view, 31);
 
     const { ids: walked, pages } = await walkAll(view, { "meta.rank": -1 }, 4);
@@ -125,24 +125,24 @@ test("paginate nested-path sort DESC: afterId walk over 3+ pages == Mongo's (met
 test("paginate nested-path sort: position advances correctly across afterId pages", async () => {
   await withDatabase("smc2-pag-nested-sort-pos", async (db) => {
     const catalog = await makeCatalog(db);
-    const view = catalog.scope(EXPO);
+    const view = catalog.scope(LEAGUE);
     await seed(view, 30);
 
-    const p1 = await view.paginate("participant", undefined, {
+    const p1 = await view.paginate("player", undefined, {
       limit: 10,
       sort: { "meta.rank": 1 },
     });
     assertEquals(p1.total, 30);
     assertEquals(p1.position, 0);
 
-    const p2 = await view.paginate("participant", undefined, {
+    const p2 = await view.paginate("player", undefined, {
       limit: 10,
       sort: { "meta.rank": 1 },
       afterId: p1.data[p1.data.length - 1]._id as string,
     });
     assertEquals(p2.position, 10, "position advances under a nested-path sort");
 
-    const p3 = await view.paginate("participant", undefined, {
+    const p3 = await view.paginate("player", undefined, {
       limit: 10,
       sort: { "meta.rank": 1 },
       afterId: p2.data[p2.data.length - 1]._id as string,

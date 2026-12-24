@@ -35,9 +35,9 @@ const needs8 = await timeSeriesUnsupported();
 
 const measurement = {
   at: v.date(),
-  meta: v.object({ exposition: v.string(), point: v.string() }),
+  meta: v.object({ warehouse: v.string(), dock: v.string() }),
   scanId: v.string(),
-  participantId: v.string(),
+  parcelId: v.string(),
 };
 
 type Overrides = {
@@ -68,14 +68,14 @@ function scans(overrides: Overrides = {}) {
       : { expireAfterSeconds: 3600 }),
     indexes: (f) => [
       index(f.scanId),
-      ...(overrides.extraIndex ? [index(f.participantId)] : []),
+      ...(overrides.extraIndex ? [index(f.parcelId)] : []),
     ],
   });
 }
 
 function schemasWith(overrides?: Overrides): SchemasDefinition {
   return {
-    collections: { expositions: { name: v.string() } },
+    collections: { warehouses: { name: v.string() } },
     timeSeriesCollections: { scans: scans(overrides) },
   };
 }
@@ -86,7 +86,7 @@ function initial(): MigrationDefinition {
     schemas: schemasWith(),
     migrate: (b) =>
       b
-        .createCollection("expositions")
+        .createCollection("warehouses")
         .end()
         .createTimeSeriesCollection("scans")
         .end()
@@ -188,7 +188,7 @@ test("Time series migration: the snapshot carries the creation options and the b
   assertThrows(
     () =>
       builder.flow({
-        from: { collection: "expositions" },
+        from: { collection: "warehouses" },
         into: { collection: "scans" },
         map: (doc) => doc,
       }),
@@ -209,7 +209,7 @@ test("Time series migration: an option change is applied by updateOptions or ref
   const forgotten = migrationDefinition("001", "init", {
     parent: null,
     schemas: schemasWith(),
-    migrate: (b) => b.createCollection("expositions").end().compile(),
+    migrate: (b) => b.createCollection("warehouses").end().compile(),
   });
   const notCreated = await simulate(forgotten);
   assertEquals(notCreated.success, false);
@@ -307,7 +307,7 @@ test("Time series migration: schemas.ts drifting from the last migration is repo
   );
 
   const without = validateLastMigrationMatchesProjectSchema(last, {
-    collections: { expositions: { name: v.string() } },
+    collections: { warehouses: { name: v.string() } },
   });
   assertStringIncludes(
     without.errors.join("\n"),
@@ -355,7 +355,7 @@ test({
       assertEquals(info.type, "timeseries");
       // The regular collection of the same migration kept its validator.
       const [plain] = await db
-        .listCollections({ name: "expositions" })
+        .listCollections({ name: "warehouses" })
         .toArray();
       assert((plain as { options: { validator?: unknown } }).options.validator);
 
@@ -363,9 +363,9 @@ test({
       const collection = await timeSeriesCollection(db, "scans", scans());
       await collection.insertOne({
         at: new Date(),
-        meta: { exposition: "expo-a", point: "door-1" },
+        meta: { warehouse: "warehouse-a", dock: "gate-1" },
         scanId: "s-1",
-        participantId: "p-1",
+        parcelId: "p-1",
       });
 
       // Applying the same migration again changes nothing and loses nothing.
@@ -385,7 +385,7 @@ test({
         7200,
       );
       assertEquals(await indexNames(), [
-        "_idx_participantId_asc",
+        "_idx_parcelId_asc",
         "_idx_scanId_asc",
         "meta_1_at_1",
       ]);

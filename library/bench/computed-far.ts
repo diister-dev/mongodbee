@@ -14,9 +14,9 @@ import { getSessionContext } from "../src/session.ts";
 
 const URI = process.env.MONGODBEE_TEST_URI ?? "mongodb://localhost:27017";
 const ITERATIONS = Number(process.env.BENCH_ITERATIONS ?? "200");
-const SCOPE = "exposition:benchfar001";
+const SCOPE = "league:benchfar001";
 
-const Organization = defineType({
+const Club = defineType({
   schema: v.object({
     name: v.string(),
     status: v.picklist(["pending", "validated"]),
@@ -25,19 +25,19 @@ const Organization = defineType({
 
 const Membership = defineType({
   schema: v.object({
-    participantId: withIndex(refId("participant")),
-    organizationId: withIndex(refId("expo_organization")),
+    playerId: withIndex(refId("player")),
+    clubId: withIndex(refId("club")),
     status: v.picklist(["active", "removed"]),
   }),
 });
 
-const Participant = defineType({
+const Player = defineType({
   schema: v.object({ name: v.string() }),
   computed: {
-    validatedOrganizationIds: from("org_membership", Membership)
-      .by((m) => m.participantId)
+    validatedClubIds: from("club_membership", Membership)
+      .by((m) => m.playerId)
       .where((m) => [m.status, "active"])
-      .through("expo_organization", Organization, (m) => m.organizationId)
+      .through("club", Club, (m) => m.clubId)
       .where((o) => [o.status, "validated"])
       .collect((o) => o._id),
   },
@@ -45,12 +45,12 @@ const Participant = defineType({
 
 const schemas = {
   scopedMultiCollections: {
-    "+expositions": {
-      scope: refId("exposition"),
+    "+leagues": {
+      scope: refId("league"),
       types: {
-        participant: Participant,
-        org_membership: Membership,
-        expo_organization: Organization,
+        player: Player,
+        club_membership: Membership,
+        club: Club,
       },
     },
   },
@@ -80,36 +80,36 @@ async function timed(
 
 async function open(db: Db) {
   registerComputed(db, computedTopology(schemas));
-  const expositions = await scopedMultiCollection(db, "+expositions", {
+  const leagues = await scopedMultiCollection(db, "+leagues", {
     schemaManagement: "auto",
-    scope: refId("exposition"),
-    types: schemas.scopedMultiCollections["+expositions"].types,
+    scope: refId("league"),
+    types: schemas.scopedMultiCollections["+leagues"].types,
   });
-  return expositions.scope(SCOPE);
+  return leagues.scope(SCOPE);
 }
 
-async function organizationsWith(db: Db, count: number, members: number) {
+async function clubsWith(db: Db, count: number, members: number) {
   const view = await open(db);
-  const organizations = await view.insertMany(
-    "expo_organization",
+  const clubs = await view.insertMany(
+    "club",
     Array.from({ length: count }, (_, i) => ({
       name: `O${i}`,
       status: "validated" as const,
     })),
   );
-  const participants = await view.insertMany(
-    "participant",
+  const players = await view.insertMany(
+    "player",
     Array.from({ length: count * members }, (_, i) => ({ name: `P${i}` })),
   );
-  const memberships = participants.map((participantId, i) => ({
-    participantId,
-    organizationId: organizations[Math.floor(i / members)]!,
+  const memberships = players.map((playerId, i) => ({
+    playerId,
+    clubId: clubs[Math.floor(i / members)]!,
     status: "active" as const,
   }));
   for (let i = 0; i < memberships.length; i += 1000)
-    await view.insertMany("org_membership", memberships.slice(i, i + 1000));
+    await view.insertMany("club_membership", memberships.slice(i, i + 1000));
   await drainComputedPending(db, { limit: 100_000 });
-  return { view, organizations, participants };
+  return { view, clubs, players };
 }
 
 async function inDatabase<T>(
@@ -128,13 +128,11 @@ async function inDatabase<T>(
 async function farWrite(client: MongoClient, members: number) {
   return await inDatabase(client, `far${members}`, async (db) => {
     const count = members === 1 ? ITERATIONS : 1;
-    const { view, organizations } = await organizationsWith(db, count, members);
+    const { view, clubs } = await clubsWith(db, count, members);
     const write = await timed(ITERATIONS, (i) =>
-      view.updateOne(
-        "expo_organization",
-        organizations[i % organizations.length]!,
-        { status: i % 2 === 0 ? "pending" : "validated" },
-      ),
+      view.updateOne("club", clubs[i % clubs.length]!, {
+        status: i % 2 === 0 ? "pending" : "validated",
+      }),
     );
     const start = performance.now();
     const drained = await drainComputedPending(db, { limit: 100_000 });
@@ -148,15 +146,11 @@ async function farWrite(client: MongoClient, members: number) {
 
 async function nearLink(client: MongoClient) {
   return await inDatabase(client, "near", async (db) => {
-    const { view, organizations, participants } = await organizationsWith(
-      db,
-      ITERATIONS,
-      1,
-    );
+    const { view, clubs, players } = await clubsWith(db, ITERATIONS, 1);
     return await timed(ITERATIONS, (i) =>
-      view.insertOne("org_membership", {
-        participantId: participants[i]!,
-        organizationId: organizations[(i + 1) % organizations.length]!,
+      view.insertOne("club_membership", {
+        playerId: players[i]!,
+        clubId: clubs[(i + 1) % clubs.length]!,
         status: "active",
       }),
     );
@@ -165,17 +159,17 @@ async function nearLink(client: MongoClient) {
 
 async function concurrentLinks(client: MongoClient) {
   return await inDatabase(client, "links", async (db) => {
-    const { view, organizations } = await organizationsWith(db, 1, 1);
-    const participants = await view.insertMany(
-      "participant",
+    const { view, clubs } = await clubsWith(db, 1, 1);
+    const players = await view.insertMany(
+      "player",
       Array.from({ length: 50 }, (_, i) => ({ name: `C${i}` })),
     );
     const start = performance.now();
     await Promise.all(
-      participants.map((participantId) =>
-        view.insertOne("org_membership", {
-          participantId,
-          organizationId: organizations[0]!,
+      players.map((playerId) =>
+        view.insertOne("club_membership", {
+          playerId,
+          clubId: clubs[0]!,
           status: "active",
         }),
       ),

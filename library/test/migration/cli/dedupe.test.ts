@@ -14,8 +14,8 @@ const TEST_MONGODB_URI =
   process.env.MONGODBEE_TEST_URI ||
   "mongodb://localhost:27017";
 
-const EXPO_A = "exposition:expoaaaaa01";
-const EXPO_B = "exposition:expobbbbb02";
+const LEAGUE_A = "league:leagaaaaa01";
+const LEAGUE_B = "league:leagbbbbb02";
 
 const SEED_MIGRATION = `import { migrationDefinition } from "@diister/mongodbee/migration";
 import * as v from "valibot";
@@ -25,23 +25,23 @@ export default migrationDefinition("2026_01_01_0000_DDP01", "seed", {
   parent: null,
   schemas: {
     scopedMultiCollections: {
-      "+expositions": {
-        scope: refId("exposition"),
+      "+leagues": {
+        scope: refId("league"),
         types: { user_role: { userId: refId("user"), roleId: refId("role") } },
       },
     },
   },
   migrate(migration) {
     return migration
-      .createScopedMultiCollection("+expositions")
+      .createScopedMultiCollection("+leagues")
       .type("user_role")
-      .seed("${EXPO_A}", [
-        { _id: "user_role:a1", userId: "user:u1", roleId: "role:ORGANIZER" },
-        { _id: "user_role:a2", userId: "user:u1", roleId: "role:ORGANIZER" },
+      .seed("${LEAGUE_A}", [
+        { _id: "user_role:a1", userId: "user:u1", roleId: "role:CAPTAIN" },
+        { _id: "user_role:a2", userId: "user:u1", roleId: "role:CAPTAIN" },
         { _id: "user_role:a3", userId: "user:u1", roleId: "role:SECURITY" },
       ])
-      .seed("${EXPO_B}", [
-        { _id: "user_role:b1", userId: "user:u1", roleId: "role:ORGANIZER" },
+      .seed("${LEAGUE_B}", [
+        { _id: "user_role:b1", userId: "user:u1", roleId: "role:CAPTAIN" },
       ])
       .end()
       .end()
@@ -61,7 +61,7 @@ export const UserRole = defineType({
 
 export const schemas = {
   scopedMultiCollections: {
-    "+expositions": { scope: refId("exposition"), types: { user_role: UserRole } },
+    "+leagues": { scope: refId("league"), types: { user_role: UserRole } },
   },
 };
 `;
@@ -75,7 +75,7 @@ export default migrationDefinition("2026_01_02_0000_DDP02", "dedupe_then_unique"
   schemas,
   migrate(migration) {
     return migration
-      .scopedMultiCollection("+expositions")
+      .scopedMultiCollection("+leagues")
       .type("user_role")
       .dedupe({ by: ["userId", "roleId"], keep: "first" })
       .end()
@@ -124,10 +124,8 @@ test({
         assertEquals((await getAppliedMigrationIds(db)).length, 2);
 
         type StoredRow = { _id: string; [field: string]: unknown };
-        const expositions = db.collection<StoredRow>("+expositions");
-        const survivors = (
-          await expositions.find({ _type: "user_role" }).toArray()
-        )
+        const leagues = db.collection<StoredRow>("+leagues");
+        const survivors = (await leagues.find({ _type: "user_role" }).toArray())
           .map((row) => row._id)
           .sort();
         assertEquals(survivors, [
@@ -136,7 +134,7 @@ test({
           "user_role:b1",
         ]);
 
-        const names = (await expositions.indexes()).map((i) => i.name);
+        const names = (await leagues.indexes()).map((i) => i.name);
         assert(
           names.includes("_scope__type_user_role__idx_userId_asc_roleId_asc"),
           `missing unique index: ${names.join(", ")}`,
@@ -144,12 +142,12 @@ test({
 
         await assertRejects(
           () =>
-            expositions.insertOne({
+            leagues.insertOne({
               _id: "user_role:a9",
               _type: "user_role",
-              _scope: EXPO_A,
+              _scope: LEAGUE_A,
               userId: "user:u1",
-              roleId: "role:ORGANIZER",
+              roleId: "role:CAPTAIN",
             }),
           Error,
           "E11000",

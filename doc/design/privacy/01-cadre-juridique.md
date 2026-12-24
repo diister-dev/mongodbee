@@ -40,7 +40,7 @@ Et la conséquence qui tranche le statut du dump de développement, §22 :
 Ce que ça change pour l'outil :
 
 - La clé HMAC, la table de correspondance et la base de production sont trois formes de la même chose : de l'information supplémentaire. L'outil doit traiter la clé comme un secret au sens fort, et la jeter ou la garder est une décision de politique, pas d'implémentation.
-- Tant que la prod existe, l'extrait pseudonymisé **reste une donnée personnelle** pour Diivento. Le mot « anonymisé » ne doit pas apparaître dans l'API de l'outil pour désigner ce qu'il produit.
+- Tant que la prod existe, l'extrait pseudonymisé **reste une donnée personnelle** pour le responsable de traitement. Le mot « anonymisé » ne doit pas apparaître dans l'API de l'outil pour désigner ce qu'il produit.
 
 ### 1.3 Anonymisation, considérant 26, G29 05/2014, CNIL
 
@@ -64,7 +64,7 @@ Ce que ça change pour l'outil : la substitution champ par champ ne satisfait au
 
 La Cour juge que des données pseudonymisées peuvent être personnelles pour le responsable qui détient l'information supplémentaire et ne pas l'être pour un destinataire qui n'a aucun moyen raisonnable de réidentifier. L'appréciation se fait du point de vue de chaque acteur, en tenant compte des facteurs techniques, organisationnels et juridiques.
 
-Ce que ça change pour l'outil : la question « le poste de dev détient-il une donnée personnelle » dépend de ce que le poste de dev peut faire. S'il n'a ni la clé, ni accès à la prod, ni les moyens de recouper, la réponse penche vers non. Mais Diivento, qui a tout ça, reste responsable, et le périmètre où circule l'extrait doit être étanche. C'est exactement ce que l'EDPB appelle le **domaine de pseudonymisation** (§35 à 41) : l'ensemble des acteurs, systèmes et moyens dans lequel l'information supplémentaire ne doit pas entrer et la donnée pseudonymisée ne doit pas sortir.
+Ce que ça change pour l'outil : la question « le poste de dev détient-il une donnée personnelle » dépend de ce que le poste de dev peut faire. S'il n'a ni la clé, ni accès à la prod, ni les moyens de recouper, la réponse penche vers non. Mais le responsable de traitement, qui a tout ça, le reste, et le périmètre où circule l'extrait doit être étanche. C'est exactement ce que l'EDPB appelle le **domaine de pseudonymisation** (§35 à 41) : l'ensemble des acteurs, systèmes et moyens dans lequel l'information supplémentaire ne doit pas entrer et la donnée pseudonymisée ne doit pas sortir.
 
 ### 1.5 Catégories particulières, art. 9(1)
 
@@ -82,9 +82,9 @@ Ce que ça change pour l'outil : une classe `sensitive` distincte des autres, av
 | 5(2) accountability | « be able to demonstrate compliance » | Le rapport de classification. Sans lui, on ne peut pas montrer ce qui a été transformé et ce qui ne l'a pas été. |
 | 25(1) et (2) by design et by default | Pseudonymisation citée comme exemple de mesure ; « by default, only personal data which are necessary for each specific purpose » | Porter la classification dans le schéma, à côté du type et de l'index, c'est du by design au sens propre. |
 | 17 effacement, et 17(3)(b) et (e) exceptions | Effacement sans retard, sauf obligation légale ou défense en justice | Le parcours par sujet doit connaître une classe « à conserver pour obligation légale » (facturation 10 ans, journaux de sécurité). |
-| 20 portabilité | « structured, commonly used and machine-readable format » ; 20(4) sans nuire aux droits d'autrui | Une projection par sujet, filtrée sur ce que la personne a fourni, en excluant les champs qui se rapportent à d'autres (auteur d'un commentaire, scanneur). |
+| 20 portabilité | « structured, commonly used and machine-readable format » ; 20(4) sans nuire aux droits d'autrui | Une projection par sujet, filtrée sur ce que la personne a fourni, en excluant les champs qui se rapportent à d'autres (auteur d'un commentaire). |
 | 30(1)(c) et (f) registre | « categories of data subjects and of the categories of personal data » ; « envisaged time limits for erasure » | Les deux sont **dérivables du schéma** si la classification y est. Voir document 02, section 6. |
-| 89(1) statistiques | Pseudonymisation comme garantie ; obligation de préférer un traitement qui ne permet plus l'identification quand la finalité le permet | Les analytics post-événement doivent tourner sur des données pseudonymisées, pas sur les identités. |
+| 89(1) statistiques | Pseudonymisation comme garantie ; obligation de préférer un traitement qui ne permet plus l'identification quand la finalité le permet | Les statistiques doivent tourner sur des données pseudonymisées, pas sur les identités. |
 | 11 | Si le responsable ne peut plus identifier, il n'a pas à acquérir de quoi le faire, et les art. 15 à 20 ne s'appliquent plus | Argument pour **jeter la clé** après la pseudonymisation à échéance : l'art. 11 dit qu'on n'a pas à garder de quoi revenir en arrière. |
 
 ## 3. Ce que l'EDPB impose techniquement
@@ -115,7 +115,7 @@ Ces paragraphes sont ceux qui contraignent le design. Ils sont cités parce qu'i
 - **Pseudonymes de transaction** (§119) : un pseudonyme différent par transaction. « contributes most effectively to data minimisation and data protection by default ».
 - §121 : « the controller should define the sets of data that are to be pseudonymised consistently as small as possible ».
 
-Ce que ça change pour l'outil : le moteur de corrélation de mongodbee clé déjà ses pools sur `(espace × scope)`. Dans Diivento, `scope` est l'exposition. **La clé de pool actuelle est un pseudonyme de relation par exposition.** Clé sur l'espace seul, c'est un pseudonyme de personne. Pas de pool, c'est un pseudonyme de transaction. Le choix EDPB est déjà un paramètre existant du moteur, il suffit de l'exposer et de le nommer.
+Ce que ça change pour l'outil : le moteur de corrélation de mongodbee clé déjà ses pools sur `(espace × scope)`. Dans une application multi-locataire, `scope` est le locataire. **La clé de pool actuelle est un pseudonyme de relation par scope.** Clé sur l'espace seul, c'est un pseudonyme de personne. Pas de pool, c'est un pseudonyme de transaction. Le choix EDPB est déjà un paramètre existant du moteur, il suffit de l'exposer et de le nommer.
 
 **Le domaine.**
 
@@ -139,7 +139,7 @@ Ce que ça change pour l'outil : la CNIL nomme les deux directions, dans cet ord
 
 - **Décider ce qui est personnel.** C'est le responsable de traitement. mongodbee infère et propose, le consommateur confirme ou corrige, le rapport trace. Une inférence silencieusement acceptée serait un problème ; une inférence rapportée est une aide.
 - **Le registre, les bases légales, les durées.** Ce sont des faits de politique. L'outil peut en dériver la partie qui est dans le schéma (catégories, durées techniques), pas le reste.
-- **La garde des secrets.** HSM, partage de secret, rotation : l'outil expose une interface de source de clé, il n'en implémente pas la gouvernance. Diivento a déjà une abstraction `KekSource` pour cette forme.
+- **La garde des secrets.** HSM, partage de secret, rotation : l'outil expose une interface de source de clé, il n'en implémente pas la gouvernance.
 - **L'anonymisation au sens du considérant 26.** k-anonymat, l-diversité, confidentialité différentielle sont des propriétés de jeux de données, à évaluer par un humain. L'outil ne doit pas porter un mot qu'il ne peut pas tenir.
 
 ## 6. Vocabulaire à tenir dans l'API et la documentation

@@ -186,29 +186,29 @@ async function assertParity(
   return mongo;
 }
 
-const EXPOSITIONS: Doc[] = [
+const LEAGUES: Doc[] = [
   {
-    _id: "participant:1",
-    _type: "participant",
-    _scope: "exposition:A",
+    _id: "player:1",
+    _type: "player",
+    _scope: "league:A",
     notificationSettings: { suppressed: true },
   },
   {
-    _id: "participant:2",
-    _type: "participant",
-    _scope: "exposition:A",
+    _id: "player:2",
+    _type: "player",
+    _scope: "league:A",
     notificationSettings: { suppressed: false },
   },
   {
-    _id: "participant:3",
-    _type: "participant",
-    _scope: "exposition:B",
+    _id: "player:3",
+    _type: "player",
+    _scope: "league:B",
     notificationSettings: { suppressed: true },
   },
   {
-    _id: "exposition:A",
-    _type: "information",
-    _scope: "exposition:A",
+    _id: "league:A",
+    _type: "overview",
+    _scope: "league:A",
     notificationSettings: { suppressed: true },
   },
 ];
@@ -224,9 +224,9 @@ for (const source of ["keep", "consume"] as const) {
         b.flowToScope({
           from: {
             kind: "collection",
-            name: "+expositions",
+            name: "+leagues",
             where: {
-              _type: "participant",
+              _type: "player",
               "notificationSettings.suppressed": true,
             },
           },
@@ -234,12 +234,12 @@ for (const source of ["keep", "consume"] as const) {
           scope: (d: Doc) => d._scope as string,
           toType: () => "suppression",
           map: (d: Doc, ctx: FlowContext) => ({
-            participantId: d._id,
+            playerId: d._id,
             origin: ctx.sourceCollection,
           }),
           source,
         }),
-      { scopedMultiCollections: { "+expositions": EXPOSITIONS } },
+      { scopedMultiCollections: { "+leagues": LEAGUES } },
     );
     assertEquals(
       result.threw ? -1 : result.physical["+notifications"]?.length,
@@ -282,7 +282,7 @@ test("parity flowToScope: whole multi-collection consumed by name", async () => 
       b.flowToScope({
         from: { kind: "collection", name: "catalog" },
         into: { collection: "+scoped" },
-        scope: () => "exposition:A",
+        scope: () => "league:A",
         source: "consume",
       }),
     {
@@ -305,14 +305,14 @@ test("parity flowToScope: multiCollectionType read from a scoped collection", as
         from: {
           kind: "multiCollectionType",
           collectionName: "+legacy",
-          documentType: "participant",
+          documentType: "player",
         },
         into: { collection: "+scoped" },
         scope: (d: Doc) => d._scope as string,
         map: (d: Doc, ctx: FlowContext) => ({ ...d, from: ctx.documentType }),
         source: "consume",
       }),
-    { scopedMultiCollections: { "+legacy": EXPOSITIONS } },
+    { scopedMultiCollections: { "+legacy": LEAGUES } },
   );
 });
 
@@ -477,7 +477,7 @@ test("parity markMultiModelType: a multi-collection becomes an instance its next
   const schemas = {
     collections: {},
     multiModels: {
-      exposition: { participant: { _id: v.string(), name: v.string() } },
+      league: { player: { _id: v.string(), name: v.string() } },
     },
   } satisfies SchemasDefinition;
   await assertParity(
@@ -485,8 +485,8 @@ test("parity markMultiModelType: a multi-collection becomes an instance its next
     schemas,
     (b) =>
       b
-        .markMultiModelType("exposition:A", "exposition")
-        .type("participant")
+        .markMultiModelType("league:A", "league")
+        .type("player")
         .transform({
           up: (d: Doc) => ({ ...d, name: String(d.name).toUpperCase() }),
           down: (d: Doc) => d,
@@ -495,9 +495,7 @@ test("parity markMultiModelType: a multi-collection becomes an instance its next
         .end(),
     {
       multiCollections: {
-        "exposition:A": [
-          { _id: "participant:1", _type: "participant", name: "ann" },
-        ],
+        "league:A": [{ _id: "player:1", _type: "player", name: "ann" }],
       },
     },
   );
@@ -507,13 +505,13 @@ test("parity markMultiModelType: a missing collection is created as an empty ins
   const schemas = {
     collections: {},
     multiModels: {
-      exposition: { participant: { _id: v.string(), name: v.string() } },
+      league: { player: { _id: v.string(), name: v.string() } },
     },
   } satisfies SchemasDefinition;
   const outcome = await assertParity(
     "mark-missing",
     schemas,
-    (b) => b.markMultiModelType("exposition:Z", "exposition").end(),
+    (b) => b.markMultiModelType("league:Z", "league").end(),
     {},
   );
   assertEquals(outcome.threw, false);

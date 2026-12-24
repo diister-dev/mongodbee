@@ -61,24 +61,23 @@ test("renameCollection: temp scoped collection → final name (memory)", async (
   // The consolidation use case: a scoped collection built under a temp name is
   // renamed over the final name, carrying its scoped content.
   const state = createEmptyDatabaseState();
-  state.scopedMultiCollections["+expositions__v2"] = {
+  state.scopedMultiCollections["+leagues__v2"] = {
     content: [
-      { _id: "exposition:a", _type: "information", _scope: "exposition:a" },
-      { _id: "participant:p1", _type: "participant", _scope: "exposition:a" },
+      { _id: "league:a", _type: "overview", _scope: "league:a" },
+      { _id: "player:p1", _type: "player", _scope: "league:a" },
     ],
   };
 
   const m = migrationDefinition("001", "swap", {
     parent: null,
     schemas: S,
-    migrate: (b) =>
-      b.renameCollection("+expositions__v2", "+expositions").compile(),
+    migrate: (b) => b.renameCollection("+leagues__v2", "+leagues").compile(),
   });
   const ops = m.migrate(migrationBuilder({ schemas: S })).operations;
   await createMemoryApplier(m).applyMigration(state, ops, "up");
 
-  assertEquals(state.scopedMultiCollections["+expositions__v2"], undefined);
-  assertEquals(state.scopedMultiCollections["+expositions"]?.content.length, 2);
+  assertEquals(state.scopedMultiCollections["+leagues__v2"], undefined);
+  assertEquals(state.scopedMultiCollections["+leagues"]?.content.length, 2);
 });
 
 test("mongodb renameCollection: renames a real collection then reverses", async () => {

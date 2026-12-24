@@ -26,21 +26,21 @@ import {
 import { registerComputed } from "../src/computed-maintenance.ts";
 import type { Db } from "../src/mongodb.ts";
 
-const EXPO = "exposition:expoaaaaa01";
+const LEAGUE = "league:leagaaaaa01";
 
 const Membership = defineType({
   schema: v.object({
-    participantId: withIndex(refId("participant")),
-    organizationId: refId("expo_organization"),
+    playerId: withIndex(refId("player")),
+    clubId: refId("club"),
   }),
 });
 
-const Participant = defineType({
+const Player = defineType({
   schema: v.object({ name: v.string() }),
   computed: {
-    organizationIds: from("org_membership", Membership)
-      .by((m) => m.participantId)
-      .collect((m) => m.organizationId)
+    clubIds: from("club_membership", Membership)
+      .by((m) => m.playerId)
+      .collect((m) => m.clubId)
       .maxEntries(10),
   },
 });
@@ -49,7 +49,7 @@ function register(db: Db, schemas: ComputedSchemas): void {
   registerComputed(db, computedTopology(schemas));
 }
 
-const forged = { organizationIds: ["expo_organization:forged"] };
+const forged = { clubIds: ["club:forged"] };
 
 async function refused(
   label: string,
@@ -66,15 +66,15 @@ test("computed guard: the payload shapes an application could use to reach _comp
   const shapes: unknown[] = [
     { _computed: forged },
     { $set: { _computed: forged } },
-    { $set: { "_computed.organizationIds": [] } },
-    { $unset: { "_computed.organizationIds": "" } },
-    { $push: { "_computed.organizationIds": "expo_organization:x" } },
+    { $set: { "_computed.clubIds": [] } },
+    { $unset: { "_computed.clubIds": "" } },
+    { $push: { "_computed.clubIds": "club:x" } },
     { $inc: { "_computed.count": 1 } },
     { $setOnInsert: { _computed: forged } },
-    { $rename: { name: "_computed.organizationIds" } },
+    { $rename: { name: "_computed.clubIds" } },
     [{ $set: { _computed: forged } }],
-    [{ $unset: "_computed.organizationIds" }],
-    [{ $set: { name: "$_computed.organizationIds" } }],
+    [{ $unset: "_computed.clubIds" }],
+    [{ $set: { name: "$_computed.clubIds" } }],
   ];
   for (const shape of shapes) {
     assertThrows(() => refuseComputedWrite(shape), ComputedFieldWriteError);
@@ -92,49 +92,49 @@ test("computed guard: the payload shapes an application could use to reach _comp
 test("computed guard: a collection refuses every write that touches _computed", async (t) => {
   await withDatabase(t.name, async (db) => {
     register(db, {
-      collections: { participants: Participant, org_membership: Membership },
+      collections: { players: Player, club_membership: Membership },
     });
-    const participants = await collection(db, "participants", Participant);
-    const id = await participants.insertOne({ name: "Ada" });
+    const players = await collection(db, "players", Player);
+    const id = await players.insertOne({ name: "Ada" });
 
     await refused("insertOne", () =>
-      participants.insertOne({ name: "Bob", _computed: forged } as never),
+      players.insertOne({ name: "Bob", _computed: forged } as never),
     );
     await refused("insertMany", () =>
-      participants.insertMany([{ name: "Bob", _computed: forged }] as never),
+      players.insertMany([{ name: "Bob", _computed: forged }] as never),
     );
     await refused("updateOne $set", () =>
-      participants.updateOne({ _id: id }, {
-        $set: { "_computed.organizationIds": [] },
+      players.updateOne({ _id: id }, {
+        $set: { "_computed.clubIds": [] },
       } as never),
     );
     await refused("updateOne $unset", () =>
-      participants.updateOne({ _id: id }, {
+      players.updateOne({ _id: id }, {
         $unset: { _computed: "" },
       } as never),
     );
     await refused("updateOne pipeline", () =>
-      participants.updateOne({ _id: id }, [
+      players.updateOne({ _id: id }, [
         { $set: { _computed: forged } },
       ] as never),
     );
     await refused("updateMany", () =>
-      participants.updateMany({}, { $set: { _computed: forged } } as never),
+      players.updateMany({}, { $set: { _computed: forged } } as never),
     );
     await refused("replaceOne", () =>
-      participants.replaceOne(
+      players.replaceOne(
         { _id: id } as never,
         { name: "Ada", _computed: forged } as never,
       ),
     );
     await refused("findOneAndUpdate", () =>
-      participants.findOneAndUpdate(
+      players.findOneAndUpdate(
         { _id: id } as never,
         { $set: { _computed: forged } } as never,
       ),
     );
     await refused("findOneAndReplace", () =>
-      participants.findOneAndReplace(
+      players.findOneAndReplace(
         { _id: id } as never,
         { name: "Ada", _computed: forged } as never,
       ),
@@ -145,7 +145,7 @@ test("computed guard: a collection refuses every write that touches _computed", 
         {
           updateOne: {
             filter: { _id: id },
-            update: { $set: { "_computed.organizationIds": [] } },
+            update: { $set: { "_computed.clubIds": [] } },
           },
         },
       ],
@@ -159,15 +159,13 @@ test("computed guard: a collection refuses every write that touches _computed", 
       ],
     ];
     for (const operations of bulkShapes) {
-      await refused("bulkWrite", () =>
-        participants.bulkWrite(operations as never),
-      );
+      await refused("bulkWrite", () => players.bulkWrite(operations as never));
     }
 
-    const stored = await participants.getById(id);
+    const stored = await players.getById(id);
     assertEquals(
       computedValues((stored as { _computed?: unknown })._computed),
-      { organizationIds: [] },
+      { clubIds: [] },
       "only the truth reached the document, never the forged value",
     );
   });
@@ -175,49 +173,49 @@ test("computed guard: a collection refuses every write that touches _computed", 
 
 test("computed guard: a multi-collection refuses every write that touches _computed", async (t) => {
   await withDatabase(t.name, async (db) => {
-    const model = defineModel("expo", {
-      schema: { participant: Participant, org_membership: Membership },
+    const model = defineModel("league", {
+      schema: { player: Player, club_membership: Membership },
     });
-    register(db, { multiCollections: { expo: model.schema } });
-    const expo = await multiCollection(db, "expo", model);
-    const id = await expo.insertOne("participant", { name: "Ada" });
+    register(db, { multiCollections: { league: model.schema } });
+    const league = await multiCollection(db, "league", model);
+    const id = await league.insertOne("player", { name: "Ada" });
 
     await refused("insertOne", () =>
-      expo.insertOne("participant", {
+      league.insertOne("player", {
         name: "Bob",
         _computed: forged,
       } as never),
     );
     await refused("updateOne", () =>
-      expo.updateOne("participant", id, { _computed: forged } as never),
+      league.updateOne("player", id, { _computed: forged } as never),
     );
     await refused("updateWhere", () =>
-      expo.updateWhere(
-        "participant",
+      league.updateWhere(
+        "player",
         { _id: id },
         { _computed: forged } as never,
         {} as never,
       ),
     );
     await refused("findOneAndUpdate", () =>
-      expo.findOneAndUpdate(
-        "participant",
+      league.findOneAndUpdate(
+        "player",
         { _id: id },
         { _computed: forged } as never,
         {} as never,
       ),
     );
     await refused("updateMany", () =>
-      expo.updateMany({
-        participant: { [id]: { _computed: forged } },
+      league.updateMany({
+        player: { [id]: { _computed: forged } },
       } as never),
     );
 
-    const stored = await expo.findOne("participant", { _id: id });
+    const stored = await league.findOne("player", { _id: id });
     assertEquals(
       computedValues((stored as { _computed?: unknown } | null)?._computed),
       {
-        organizationIds: [],
+        clubIds: [],
       },
     );
   });
@@ -227,31 +225,31 @@ test("computed guard: a scoped view refuses every write that touches _computed",
   await withDatabase(t.name, async (db) => {
     register(db, {
       scopedMultiCollections: {
-        "+expositions": {
-          types: { participant: Participant, org_membership: Membership },
+        "+leagues": {
+          types: { player: Player, club_membership: Membership },
         },
       },
     });
-    const scoped = await scopedMultiCollection(db, "+expositions", {
+    const scoped = await scopedMultiCollection(db, "+leagues", {
       schemaManagement: "auto",
-      scope: refId("exposition"),
-      types: { participant: Participant, org_membership: Membership },
+      scope: refId("league"),
+      types: { player: Player, club_membership: Membership },
     });
-    const view = scoped.scope(EXPO);
-    const id = await view.insertOne("participant", { name: "Ada" });
+    const view = scoped.scope(LEAGUE);
+    const id = await view.insertOne("player", { name: "Ada" });
 
     await refused("insertOne", () =>
-      view.insertOne("participant", {
+      view.insertOne("player", {
         name: "Bob",
         _computed: forged,
       } as never),
     );
     await refused("updateOne", () =>
-      view.updateOne("participant", id, { _computed: forged } as never),
+      view.updateOne("player", id, { _computed: forged } as never),
     );
     await refused("updateWhere", () =>
       view.updateWhere(
-        "participant",
+        "player",
         { _id: id },
         { _computed: forged } as never,
         {} as never,
@@ -259,7 +257,7 @@ test("computed guard: a scoped view refuses every write that touches _computed",
     );
     await refused("findOneAndUpdate", () =>
       view.findOneAndUpdate(
-        "participant",
+        "player",
         { _id: id },
         { _computed: forged } as never,
         {} as never,
@@ -267,15 +265,15 @@ test("computed guard: a scoped view refuses every write that touches _computed",
     );
     await refused("updateMany", () =>
       view.updateMany({
-        participant: { [id]: { _computed: forged } },
+        player: { [id]: { _computed: forged } },
       } as never),
     );
 
-    const stored = await view.findOne("participant", { _id: id });
+    const stored = await view.findOne("player", { _id: id });
     assertEquals(
       computedValues((stored as { _computed?: unknown } | null)?._computed),
       {
-        organizationIds: [],
+        clubIds: [],
       },
     );
   });

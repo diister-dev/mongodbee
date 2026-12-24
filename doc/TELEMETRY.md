@@ -173,7 +173,7 @@ operations in the dashboard.
 | `mongodbee.reader.outcome` | `hit`, `load`, or `bypass` when the limits kept the value out of the cache | `hit` |
 | `mongodbee.reader.keys` | Keys asked of a `many()` call | `12` |
 | `mongodbee.reader.discarded` | `true` when a write invalidated the entry while it loaded, so it was not kept | `true` |
-| `db.namespace`, `db.collection.name` | As for operation spans (query readers only) | `+expositions` |
+| `db.namespace`, `db.collection.name` | As for operation spans (query readers only) | `+leagues` |
 
 Arguments and keys are never recorded: they are user ids and scopes.
 

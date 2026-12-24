@@ -1,49 +1,43 @@
 # Readers: declared reads, cached at the right level, invalidated by the database
 
-Status: proposal, revision 3, 2026-09-29. Steps 1 and 2 of section 14 are
-implemented on `feat/readers`, with `primeFrom` for singleton readers (section
-3.5) and reader spans (section 12.1, `doc/TELEMETRY.md`). Template-typed refIds
-(step 0) are not done: swapped string arguments still compile. Diivento's
-branch `feat/readers` runs its exposition permission providers (participant
-roles, org memberships, lead, map, programme org space) on five readers: on
-real data, one request calling the five providers makes 4 reads and 6 hits
-where it made about 11 reads. The implementation went through three more
+Status: proposal, revision 3. Steps 1 and 2 of section 14 are implemented,
+with `primeFrom` for singleton readers (section 3.5) and reader spans (section
+12.1, `doc/TELEMETRY.md`). Template-typed refIds (step 0) are not done: swapped
+string arguments still compile. The implementation went through three more
 reviews (two adversarial, one overall); this text describes what was built,
 where it differs from the plan.
-Revisions 2 and 3 each follow an adversarial review that rewrote five real
-Diivento loaders against the previous revision and typechecked the result;
-section 16 lists what each review changed and why.
+Revisions 2 and 3 each follow an adversarial review that wrote realistic
+loaders against the previous revision and typechecked the result; section 16
+lists what each review changed and why.
 
 ## 1. The problem
 
-Diivento spends most of an API call's time before its business logic runs: a
-permission preamble of about 17 sequential Mongo round-trips on `develop`
-(3 to 5 on the unmerged performance branch), plus the BSON decoding of each
-answer, which alone is about half of the API's CPU. Two independent cache
-reports (2026-09-29) reach the same conclusions:
+An application that checks permissions on every call tends to load the same
+small facts first: who the user is, which memberships they hold, what their
+roles grant, how the tenant is configured. Each fact is one round trip, often
+sequential, and each answer has its BSON to decode. Two levers follow:
 
-- the first lever is a **per-request** memo (L0);
-- the lever that pays the most is a **per-process** cache (L1) of permission
+- the first is a **per-request** memo (L0);
+- the one that pays the most is a **per-process** cache (L1) of permission
   facts and reference data, and only if its invalidation comes from MongoDB
   itself, through a change stream, because only the database sees every
-  writer (two clusters, the worker, raw driver writes, migrations);
-- the same change stream should carry the future real-time signals.
+  writer (other processes, workers, raw driver writes, migrations);
+- the same change stream should carry real-time signals.
 
-Two L0 implementations now exist side by side:
+There are two usual ways to build L0:
 
-| | `withRequestContext` memo (mongodbee, merged) | `requestScoped` (Diivento performance branch) |
+| | `withRequestContext` memo (mongodbee) | hand-wrapped loaders |
 |---|---|---|
 | What is cached | every identical `find`/`findOne`/`getById`/`aggregate` | explicitly wrapped loaders |
-| Key | the exact query | a business key (`userId`, `expositionId`) |
-| Invalidation | automatic, on any write | manual `forget…` calls in repositories |
+| Key | the exact query | a business key (`userId`, `leagueId`) |
+| Invalidation | automatic, on any write | manual `forget…` calls next to the writes |
 | Copies | yes | no, callers share the object |
 | Methods | GET and HEAD only | every method |
 
-The manual side already misses writes: `expositions.repository.ts` `update`,
-`updateBrand` and the eight raw lifecycle writes never forget the information
-entry, and `scans.events.ts` rewrites participants without a forget. For a
-permission fact that is a stale grant for the rest of the request today, and
-until a TTL once an L1 exists.
+Manual invalidation misses writes by construction: a write added later, a raw
+write or an event handler has to remember a `forget` call, and nothing fails
+when it does not. For a permission fact that is a stale grant for the rest of
+the request, and until a TTL once an L1 exists.
 
 A **reader** gives the business key and the priming of the second column with
 the automatic invalidation of the first, and scales from L0 to L1.
@@ -76,43 +70,43 @@ putting personal data anywhere but process memory.
 
 ### 3.1 Query readers
 
-Every fact the permission preamble needs is "the documents of one type, in one
+Most facts a permission check needs are "the documents of one type, in one
 scope, whose field equals the argument". It is declared with the computed-field
 builder and a `select` terminal:
 
 ```ts
 import { from, reader } from "@diister/mongodbee";
 
-const Expo = scoped(ExpositionModel, refId("exposition"));
+const League = scoped(LeagueModel, refId("league"));
 
 export const participationsOf = reader(
   "participations-of-user",
-  from(Expo, "participant")
-    .by((p) => p.personRef.userId)
-    .where((p) => [p.personRef.kind, "user"])
-    .select(["status", "personRef"]),
+  from(League, "player")
+    .by((p) => p.holder.userId)
+    .where((p) => [p.holder.kind, "user"])
+    .select(["status", "holder"]),
 );
 
-export const entrepriseMemberships = reader(
-  "entreprise-memberships-of-user",
+export const sponsorMemberships = reader(
+  "sponsor-memberships-of-user",
   from("member", MemberType)
     .by((m) => m.userId)
     .where((m) => [m.status, ["active", "invited"]])
-    .select(["tenantId", "role", "status"]),
+    .select(["sponsorId", "role", "status"]),
 );
 
-export const orgRoleByKey = reader(
-  "org-role-by-key",
-  from(Expo, "expo_role").by((r) => r.key).one().select(["permissions"]),
+export const roleByKey = reader(
+  "role-by-key",
+  from(League, "role").by((r) => r.key).one().select(["permissions"]),
 );
 
-export const expositionInformation = reader(
-  "exposition-information",
-  from(Expo, "information").one().select(["name", "entreprise", "modules"]),
+export const leagueOverview = reader(
+  "league-overview",
+  from(League, "overview").one().select(["name", "season"]),
 );
 
-const rows = await participationsOf(expositionId, userId);
-const roles = await orgRoleByKey.many(expositionId, roleKeys);
+const rows = await participationsOf(leagueId, userId);
+const roles = await roleByKey.many(leagueId, roleKeys);
 roles.get("staff");
 ```
 
@@ -120,13 +114,13 @@ roles.get("staff");
   file that declares both computed fields and readers imports one `from`.
 - **Arguments are derived**: the scope first when the source is scoped, then
   the `by` value. The scope comes from a typed handle, `scoped(Model,
-  refId("exposition"))`, shared with `schemas.ts`, because a model alone does
+  refId("league"))`, shared with `schemas.ts`, because a model alone does
   not know it is scoped. With template-typed refIds, swapping
-  `(expositionId, userId)` does not compile.
+  `(leagueId, userId)` does not compile.
 - **The value is derived**: `DeepReadonly<Pick<Doc, "_id" | selected>>[]`
   ordered by `_id`, or one document or `null` with `.one()` (on its own for a
-  singleton such as `information`, or after `.by()` for a unique key). A field
-  that is not selected is not in the type and not in memory: `invitationToken`
+  singleton such as `overview`, or after `.by()` for a unique key). A field
+  that is not selected is not in the type and not in memory: `inviteToken`
   cannot reach a cache.
 - `select` is required: a reader over full documents is what made narrowing
   unsafe in revision 1, and what puts tokens in memory. It takes top-level
@@ -153,7 +147,7 @@ roles.get("staff");
   `through()` or `sameScope()`, which belong to computed fields, they do not
   typecheck.
 - The load uses the full filter, `where` included, so partial indexes serve it
-  (Diivento's `personRef.userId` index is partial on `kind: "user"`).
+  (an index on `holder.userId` partial on `kind: "user"`, for example).
   Registration checks that a declared index leads with the `by` field, as the
   computed topology does; it does not yet check the scope prefix nor the
   partial filter against the `where`.
@@ -163,20 +157,16 @@ roles.get("staff");
 A fact combining several types is a function **over other readers only**:
 
 ```ts
-export const affiliations = reader(
-  "exposition-affiliations",
-  async (expositionId: ExpositionId, userId: UserId, participantId: ParticipantId | null) => {
-    const [memberships, entreprises, created] = await Promise.all([
-      participantId ? orgMembershipsOf(expositionId, participantId) : [],
-      entrepriseMemberships(userId),
-      orgsCreatedBy(expositionId, userId),
+export const clubAccess = reader(
+  "club-access",
+  async (leagueId: LeagueId, userId: UserId, playerId: PlayerId | null) => {
+    const [memberships, founded] = await Promise.all([
+      playerId ? clubMembershipsOf(leagueId, playerId) : [],
+      clubsFoundedBy(leagueId, userId),
     ]);
-    const active = entreprises.filter((m) => m.status === "active").map((m) => m.tenantId);
-    const viaEntreprise = [...(await orgsOfEntreprise.many(expositionId, active)).values()].flat();
-    const reached = [...new Map([...created, ...viaEntreprise].map((o) => [o._id, o])).values()];
-    const orgIds = [...new Set([...memberships.map((m) => m.organizationId), ...reached.map((o) => o._id)])];
-    const roles = [...(await orgRolesOf.many(expositionId, orgIds)).values()].flat();
-    return { memberships, reached, roles };
+    const clubIds = [...new Set([...memberships.map((m) => m.clubId), ...founded.map((c) => c._id)])];
+    const roles = [...(await clubRolesOf.many(leagueId, clubIds)).values()].flat();
+    return { memberships, founded, roles };
   },
 );
 ```
@@ -226,7 +216,7 @@ A composite's value type is checked as `Promise<T & Plain<T>>`, since
 
 The library builds the key from the argument tuple itself, exactly (after the
 scope argument has gone through its scope schema, as writes do), plus the
-database name, so two e2e scopes in one process never share an entry, plus the
+database name, so two databases in one process never share an entry, plus the
 reader's identity rather than its name, so two readers declared with the same
 name never read each other's entries. An argument that cannot be encoded
 exactly throws `ReaderArgumentError`. Only metrics and logs will see a hashed
@@ -235,8 +225,8 @@ key.
 ### 3.5 Priming
 
 ```ts
-const expositions = await expositionInformation.primeFrom(() =>
-  catalog.unscoped.find("information", { entreprise }),
+const leagues = await leagueOverview.primeFrom(() =>
+  catalog.unscoped.find("overview", { season }),
 );
 ```
 
@@ -260,7 +250,7 @@ answered from its own copy: priming sees only the reads that went to MongoDB.
 ```ts
 registerReaders(client, {
   topology: computedTopology(schemas),
-  readers: [participationsOf, entrepriseMemberships, orgRoleByKey, expositionInformation, affiliations],
+  readers: [participationsOf, sponsorMemberships, roleByKey, leagueOverview, clubAccess],
   limits: { entriesPerRequest: 500, rowsPerEntry: 200 },
   database: () => getDatabase(),
 });
@@ -268,7 +258,7 @@ registerReaders(client, {
 
 - `topology` places each reader's source in its physical collection, as for
   computed fields. Readers ride every write through the same interceptor,
-  including collections that carry no computed field (`+entreprises` today).
+  including collections that carry no computed field (`+sponsors` in this example).
 - `readers` is required. A query reader must be listed to be called: the
   registration is where its placement, its scope and its index are checked,
   so a reader left out would skip them; it throws `ReaderNotRegisteredError`
@@ -278,9 +268,8 @@ registerReaders(client, {
   at each read; otherwise the `database` resolver of the registration, when
   exactly one is registered; otherwise, outside any request context only, the
   one `Db` registered with `registerReaders(db, ...)`. Inside a request
-  context nothing is guessed. The resolver is how Diivento plugs in its own
-  database resolution, which already follows the e2e scope header and the
-  test databases, without the header being parsed twice.
+  context nothing is guessed. The resolver is how an application plugs in its own
+  database resolution, one database per tenant or per test run for example.
 - Tests use a real database the same way; a reader has no in-memory fake.
 - The L1 opt-in (`process`) comes with step 5 (section 6).
 
@@ -350,15 +339,15 @@ no `_type`, `_scope` or unchanged field. Precise routing therefore needs more
 than L0 has:
 
 - **type from `_id`**: the prefix-to-type map is built from each type's
-  declared `_id` schema, never from the type's name (`information._id` is an
-  `exposition:` refId). A type whose prefix is shared or which has no refId is
+  declared `_id` schema, never from the type's name (`overview._id` is an
+  `league:` refId). A type whose prefix is shared or which has no refId is
   routed at collection level. Checked at boot.
 - **reverse index** `documentId -> entries` for the ids an L1 entry holds; an
   update touching a `where` path of a document the entry did not return (a
   status flip into the `where`) is invisible to it, so an L1 query reader
   routes `where`-path updates of its type at `(type, all scopes)` for the
   matching `by` value when the event carries it, and at type level otherwise;
-- **`by` values from `updatedFields`**, normalised: a whole `personRef` object
+- **`by` values from `updatedFields`**, normalised: a whole `holder` object
   set at once, dotted keys, array indexes such as `userIds.3`;
 - **a scope or type change** (a document moved to another scope) invalidates
   the type in the new scope;
@@ -398,9 +387,8 @@ store:
 ### 6.1 Strict readers stay at L0
 
 The feed has lag, a window in which a revoked grant would still authorise.
-Strict readers are therefore **L0 only**. After L0, `.many` and the computed
-fields (`organizationIds` is computed, `roleKeys` can be), what remains of the
-preamble is measured; strict L1 is built only if the measurement says it pays,
+Strict readers are therefore **L0 only**. After L0, `.many` and computed
+fields, what remains of the permission reads is measured; strict L1 is built only if the measurement says it pays,
 with one of two gates chosen then:
 
 1. **dependency versions** (`doc/COMPUTED.md` section 13): every write of a key
@@ -429,7 +417,7 @@ with one of two gates chosen then:
 
 ## 8. Real time
 
-Diivento's real-time foundation sends signals ("this changed, refetch") over
+An application may push signals ("this changed, refetch") to its clients over
 SSE. With readers and the feed:
 
 1. the feed invalidates L1 on every process;
@@ -439,8 +427,8 @@ SSE. With readers and the feed:
 4. an SSE connection never holds one request context for its lifetime: each
    signal or permission check opens its own.
 
-Revocation: a subscriber on the permission types tells the real-time hub,
-which re-checks that user's open subscriptions.
+Revocation: a subscriber on the permission types tells the hub that holds
+the connections, which re-checks that user's open subscriptions.
 
 ## 9. Batching (later)
 
@@ -561,7 +549,7 @@ Steps 1 and 2, each a test in `test/readers*.test.ts`:
   nothing stale; a committed one invalidates before `afterCommit` runs, even
   over a read that raced it;
 - a write in a nested request context reaches the enclosing one;
-- readers over `+entreprises` (no computed field) and over a plain
+- readers over `+sponsors` (no computed field) and over a plain
   `collection()` are invalidated by their writes;
 - values are frozen and shared; a composite's value is a frozen copy through
   maps, dates, cycles and frozen parents, and BSON values survive;
@@ -581,8 +569,8 @@ Steps 1 and 2, each a test in `test/readers*.test.ts`:
 - reader spans carry their outcome and no key value.
 
 L1 (step 5 onwards): two processes, a write in one invalidates the other's L1
-through the feed for an update by id with no `by` field; the `information`
-type is routed although its ids are `exposition:` refIds; an event racing a
+through the feed for an update by id with no `by` field; the `overview`
+type is routed although its ids are `league:` refIds; an event racing a
 load is caught at store time; an idle feed stays live; a lost resume token
 flushes L1; a freshness floor newer than an entry forces a reload and a floor
 beyond the server's cluster time is clamped.
@@ -590,10 +578,10 @@ beyond the server's cluster time is clamped.
 ## 14. Build order
 
 0. **Typing prerequisites** in the computed builder, which readers share: a
-   distributive field proxy (so `personRef.userId` works on a `v.variant`),
+   distributive field proxy (so `holder.userId` works on a `v.variant`),
    `where` values typed against their field, the `scoped(Model, refId)` handle,
    and template-typed `refId` outputs. The last one is a breaking typing change
-   across Diivento and is planned as its own step.
+   and is planned as its own step.
 1. **Query readers at L0**: `select`, `.one()`, `.by().one()`, `.many()`,
    derived arguments and values, ordering by `_id`, single flight with pending
    loads dropped on invalidation, BSON-safe freeze, exact keys with the
@@ -601,16 +589,13 @@ beyond the server's cluster time is clamped.
    interceptor, footprints replayed at commit, raw writes, `primeFrom`, boot
    index check.
 2. **Composite readers at L0**: edges between readers, direct reads refused.
-   Diivento moves its preamble to readers, deletes every `forget` call and
-   `request-scope.ts` (its `enterWith` fix is already covered by mongodbee's
-   request context).
-3. **Measure** the preamble on the performance scenario, with `roleKeys`
-   computed and `.many` in place.
+3. **Measure** the permission reads of a consumer, with computed fields and
+   `.many` in place.
 4. **The change feed**: typed, filtered, resumable, with state and
    subscribers; its oplog cost measured.
 5. **L1 for eventual readers**, one at a time, with the routing of section
-   5.2: shadow mode, then serving, then continuous verification. Exposition
-   information first.
+   5.2: shadow mode, then serving, then continuous verification. Tenant
+   settings first.
 6. **Freshness floor**, `afterClusterTime` for secondary reads.
 7. **Strict readers in L1**, only if step 3 says it pays (section 6.1).
 8. Automatic batching; studio views and the inspect contract.
@@ -632,13 +617,13 @@ beyond the server's cluster time is clamped.
 | hand-written `key` and `keyOf` | a one-character mismatch compiles and never invalidates | keys built from the arguments |
 | `fields` "whose change matters" | only safe when the value exposes nothing else | `select` required; the touched-path check covers `select`, `where` and `by` |
 | `dependsOn` repeated for nested readers | forgotten on the first rewrite | reader-in-reader recorded as an edge |
-| `expositions.type("participant")` | collections are opened asynchronously, per database | `from(Model, type)` through the computed topology |
+| `leagues.type("player")` | collections are opened asynchronously, per database | `from(Model, type)` through the computed topology |
 | values copied through BSON | a `Map` becomes an object, a `Set` becomes `{}` | frozen, shared |
 | `prime(key, value)` | races writes, leaks transaction snapshots and secondary reads | `primeFrom(read)` |
 | `process` in the declaration | L1 is a rollout decision | `consistency` in the declaration, L1 at registration |
 | feed routing by `_type`, `_scope` and `keyOf` fields | update and delete events carry none of them | routing by `_id` and `updatedFields` |
 | L1 loads under the ambient read preference | a secondary refill stays stale until the TTL | readers read the primary |
-| keys ignored the database | e2e scopes would share entries | the database name is part of every key |
+| keys ignored the database | two databases in one process would share entries | the database name is part of every key |
 | raw writes bump on the command | a racing load stores the old value | bump on `commandSucceeded` |
 | strict readers in L1 on the feed | a lag window where a revoked grant authorises | strict readers L0 only until measured |
 
@@ -646,24 +631,24 @@ beyond the server's cluster time is clamped.
 
 | Revision 2 | Problem found | Revision 3 |
 |---|---|---|
-| the flagship example | `personRef.userId` fails on a `v.variant`; a `where` typo compiles; refIds are plain strings; a model does not know its scope | typing prerequisites as step 0 |
-| composites with recorded filters routed by returned ids | a `pending` membership accepted by id was returned by no entry: affiliations stay empty | composites are functions over readers only |
+| the flagship example | `holder.userId` fails on a `v.variant`; a `where` typo compiles; refIds are plain strings; a model does not know its scope | typing prerequisites as step 0 |
+| composites with recorded filters routed by returned ids | a `pending` membership accepted by id was returned by no entry: the composite stays empty | composites are functions over readers only |
 | single flight | a caller after a write joins a load started before it | invalidation drops pending loads |
-| load by key, `where` in memory, reverse index at L0 | defeats Diivento's partial index; machinery only L1 needs | L0 loads with its `where` and invalidates coarsely; routing moves to L1 |
-| type from the refId prefix | `information._id` is an `exposition:` refId: the first L1 candidate never invalidated | prefix map from the declared `_id` schemas, checked at boot |
+| load by key, `where` in memory, reverse index at L0 | defeats a partial index; machinery only L1 needs | L0 loads with its `where` and invalidates coarsely; routing moves to L1 |
+| type from the refId prefix | `overview._id` is a `league:` refId: the first L1 candidate never invalidated | prefix map from the declared `_id` schemas, checked at boot |
 | deep freeze | throws on `ObjectId`; `Readonly<Pick>` is shallow | freeze stops at BSON values; `DeepReadonly` |
 | generations per `(collection, type, scope)` | unscoped and raw writes have no single scope | hierarchical generations |
 | no L0 bound | a request iterating many keys grows without limit | per-request entry and per-entry row limits |
 | `consistency` defaults to eventual | a permission reader that forgets the option becomes L1-eligible | defaults to strict |
-| `activeOrgMembershipsOf` replaced by `organizationIds` | the grants need `roleKey` and `_id` per membership | an org memberships reader |
+| a memberships reader replaced by a computed list of ids | the grants need the role and `_id` of each membership | a memberships reader |
 | no batching before step 8 | composites would multiply queries | `.many` in step 1 |
 | interceptor reuse | it passes through collections without computed fields | readers get their own plan |
 | feed filtered by id prefix, presented as cheap | not indexed: every stream scans the whole oplog | measured before L1 |
 
 ### Implementation (two reviews of the built code)
 
-One review attacked correctness with failing probe tests, the other ported
-Diivento's real preamble against its real schemas. Each row has a test in
+One review attacked correctness with failing probe tests, the other wrote
+a complete set of permission readers against realistic schemas. Each row has a test in
 `test/readers.test.ts` or `test/readers-types.test.ts`.
 
 | Built first | Problem found | Now |
@@ -695,5 +680,5 @@ Diivento's real preamble against its real schemas. Each row has a test in
 | one 1000-line `readers.ts`, registry plumbing copied from computed fields | hard to review | `reader-freeze`, `reader-key`, `reader-load`, `reader-errors` modules and a shared `ClientRegistry` |
 | spec claims on rollbacks, unscoped writes, `$exists` and priming under the memo | wrong or unbacked | rewritten, each backed by a test |
 | a public `consistency` option | stored and never read: nothing differs at L0 | removed until L1 gives it a meaning |
-| `DeepReadonly<unknown>` | produced `{}`, so a `Record<string, unknown>` field became unusable in Diivento | `unknown` stays `unknown` |
+| `DeepReadonly<unknown>` | produced `{}`, so a `Record<string, unknown>` field became unusable | `unknown` stays `unknown` |
 | two clients registering the same database resolver | counted twice, so the resolver was ambiguous and nothing resolved | distinct resolvers are counted |

@@ -21,7 +21,7 @@ import process from "node:process";
 /**
  * Floor between two redraws of the same line. A note changes far faster than
  * an eye can read it and every redraw is a write syscall — the mock engine
- * reports per generated document, six figures of them on a real chain.
+ * reports per generated document, six figures of them on a long chain.
  */
 const MIN_REDRAW_MS = 80;
 

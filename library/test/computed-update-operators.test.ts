@@ -13,7 +13,7 @@ import { registerComputed } from "../src/computed-maintenance.ts";
 import { checkComputed } from "../src/computed-apply.ts";
 import { increment, pull, push } from "../src/update-operators.ts";
 
-const EXPO = "exposition:expoaaaaa01";
+const LEAGUE = "league:leagaaaaa01";
 
 const Ticket = defineType({
   schema: v.object({
@@ -39,7 +39,7 @@ const Owner = defineType({
 const schemas = {
   scopedMultiCollections: {
     "+support": {
-      scope: refId("exposition"),
+      scope: refId("league"),
       types: { owner: Owner, ticket: Ticket },
     },
   },
@@ -50,10 +50,10 @@ async function open(db: Db) {
   registerComputed(db, topology);
   const support = await scopedMultiCollection(db, "+support", {
     schemaManagement: "auto",
-    scope: refId("exposition"),
+    scope: refId("league"),
     types: schemas.scopedMultiCollections["+support"].types,
   });
-  return { topology, view: support.scope(EXPO) };
+  return { topology, view: support.scope(LEAGUE) };
 }
 
 type Computed = {

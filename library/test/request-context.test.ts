@@ -56,7 +56,7 @@ function rawPeople(db: Db) {
 
 async function scopedPeople(db: Db) {
   return await scopedMultiCollection(db, "+people", {
-    scope: refId("expo"),
+    scope: refId("league"),
     types: { person: personSchema },
   });
 }
@@ -64,19 +64,19 @@ async function scopedPeople(db: Db) {
 test("request context: identical reads of one request reach MongoDB once", async () => {
   await withCountedDatabase(async (db, reads) => {
     const people = await scopedPeople(db);
-    const expo = people.scope("expo:a");
-    const id = await expo.insertOne("person", { name: "Ada", tags: ["x"] });
+    const league = people.scope("league:a");
+    const id = await league.insertOne("person", { name: "Ada", tags: ["x"] });
 
     const before = reads();
     await withRequestContext(
       async () => {
-        await expo.find("person", { name: "Ada" });
-        await expo.find("person", { name: "Ada" });
+        await league.find("person", { name: "Ada" });
+        await league.find("person", { name: "Ada" });
         await Promise.all([
-          expo.findOne("person", { name: "Ada" }),
-          expo.findOne("person", { name: "Ada" }),
-          expo.getById("person", id),
-          expo.getById("person", id),
+          league.findOne("person", { name: "Ada" }),
+          league.findOne("person", { name: "Ada" }),
+          league.getById("person", id),
+          league.getById("person", id),
         ]);
         assertEquals(requestReadStats(), {
           loaded: 3,
@@ -92,15 +92,15 @@ test("request context: identical reads of one request reach MongoDB once", async
 
 test("request context: without memoizeReads every read reaches MongoDB", async () => {
   await withCountedDatabase(async (db, reads) => {
-    const expo = (await scopedPeople(db)).scope("expo:a");
-    await expo.insertOne("person", { name: "Ada", tags: [] });
+    const league = (await scopedPeople(db)).scope("league:a");
+    await league.insertOne("person", { name: "Ada", tags: [] });
 
     const before = reads();
-    await expo.find("person", { name: "Ada" });
-    await expo.find("person", { name: "Ada" });
+    await league.find("person", { name: "Ada" });
+    await league.find("person", { name: "Ada" });
     await withRequestContext(async () => {
-      await expo.find("person", { name: "Ada" });
-      await expo.find("person", { name: "Ada" });
+      await league.find("person", { name: "Ada" });
+      await league.find("person", { name: "Ada" });
     });
     assertEquals(reads() - before, 4);
   });
@@ -108,15 +108,15 @@ test("request context: without memoizeReads every read reaches MongoDB", async (
 
 test("request context: each caller gets its own copy of a shared read", async () => {
   await withCountedDatabase(async (db) => {
-    const expo = (await scopedPeople(db)).scope("expo:a");
-    const id = await expo.insertOne("person", { name: "Ada", tags: ["x"] });
+    const league = (await scopedPeople(db)).scope("league:a");
+    const id = await league.insertOne("person", { name: "Ada", tags: ["x"] });
 
     await withRequestContext(
       async () => {
-        const first = await expo.getById("person", id);
+        const first = await league.getById("person", id);
         first.tags.push("mutated");
         first.name = "Mutated";
-        const second = await expo.getById("person", id);
+        const second = await league.getById("person", id);
         assert(first !== second);
         assertEquals(second.name, "Ada");
         assertEquals(second.tags, ["x"]);
@@ -128,16 +128,16 @@ test("request context: each caller gets its own copy of a shared read", async ()
 
 test("request context: a write through mongodbee makes the next read reload", async () => {
   await withCountedDatabase(async (db, reads) => {
-    const expo = (await scopedPeople(db)).scope("expo:a");
-    const id = await expo.insertOne("person", { name: "Ada", tags: [] });
+    const league = (await scopedPeople(db)).scope("league:a");
+    const id = await league.insertOne("person", { name: "Ada", tags: [] });
 
     const before = reads();
     await withRequestContext(
       async () => {
-        assertEquals((await expo.getById("person", id)).name, "Ada");
-        await expo.updateOne("person", id, { name: "Grace" });
-        assertEquals((await expo.getById("person", id)).name, "Grace");
-        assertEquals((await expo.getById("person", id)).name, "Grace");
+        assertEquals((await league.getById("person", id)).name, "Ada");
+        await league.updateOne("person", id, { name: "Grace" });
+        assertEquals((await league.getById("person", id)).name, "Grace");
+        assertEquals((await league.getById("person", id)).name, "Grace");
       },
       { memoizeReads: true },
     );
@@ -147,15 +147,15 @@ test("request context: a write through mongodbee makes the next read reload", as
 
 test("request context: a write elsewhere in the database also invalidates", async () => {
   await withCountedDatabase(async (db) => {
-    const expo = (await scopedPeople(db)).scope("expo:a");
+    const league = (await scopedPeople(db)).scope("league:a");
     const log = await collection(db, "log", { line: v.string() });
-    await expo.insertOne("person", { name: "Ada", tags: [] });
+    await league.insertOne("person", { name: "Ada", tags: [] });
 
     await withRequestContext(
       async () => {
-        await expo.find("person", {});
+        await league.find("person", {});
         await log.insertOne({ line: "hello" });
-        await expo.find("person", {});
+        await league.find("person", {});
         assertEquals(requestReadStats(), {
           loaded: 2,
           reused: 0,
@@ -169,16 +169,16 @@ test("request context: a write elsewhere in the database also invalidates", asyn
 
 test("request context: invalidateReads covers writes made with the raw driver", async () => {
   await withCountedDatabase(async (db) => {
-    const expo = (await scopedPeople(db)).scope("expo:a");
-    const id = await expo.insertOne("person", { name: "Ada", tags: [] });
+    const league = (await scopedPeople(db)).scope("league:a");
+    const id = await league.insertOne("person", { name: "Ada", tags: [] });
 
     await withRequestContext(
       async () => {
-        await expo.getById("person", id);
+        await league.getById("person", id);
         await rawPeople(db).updateOne({ _id: id }, { $set: { name: "Raw" } });
-        assertEquals((await expo.getById("person", id)).name, "Ada");
+        assertEquals((await league.getById("person", id)).name, "Ada");
         invalidateReads();
-        assertEquals((await expo.getById("person", id)).name, "Raw");
+        assertEquals((await league.getById("person", id)).name, "Raw");
       },
       { memoizeReads: true },
     );
@@ -187,20 +187,20 @@ test("request context: invalidateReads covers writes made with the raw driver", 
 
 test("request context: a watched client invalidates on raw driver writes", async () => {
   await withCountedDatabase(async (db, _reads, client) => {
-    const expo = (await scopedPeople(db)).scope("expo:a");
-    const id = await expo.insertOne("person", { name: "Ada", tags: [] });
+    const league = (await scopedPeople(db)).scope("league:a");
+    const id = await league.insertOne("person", { name: "Ada", tags: [] });
     const unwatch = invalidateReadsOnDriverWrites(client);
     try {
       await withRequestContext(
         async () => {
-          await expo.getById("person", id);
+          await league.getById("person", id);
           await rawPeople(db).updateOne({ _id: id }, { $set: { name: "Raw" } });
-          assertEquals((await expo.getById("person", id)).name, "Raw");
+          assertEquals((await league.getById("person", id)).name, "Raw");
           await Promise.all([
-            expo.getById("person", id),
+            league.getById("person", id),
             rawPeople(db).updateOne({ _id: id }, { $set: { name: "Racing" } }),
           ]);
-          assertEquals((await expo.getById("person", id)).name, "Racing");
+          assertEquals((await league.getById("person", id)).name, "Racing");
         },
         { memoizeReads: true },
       );
@@ -218,16 +218,16 @@ test("request context: watching raw writes needs command monitoring", async () =
 
 test("request context: reads inside a transaction are never memoized", async () => {
   await withCountedDatabase(async (db, reads, client) => {
-    const expo = (await scopedPeople(db)).scope("expo:a");
-    const id = await expo.insertOne("person", { name: "Ada", tags: [] });
+    const league = (await scopedPeople(db)).scope("league:a");
+    const id = await league.insertOne("person", { name: "Ada", tags: [] });
     const { withSession } = getSessionContext(client);
 
     const before = reads();
     await withRequestContext(
       async () => {
         await withSession(async () => {
-          await expo.getById("person", id);
-          await expo.getById("person", id);
+          await league.getById("person", id);
+          await league.getById("person", id);
         });
       },
       { memoizeReads: true },
@@ -238,13 +238,13 @@ test("request context: reads inside a transaction are never memoized", async () 
 
 test("request context: a committed transaction invalidates what was read before it", async () => {
   await withCountedDatabase(async (db, _reads, client) => {
-    const expo = (await scopedPeople(db)).scope("expo:a");
-    const id = await expo.insertOne("person", { name: "Ada", tags: [] });
+    const league = (await scopedPeople(db)).scope("league:a");
+    const id = await league.insertOne("person", { name: "Ada", tags: [] });
     const { withSession } = getSessionContext(client);
 
     await withRequestContext(
       async () => {
-        await expo.getById("person", id);
+        await league.getById("person", id);
         await withSession(async (session) => {
           await rawPeople(db).updateOne(
             { _id: id },
@@ -252,7 +252,7 @@ test("request context: a committed transaction invalidates what was read before 
             { session },
           );
         });
-        assertEquals((await expo.getById("person", id)).name, "Committed");
+        assertEquals((await league.getById("person", id)).name, "Committed");
       },
       { memoizeReads: true },
     );
@@ -261,15 +261,15 @@ test("request context: a committed transaction invalidates what was read before 
 
 test("request context: two requests never share their reads", async () => {
   await withCountedDatabase(async (db, reads) => {
-    const expo = (await scopedPeople(db)).scope("expo:a");
-    await expo.insertOne("person", { name: "Ada", tags: [] });
+    const league = (await scopedPeople(db)).scope("league:a");
+    await league.insertOne("person", { name: "Ada", tags: [] });
 
     const before = reads();
     const request = () =>
       withRequestContext(
         async () => {
-          await expo.find("person", {});
-          await expo.find("person", {});
+          await league.find("person", {});
+          await league.find("person", {});
         },
         { memoizeReads: true },
       );
@@ -280,18 +280,18 @@ test("request context: two requests never share their reads", async () => {
 
 test("request context: a failed read is not remembered", async () => {
   await withCountedDatabase(async (db) => {
-    const expo = (await scopedPeople(db)).scope("expo:a");
+    const league = (await scopedPeople(db)).scope("league:a");
 
     await withRequestContext(
       async () => {
-        await assertRejects(() => expo.getById("person", "person:missing"));
-        await expo.insertOne("person", {
+        await assertRejects(() => league.getById("person", "person:missing"));
+        await league.insertOne("person", {
           _id: "person:missing",
           name: "Late",
           tags: [],
         });
         assertEquals(
-          (await expo.getById("person", "person:missing")).name,
+          (await league.getById("person", "person:missing")).name,
           "Late",
         );
       },
@@ -302,8 +302,8 @@ test("request context: a failed read is not remembered", async () => {
 
 test("request context: a read of more than 100 rows is not memoized", async () => {
   await withCountedDatabase(async (db, reads) => {
-    const expo = (await scopedPeople(db)).scope("expo:a");
-    await expo.insertMany(
+    const league = (await scopedPeople(db)).scope("league:a");
+    await league.insertMany(
       "person",
       Array.from({ length: 101 }, (_, i) => ({ name: `P${i}`, tags: [] })),
     );
@@ -311,14 +311,14 @@ test("request context: a read of more than 100 rows is not memoized", async () =
     const before = reads();
     await withRequestContext(
       async () => {
-        assertEquals((await expo.find("person", {})).length, 101);
-        assertEquals((await expo.find("person", {})).length, 101);
+        assertEquals((await league.find("person", {})).length, 101);
+        assertEquals((await league.find("person", {})).length, 101);
         assertEquals(
-          (await expo.find("person", {}, { limit: 100 })).length,
+          (await league.find("person", {}, { limit: 100 })).length,
           100,
         );
         assertEquals(
-          (await expo.find("person", {}, { limit: 100 })).length,
+          (await league.find("person", {}, { limit: 100 })).length,
           100,
         );
       },
@@ -330,19 +330,22 @@ test("request context: a read of more than 100 rows is not memoized", async () =
 
 test("request context: different filters, types and options stay apart", async () => {
   await withCountedDatabase(async (db, reads) => {
-    const expo = (await scopedPeople(db)).scope("expo:a");
-    await expo.insertOne("person", { name: "Ada", tags: [] });
-    await expo.insertOne("person", { name: "Grace", tags: [] });
+    const league = (await scopedPeople(db)).scope("league:a");
+    await league.insertOne("person", { name: "Ada", tags: [] });
+    await league.insertOne("person", { name: "Grace", tags: [] });
 
     const before = reads();
     await withRequestContext(
       async () => {
-        assertEquals((await expo.find("person", { name: "Ada" })).length, 1);
-        assertEquals((await expo.find("person", { name: "Grace" })).length, 1);
-        assertEquals((await expo.find("person", {}, { limit: 1 })).length, 1);
-        assertEquals((await expo.find("person", {})).length, 2);
+        assertEquals((await league.find("person", { name: "Ada" })).length, 1);
         assertEquals(
-          (await expo.findProject("person", ["name"], {})).length,
+          (await league.find("person", { name: "Grace" })).length,
+          1,
+        );
+        assertEquals((await league.find("person", {}, { limit: 1 })).length, 1);
+        assertEquals((await league.find("person", {})).length, 2);
+        assertEquals(
+          (await league.findProject("person", ["name"], {})).length,
           2,
         );
       },
@@ -354,15 +357,15 @@ test("request context: different filters, types and options stay apart", async (
 
 test("request context: identical aggregations reach MongoDB once", async () => {
   await withCountedDatabase(async (db, reads) => {
-    const expo = (await scopedPeople(db)).scope("expo:a");
-    await expo.insertOne("person", { name: "Ada", tags: ["x"] });
-    await expo.insertOne("person", { name: "Grace", tags: ["x"] });
+    const league = (await scopedPeople(db)).scope("league:a");
+    await league.insertOne("person", { name: "Ada", tags: ["x"] });
+    await league.insertOne("person", { name: "Grace", tags: ["x"] });
 
     const before = reads();
     await withRequestContext(
       async () => {
         const names = () =>
-          expo.aggregate<{ _id: string }>(() => [
+          league.aggregate<{ _id: string }>(() => [
             { $match: { _type: "person" } },
             { $group: { _id: "$name" } },
             { $sort: { _id: 1 } },
@@ -378,18 +381,18 @@ test("request context: identical aggregations reach MongoDB once", async () => {
 
 test("request context: an aggregation that writes clears the memo", async () => {
   await withCountedDatabase(async (db) => {
-    const expo = (await scopedPeople(db)).scope("expo:a");
-    const id = await expo.insertOne("person", { name: "Ada", tags: [] });
+    const league = (await scopedPeople(db)).scope("league:a");
+    const id = await league.insertOne("person", { name: "Ada", tags: [] });
 
     await withRequestContext(
       async () => {
-        await expo.getById("person", id);
-        await expo.aggregate(() => [
+        await league.getById("person", id);
+        await league.aggregate(() => [
           { $match: { _id: id } },
           { $set: { name: "Merged" } },
           { $merge: { into: "+people", whenMatched: "merge" } },
         ]);
-        assertEquals((await expo.getById("person", id)).name, "Merged");
+        assertEquals((await league.getById("person", id)).name, "Merged");
       },
       { memoizeReads: true },
     );
@@ -496,21 +499,21 @@ test("context variable: falls back to AsyncLocalStorage across awaits", async ()
 
 test("request context: a write in a nested request context reloads the outer request's reads", async () => {
   await withCountedDatabase(async (db) => {
-    const expo = (await scopedPeople(db)).scope("expo:a");
-    const id = await expo.insertOne("person", { name: "Ada", tags: [] });
+    const league = (await scopedPeople(db)).scope("league:a");
+    const id = await league.insertOne("person", { name: "Ada", tags: [] });
     const { withSession } = getSessionContext(db.client as MongoClient);
 
     await withRequestContext(
       async () => {
-        await expo.getById("person", id);
+        await league.getById("person", id);
         await withRequestContext(() =>
-          expo.updateOne("person", id, { name: "Grace" }),
+          league.updateOne("person", id, { name: "Grace" }),
         );
-        assertEquals((await expo.getById("person", id)).name, "Grace");
+        assertEquals((await league.getById("person", id)).name, "Grace");
         await withRequestContext(() =>
-          withSession(() => expo.updateOne("person", id, { name: "Edith" })),
+          withSession(() => league.updateOne("person", id, { name: "Edith" })),
         );
-        assertEquals((await expo.getById("person", id)).name, "Edith");
+        assertEquals((await league.getById("person", id)).name, "Edith");
       },
       { memoizeReads: true },
     );

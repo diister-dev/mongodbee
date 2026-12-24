@@ -1,10 +1,10 @@
 # Computed fields and dependency versions
 
-Status: steps 0 to 5 implemented on branch `feat/computed` (declarations, full apply and check, inline maintenance, marks and drainer, `through`), measured in §19. Steps 6 (chains), 7 (migrations) and 8 (dependency versions) remain.
+Status: steps 0 to 5 implemented (declarations, full apply and check, inline maintenance, marks and drainer, `through`), measured in §19. Steps 6 (chains), 7 (migrations) and 8 (dependency versions) remain.
 
 ## 1. The problem
 
-A value derived from other documents is read far more often than its sources change: the organizations a participant belongs to, their active role keys, the kinds of scan they went through, the number of comments on a lead. Reading it through a `$lookup` on every query does not scale past a few tens of thousands of subjects, cannot leave its collection, and cannot be indexed. MongoDB's answer is the [Computed Pattern](https://www.mongodb.com/docs/manual/data-modeling/design-patterns/computed-values/computed-schema-pattern/): compute at write time, store the result, read it like any field.
+A value derived from other documents is read far more often than its sources change: the clubs a player belongs to, their active role keys, the kinds of sighting that name them, the number of comments on a ticket. Reading it through a `$lookup` on every query does not scale past a few tens of thousands of subjects, cannot leave its collection, and cannot be indexed. MongoDB's answer is the [Computed Pattern](https://www.mongodb.com/docs/manual/data-modeling/design-patterns/computed-values/computed-schema-pattern/): compute at write time, store the result, read it like any field.
 
 MongoDB documents the pattern and leaves the maintenance to the application. The doc's own warning is the whole difficulty: recomputing on every write keeps the value exact, recomputing on a schedule does not. Doing it on every write by hand, in each application, is where it breaks:
 
@@ -13,9 +13,7 @@ MongoDB documents the pattern and leaves the maintenance to the application. The
 - a repair tool that computes the truth then writes it, while the application runs, overwrites a concurrent write with an older truth;
 - a bulk write, a migration or a raw driver call bypasses the writer silently.
 
-Measured in the first consumer before this work: 236 stored arrays out of 747 disagreed with their relation.
-
-This feature makes the pattern a declared, maintained, verified part of the schema. A second, smaller part gives the application what it needs to cache values it reads by key (permissions, capabilities) without trusting a node's memory: versions of declared dependencies, bumped in the writing transaction.
+This feature makes the pattern a declared, maintained, verified part of the schema. A second, smaller part gives the application what it needs to cache values it reads by key (permissions, settings) without trusting a node's memory: versions of declared dependencies, bumped in the writing transaction.
 
 ## 2. Expert challenges, and the answers this spec commits to
 
@@ -47,7 +45,7 @@ In:
 
 Out, deliberately:
 
-- **Reservation counters and sequences** (a seat counter guarded by capacity, a waitlist rank sequence, a quota). They look like counts and are not: the conditional `$inc` IS the guard that prevents overselling. A count recomputed after the insert would lose the guard. They stay application code.
+- **Reservation counters and sequences** (a seat counter guarded by capacity, a rank sequence, a quota). They look like counts and are not: the conditional `$inc` IS the guard that prevents overselling. A count recomputed after the insert would lose the guard. They stay application code.
 - **Values computed from the subject's own fields** (for example an id list derived from an embedded array on the same document). There is no relation to maintain; the application computes them in the same write.
 - `sum`, `min`, `max`, averages. They arrive with the delta strategy (§15), not before.
 - Anything not written to MongoDB: time, external APIs. A dependency on time is not a version; the application keeps an expiry for it.
@@ -57,22 +55,22 @@ Out, deliberately:
 Every computed field of a type lives under one root, `_computed`:
 
 ```
-participant {
+player {
   _id, _type, _scope,              owned by mongodbee
   fields, status, ...              written by the application
   _computed: {                     written by mongodbee only
-    organizationIds: [...],
+    clubIds: [...],
     roleKeys: [...],
-    scanKinds: [...],
+    sightingKinds: [...],
   }
 }
 ```
 
 - **One writer.** Any application write whose path starts with `_computed` is rejected (`ComputedFieldWriteError`), including `$set`, `$unset`, `$push`, a replacement document that changes `_computed`, and an insert that provides it.
-- **Generated schema.** Mongodbee generates the `_computed` sub-schema from the declarations; the entry types are inferred from the source fields (`collect(m.organizationId)` over a `refId("expo_organization")` field gives `refId("expo_organization")[]`, `count()` gives a non-negative integer). The application does not declare `_computed` in its Valibot schema; declaring it is a definition error.
+- **Generated schema.** Mongodbee generates the `_computed` sub-schema from the declarations; the entry types are inferred from the source fields (`collect(m.clubId)` over a `refId("club")` field gives `refId("club")[]`, `count()` gives a non-negative integer). The application does not declare `_computed` in its Valibot schema; declaring it is a definition error.
 - **Absent is not empty.** Before its first full apply a computed field is absent, and a reader must be able to tell "not computed yet" from "computed, empty". Once the migration that introduces a field has run its full apply, the generated schema marks it required.
 - **Dotted writes only.** A recomputation writes `$set: { "_computed.<name>": value }`, never the whole object, so recomputing one field cannot overwrite a sibling.
-- **Indexable.** `_computed.<name>` is a regular path for the index builder (`index(f._computed.organizationIds)`).
+- **Indexable.** `_computed.<name>` is a regular path for the index builder (`index(f._computed.clubIds)`).
 - **Exclusion made easy.** Response projections, exports, public views and diffs exclude one root instead of a list of fields to keep in sync.
 
 ## 5. Declaration
@@ -80,41 +78,41 @@ participant {
 A computed field is declared on its subject type, next to its indexes. The builder mirrors the index builder: field proxies, `.where(field, value)`, `.named()`-style chaining. It produces a serializable descriptor: no user callback survives into the stored definition, which is what lets a migration freeze it and `check` compare it.
 
 ```ts
-export const ParticipantType = defineType({
-  schema: ParticipantSchema,
-  indexes: (f) => [index(f._computed.organizationIds)],
+export const PlayerType = defineType({
+  schema: PlayerSchema,
+  indexes: (f) => [index(f._computed.clubIds)],
   computed: {
-    organizationIds: from("org_membership")
-      .by((m) => m.participantId)
+    clubIds: from("club_membership")
+      .by((m) => m.playerId)
       .where((m) => [m.status, "active"])
-      .collect((m) => m.organizationId),
+      .collect((m) => m.clubId),
 
-    roleKeys: from("participant_role")
-      .by((r) => r.participantId)
+    roleKeys: from("player_role")
+      .by((r) => r.playerId)
       .where((r) => [r.status, "active"])
       .collect((r) => r.roleKey)
       .distinct(),
 
-    scanKinds: from(ScansModel, "scan")
-      .by((s) => s.participantId)
+    sightingKinds: from(SightingsModel, "sighting")
+      .by((s) => s.playerId)
       .sameScope()
-      .collect((s) => s.scanType)
+      .collect((s) => s.kind)
       .distinct()
       .maxEntries(64),
 
-    validatedOrganizationIds: from("org_membership")
-      .by((m) => m.participantId)
+    validatedClubIds: from("club_membership")
+      .by((m) => m.playerId)
       .where((m) => [m.status, "active"])
-      .through("expo_organization", (m) => m.organizationId)
+      .through("club", (m) => m.clubId)
       .where((o) => [o.data.status, "validated"])
       .collect((o) => o._id),
   },
 });
 
-export const LeadType = defineType({
-  schema: LeadSchema,
+export const TicketType = defineType({
+  schema: TicketSchema,
   computed: {
-    commentCount: from("lead_comment").by((c) => c.leadId).count(),
+    commentCount: from("ticket_comment").by((c) => c.ticketId).count(),
   },
 });
 ```
@@ -142,10 +140,10 @@ Definition-time checks (thrown by `defineType`, so a mistake fails at boot, not 
 
 | Case | Example | Maintenance | Guarantee |
 |---|---|---|---|
-| 1. Source in the subject's collection or another collection, same scope | `organizationIds`, `scanKinds` | In the writing transaction | Exact at commit |
-| 2. Global subject, sources across scopes | `user._computed.expositionCount` | In the writing transaction | Exact at commit |
-| 3. Condition or value on a far document (`through`) | `validatedOrganizationIds` | Near-side and far-side writes: in the transaction. Past the inline limit, or when no index serves the far lookup: a far mark in the transaction, drained after (§21). | Exact at commit under the limit; eventually exact, durably, past it |
-| 4. Computed on computed | a field filtered on `organization._computed.memberCount` | Recomputing a field marks its dependents | Eventually exact, durably |
+| 1. Source in the subject's collection or another collection, same scope | `clubIds`, `sightingKinds` | In the writing transaction | Exact at commit |
+| 2. Global subject, sources across scopes | `user._computed.leagueCount` | In the writing transaction | Exact at commit |
+| 3. Condition or value on a far document (`through`) | `validatedClubIds` | Near-side and far-side writes: in the transaction. Past the inline limit, or when no index serves the far lookup: a far mark in the transaction, drained after (§21). | Exact at commit under the limit; eventually exact, durably, past it |
+| 4. Computed on computed | a field filtered on `club._computed.memberCount` | Recomputing a field marks its dependents | Eventually exact, durably |
 
 "Durably" means the obligation to recompute is written in the same transaction as the change that causes it. It can be late; it cannot be lost. A reader that needs a case 4 value, or a case 3 value past the inline limit, exact at this instant reads the relation itself.
 
@@ -165,7 +163,7 @@ Recomputing the whole value from the subject's sources, rather than applying a d
 
 ### 7.2 Far side (`through`) and chains
 
-A write on the far type (`expo_organization` for `validatedOrganizationIds`) finds its subjects by reading back through the near relation, `{ <link>: { $in: <far ids> } }` under the near `where` (and the scope, §21), in its transaction and bounded to `inlineLimit + 1` near documents, then recomputes them there like any other subject. Past the limit, it writes one mark `{ field, far: <far id> }` per far document instead; the drainer expands it into subjects by reading the near relation and recomputes them in bounded transactions.
+A write on the far type (`club` for `validatedClubIds`) finds its subjects by reading back through the near relation, `{ <link>: { $in: <far ids> } }` under the near `where` (and the scope, §21), in its transaction and bounded to `inlineLimit + 1` near documents, then recomputes them there like any other subject. Past the limit, it writes one mark `{ field, far: <far id> }` per far document instead; the drainer expands it into subjects by reading the near relation and recomputes them in bounded transactions.
 
 ### 7.3 Bounds
 
@@ -242,25 +240,25 @@ A test per cell asserts the stored value equals a full apply after the write.
 
 - The computed descriptors of a type are part of the frozen migration schema, exactly like its composite indexes.
 - `check` refuses a living `schemas.ts` whose descriptors differ from the last migration's snapshot, like a drifted declared index.
-- A migration that adds or changes a descriptor carries the operation that recomputes it: `.type("participant").applyComputed("organizationIds")`. It is a full apply (§11) against the migration's frozen schemas, so it reads the sources by batch with no sibling cap; the simulation computes the same values in memory from the simulated sources. Its reverse removes the field, or the whole `_computed` root when the parent declares no computed field on that type. Available on scoped multi-collection types.
+- A migration that adds or changes a descriptor carries the operation that recomputes it: `.type("player").applyComputed("clubIds")`. It is a full apply (§11) against the migration's frozen schemas, so it reads the sources by batch with no sibling cap; the simulation computes the same values in memory from the simulated sources. Its reverse removes the field, or the whole `_computed` root when the parent declares no computed field on that type. Available on scoped multi-collection types.
 - Order matters when the same migration also reshapes the subject: to replace a hand-kept field, apply the computed field first, then transform the old one away, so that on the way down the transform can rebuild the old field from the computed values before the reverse removes them.
 - A migration operation that writes a source type (`transform`, `seed`, `deleteWhere`, `flowToScope`, `dedupe`) marks every computed field that type feeds; the migration ends with a full apply of those fields. Declared by the operation, not left to the author.
 - Renaming an existing hand-maintained field into `_computed`: introduce the descriptor with its full apply, switch readers, then drop the old field in a later migration.
 
 ## 13. Dependency versions (for application caches)
 
-A value the application reads by key and never queries on (permissions of a user on an exposition, the capabilities of an exposition) is cached by the application. Mongodbee gives it the one thing a cache cannot get right alone across nodes: knowing, without trusting any node's memory, that an input changed.
+A value the application reads by key and never queries on (the permissions of a user in a league, the settings of a league) is cached by the application. Mongodbee gives it the one thing a cache cannot get right alone across nodes: knowing, without trusting any node's memory, that an input changed.
 
 ```ts
 export const dependencies = defineDependencies({
-  roles: dependency("participant_role").per((r) => r._scope),
-  grants: dependency("role_permission").per((p) => p.roleId),
-  moduleConfig: dependency("information").per((i) => i._scope).fields((i) => [i.modules]),
+  roles: dependency("player_role").per((r) => r._scope),
+  grants: dependency("role_grant").per((p) => p.roleId),
+  settings: dependency("overview").per((o) => o._scope).fields((o) => [o.settings]),
 });
 ```
 
 - A write through mongodbee on a declared type increments `+dependency_versions` (`_id: "<dependency>|<key>"`) in the same transaction.
-- `readVersions(db, ["roles|exposition:x", "grants|role:y"])` returns the current numbers in one read. The application puts them in its cache key; a stale entry becomes unreachable instead of having to be invalidated. Losing the cache loses nothing.
+- `readVersions(db, ["roles|league:x", "grants|role:y"])` returns the current numbers in one read. The application puts them in its cache key; a stale entry becomes unreachable instead of having to be invalidated. Losing the cache loses nothing.
 - `.fields()` restricts the bump to writes touching those paths.
 - Hot-spot guard: a dependency is a counter shared by every write of its key. Declaring one on a type written in bursts turns it into a contended document (the failure mode of a seat counter). `defineDependencies` requires `.hot("accepted")` to declare a dependency whose key is shared by a high-churn type, so the choice is explicit.
 - Time is not a write: a value that depends on today's date keeps an expiry in the application cache.
@@ -294,7 +292,7 @@ Nothing ships without all of these green:
 8. **Mutants.** Every guard and every branch of the maintenance kills at least one test.
 9. **Measurements.** Added cost per source write (inline recompute versus none), per recomputed subject, and the default `INLINE_RECOMPUTE_LIMIT` derived from them.
 
-In the first consumer (diivento), before a field switches to `_computed`: a cluster scenario of concurrent membership writes on the same participants across nodes, with nodes killed; and one changing an organization's status under load for `through`.
+In a consumer, before a field switches to `_computed`: a cluster scenario of concurrent membership writes on the same players across nodes, with nodes killed; and one changing a club's status under load for `through`.
 
 ## 17. Build order
 
@@ -335,9 +333,9 @@ Local replica set, one process, `bench/computed-cost.ts` and `bench/computed-con
 Two findings changed the code:
 
 - **Contention on one subject.** 50 concurrent writes feeding the same subject took 1.2 s against 10 ms without computed fields: every transaction writes the subject, so they serialise, and the old retry (10 to 400 ms, 20% jitter) spent most of that time sleeping in lockstep. The default retry is now full jitter between 2 and 50 ms (`DEFAULT_COMPUTED_RETRY`, overridable per registration): 5 / 20 / 50 concurrent writers take about 18 / 100 / 260 ms. What remains is the serialisation itself, about 5 ms per writer, inherent to one document written by every transaction. A subject written in bursts by many sources (a counter on a popular parent) should stay a hand-kept guard or wait for the delta strategy.
-- **A global subject read across scopes.** Recomputing an account from the participants of every exposition used the `_type` index and read every participant of the type. `computedTopology` now refuses, at boot, any field whose recompute read has no declared index leading with its `by` (or `through` link) field, and requires a `global` index when the read spans scopes. With it the same read touches exactly the rows it returns.
+- **A global subject read across scopes.** Recomputing an account from the players of every league used the `_type` index and read every player of the type. `computedTopology` now refuses, at boot, any field whose recompute read has no declared index leading with its `by` (or `through` link) field, and requires a `global` index when the read spans scopes. With it the same read touches exactly the rows it returns.
 
-In the first consumer (Diivento, `participant._computed.organizationIds`, dev database with 21 681 participants and 8 166 memberships) the recompute read is an `IXSCAN` on `_scope, _type, participantId`: one document examined, 2 ms.
+For a scoped field such as `player._computed.clubIds`, the recompute read is an `IXSCAN` on `_scope, _type, playerId` that examines only the subject's own rows.
 
 ### 19.1 Three members and `majority` commits
 
@@ -364,12 +362,12 @@ Snapshot isolation only makes two transactions conflict when both modify the sam
 
 Recomputing only wrote a subject whose value changed. Two concurrent writes could therefore each find the value unchanged in their own snapshot, write nothing to the subject, and both commit:
 
-1. a participant is a member of O1 through M1, so `organizationIds` is `[O1]`;
+1. a player is a member of O1 through M1, so `clubIds` is `[O1]`;
 2. transaction A removes M1; in its snapshot the truth is `[]`, it writes `[]`;
 3. transaction B adds M2 to O1; in its snapshot M1 is still active, the truth is `[O1]`, equal to the stored value, it writes nothing;
 4. no document is written by both, both commit: the truth is `[O1]`, the stored value `[]`, and no mark exists to repair it.
 
-The same happens when both writes leave the value unchanged in their snapshots (removing two memberships to the same organization). The multi-process test caught it under load on Node; `test/computed-revision.test.ts` reproduces both shapes deterministically.
+The same happens when both writes leave the value unchanged in their snapshots (removing two memberships to the same club). The multi-process test caught it under load on Node; `test/computed-revision.test.ts` reproduces both shapes deterministically.
 
 ### 20.2 The fix
 
@@ -381,18 +379,18 @@ This is the pattern MongoDB documents for locking a document inside a transactio
 
 ### 20.3 The alternative measured and rejected
 
-A separate collection of lock documents, one per subject, bumped instead of the subject. Both fix the defect (0 drift on both skew tests and the bench). Local replica set, 50 participants of 2 KB, 300 maintained writes per figure, median of three alternating runs:
+A separate collection of lock documents, one per subject, bumped instead of the subject. Both fix the defect (0 drift on both skew tests and the bench). Local replica set, 50 players of 2 KB, 300 maintained writes per figure, median of three alternating runs:
 
 | | lock collection | `_rev` |
 | --- | --- | --- |
 | write leaving the value unchanged | 2.76 ms | 2.61 ms |
 | write changing the value | 2.98 ms | 2.68 ms |
 | oplog per write, unchanged / changed | 880 / 1281 B | 876 / 1079 B |
-| participant `update` events per 100 unchanged writes | 0 | 100 |
-| 50 concurrent membership writes on one participant | 290 ms | 378 ms |
-| 25 renames of the participant with 25 membership writes | 156 ms | 211 ms |
+| player `update` events per 100 unchanged writes | 0 | 100 |
+| 50 concurrent membership writes on one player | 290 ms | 378 ms |
+| 25 renames of the player with 25 membership writes | 156 ms | 211 ms |
 
-The lock collection avoids the change-stream event and the waits: a non-transactional write to a document a transaction holds waits for it, so renaming a participant queues behind membership transactions under `_rev`. `_rev` was kept because it is MongoDB's documented pattern, needs no extra collection to create (a transaction cannot create one in a multi-shard write) or purge, and keeps transactions single-shard; its cost is one `update` event on the subject per maintained write and about 30% more time under heavy contention on one subject. Consumers of change streams on subjects can filter events whose only updated field is `_computed._rev`.
+The lock collection avoids the change-stream event and the waits: a non-transactional write to a document a transaction holds waits for it, so renaming a player queues behind membership transactions under `_rev`. `_rev` was kept because it is MongoDB's documented pattern, needs no extra collection to create (a transaction cannot create one in a multi-shard write) or purge, and keeps transactions single-shard; its cost is one `update` event on the subject per maintained write and about 30% more time under heavy contention on one subject. Consumers of change streams on subjects can filter events whose only updated field is `_computed._rev`.
 
 Sources: MongoDB manual, [Production Considerations for Transactions](https://www.mongodb.com/docs/manual/core/transactions-production-consideration/) and [Transactions and Operations](https://www.mongodb.com/docs/manual/core/transactions-operations/).
 
@@ -422,7 +420,7 @@ Both sides therefore write a fence in `__dbee_computed_fences__` (`COMPUTED_FENC
 
 Writing a fence is an upsert immediately followed by a delete of the same `_id`, in the same transaction and one round trip: the collection stays empty, and a concurrent transaction writing the same `_id` still gets a write conflict, whether the first one has committed or not. Two transactions of the race above therefore always write a common fence, so one replays on fresh data. Fences are written first, before any recomputation, so the transaction that loses fails before doing its work. Outside a transaction (`standaloneMode: "best-effort"`) no fence is written, as no `_rev` is bumped (§20.2).
 
-The price is that writes creating links to the same far document now serialise, as writes feeding the same subject already did through `_rev` (§20). For `activeParticipantCount` (one badge per participant, unique link) it never happens; for a relation with a large fan-in (memberships of one organisation) it does, and §21.4 measures it. Striping the fence (a near-side write takes one of K fences at random, a far-side write takes all K) was measured and not kept: it cuts that contention but costs the far-side write about 0.5 ms per extra fence, per far document (§21.4).
+The price is that writes creating links to the same far document now serialise, as writes feeding the same subject already did through `_rev` (§20). For `activePlayerCount` (one badge per player, unique link) it never happens; for a relation with a large fan-in (memberships of one club) it does, and §21.4 measures it. Striping the fence (a near-side write takes one of K fences at random, a far-side write takes all K) was measured and not kept: it cuts that contention but costs the far-side write about 0.5 ms per extra fence, per far document (§21.4).
 
 The collection is created implicitly by the first transaction that writes a fence, like `__dbee_computed_pending__` for marks. Two transactions creating it at the same instant make one of them fail with `Collection namespace ... is already in use. Please retry your operation or multi-document transaction` (seen in a test that started two such transactions on an empty database); this first-use race is the one marks already had.
 

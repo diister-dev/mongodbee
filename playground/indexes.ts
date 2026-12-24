@@ -7,7 +7,7 @@ import { SchemaNavigator, createSimpleVisitor } from '../library/src/schema-navi
 const url = 'mongodb://localhost:27017';
 const client = new MongoClient(url);
 
-const db = client.db("test_diivento");
+const db = client.db("test_playground");
 
 const example = await collection(db, "user", {
     _id: dbId("user"),

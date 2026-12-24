@@ -155,7 +155,7 @@ const MULTI_MODEL = `{
     users: { _id: personId("user"), login: personal(v.string(), { role: "direct" }) },
   },
   multiModels: {
-    exposition: {
+    league: {
       zone: { _id: refId("zone"), label: v.string() },
     },
   },
@@ -172,12 +172,12 @@ test({
         await src
           .collection<Raw>("users")
           .insertOne({ _id: `user:${newId()}`, login: "alice" });
-        const instance = `exposition:${newId()}`;
+        const instance = `league:${newId()}`;
         await src.collection<Raw>(instance).insertMany([
           {
             _id: "_information",
             _type: "_information",
-            collectionType: "exposition",
+            collectionType: "league",
             createdAt: new Date("2026-01-01T00:00:00Z"),
           },
           {

@@ -13,20 +13,20 @@ const collections = [
   },
   { name: "+roles", kind: "collection", types: [{ name: "+roles", count: 5 }] },
   {
-    name: "+entreprises",
+    name: "+sponsors",
     kind: "multiCollection",
     types: [
-      { name: "entreprise", count: 15 },
-      { name: "member", count: 27, idPrefix: "entreprise_member" },
+      { name: "sponsor", count: 15 },
+      { name: "member", count: 27, idPrefix: "sponsor_member" },
       { name: "contact", count: 0 },
     ],
   },
   {
-    name: "+expositions",
+    name: "+leagues",
     kind: "scopedMultiCollection",
     types: [
-      { name: "participant", count: 100 },
-      { name: "information", count: 12, meta: true as const },
+      { name: "player", count: 100 },
+      { name: "overview", count: 12, meta: true as const },
     ],
   },
 ];
@@ -39,19 +39,19 @@ test("resolveReference follows the id prefix of a plain collection", () => {
 });
 
 test("resolveReference finds typed documents by type name, then by id prefix", () => {
-  assertEquals(resolveReference(collections, "participant"), {
-    collection: "+expositions",
-    type: "participant",
+  assertEquals(resolveReference(collections, "player"), {
+    collection: "+leagues",
+    type: "player",
   });
-  assertEquals(resolveReference(collections, "entreprise_member"), {
-    collection: "+entreprises",
+  assertEquals(resolveReference(collections, "sponsor_member"), {
+    collection: "+sponsors",
     type: "member",
   });
 });
 
 test("resolveReference skips empty and meta types and unknown prefixes", () => {
   assertEquals(resolveReference(collections, "contact"), undefined);
-  assertEquals(resolveReference(collections, "information"), undefined);
+  assertEquals(resolveReference(collections, "overview"), undefined);
   assertEquals(resolveReference(collections, "ghost"), undefined);
   assertEquals(resolveReference(undefined, "user"), undefined);
 });

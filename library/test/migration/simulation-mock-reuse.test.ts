@@ -18,7 +18,7 @@ import {
 
 const FIELDS = {
   _id: dbId("user"),
-  organizationId: refId("organization"),
+  clubId: refId("club"),
   slug: v.pipe(v.string(), v.regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/)),
   email: v.pipe(v.string(), v.email()),
   age: v.pipe(v.number(), v.integer(), v.minValue(0), v.maxValue(120)),
@@ -62,7 +62,7 @@ test("mock reuse: a document depends on its seed alone, whatever ran before", ()
 });
 
 test("mock reuse: a resolve hook generating the same schema gets its own generator", () => {
-  const scope = refId("exposition");
+  const scope = refId("league");
   const expected = generateMockScopeValue(scope, { seed: 3 });
   let inner: unknown;
   const outer = generateMockScopeValue(scope, {

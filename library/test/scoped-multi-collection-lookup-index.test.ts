@@ -24,21 +24,21 @@ import * as v from "../src/schema.ts";
 import { refId } from "../src/ids.ts";
 import { withIndex } from "../src/indexes.ts";
 
-const EXPO_A = "exposition:expoaaaaa01";
-const EXPO_B = "exposition:expobbbbb02";
+const LEAGUE_A = "league:leagaaaaa01";
+const LEAGUE_B = "league:leagbbbbb02";
 
 async function makeCatalog(
   db: Parameters<Parameters<typeof withDatabase>[1]>[0],
 ) {
   return await scopedMultiCollection(db, "catalog", {
     schemaManagement: "auto",
-    scope: refId("exposition"),
+    scope: refId("league"),
     types: {
-      participant: {
+      player: {
         name: v.string(),
       },
       badge: {
-        participantId: withIndex(v.string()),
+        playerId: withIndex(v.string()),
         label: v.string(),
       },
     },
@@ -68,14 +68,14 @@ function lookupStats(explain: any): {
 test("lookup: the join key is the lookup's own fields, the constants stay query operators, and $expr is gone", async () => {
   await withDatabase("smc-lookup-shape", async (db) => {
     const catalog = await makeCatalog(db);
-    const expoA = catalog.scope(EXPO_A);
+    const leagueA = catalog.scope(LEAGUE_A);
 
     let captured: AggregationStage[] = [];
-    await expoA.aggregate((stage) => {
+    await leagueA.aggregate((stage) => {
       captured = [
-        stage.match("participant", {}),
-        stage.lookup("badge", "_id", "participantId", "badges"),
-        stage.anyLookup("_id", "participantId", "anyBadges"),
+        stage.match("player", {}),
+        stage.lookup("badge", "_id", "playerId", "badges"),
+        stage.anyLookup("_id", "playerId", "anyBadges"),
       ];
       return captured;
     });
@@ -94,47 +94,50 @@ test("lookup: the join key is the lookup's own fields, the constants stay query 
     // `$$localValue` stays bound for user stages that read it.
     const typed = lookupOf(captured[1]);
     assertEquals(typed.localField, "_id");
-    assertEquals(typed.foreignField, "participantId");
+    assertEquals(typed.foreignField, "playerId");
     assertEquals(typed.let, { localValue: "$_id" });
-    assertEquals(typed.pipeline[0].$match, { _type: "badge", _scope: EXPO_A });
+    assertEquals(typed.pipeline[0].$match, {
+      _type: "badge",
+      _scope: LEAGUE_A,
+    });
     const any = lookupOf(captured[2]);
     assertEquals(any.localField, "_id");
-    assertEquals(any.foreignField, "participantId");
-    assertEquals(any.pipeline[0].$match, { _scope: EXPO_A });
+    assertEquals(any.foreignField, "playerId");
+    assertEquals(any.pipeline[0].$match, { _scope: LEAGUE_A });
   });
 });
 
 test("lookup: planner uses the withIndex-created partial index", async () => {
   await withDatabase("smc-lookup-partial-idx", async (db) => {
     const catalog = await makeCatalog(db);
-    const expoA = catalog.scope(EXPO_A);
-    const expoB = catalog.scope(EXPO_B);
+    const leagueA = catalog.scope(LEAGUE_A);
+    const leagueB = catalog.scope(LEAGUE_B);
 
     const N = 50;
-    const seed = async (view: typeof expoA, prefix: string) => {
+    const seed = async (view: typeof leagueA, prefix: string) => {
       const ids = await view.insertMany(
-        "participant",
+        "player",
         Array.from({ length: N }, (_, i) => ({ name: `${prefix}-${i}` })),
       );
       await view.insertMany(
         "badge",
-        ids.map((participantId, i) => ({
-          participantId,
+        ids.map((playerId, i) => ({
+          playerId,
           label: `${prefix}-badge-${i}`,
         })),
       );
     };
-    await seed(expoA, "p");
+    await seed(leagueA, "p");
     // Same volume in another scope: an un-scoped or $expr-only lookup would
     // have to wade through these keys too.
-    await seed(expoB, "q");
+    await seed(leagueB, "q");
 
     // Capture the pipeline the library actually emits, then explain it.
     let captured: AggregationStage[] = [];
-    await expoA.aggregate((stage) => {
+    await leagueA.aggregate((stage) => {
       captured = [
-        stage.match("participant", {}),
-        stage.lookup("badge", "_id", "participantId", "badges"),
+        stage.match("player", {}),
+        stage.lookup("badge", "_id", "playerId", "badges"),
       ];
       return captured;
     });
@@ -143,14 +146,14 @@ test("lookup: planner uses the withIndex-created partial index", async () => {
       .collection("catalog")
       .aggregate([
         // Mirrors the scope guard the ScopedView prepends in aggregate().
-        { $match: { _scope: EXPO_A } },
+        { $match: { _scope: LEAGUE_A } },
         ...captured,
       ])
       .explain("executionStats");
 
     const stats = lookupStats(explain);
     assert(
-      stats.indexesUsed.includes("_scope__type_badge_participantId"),
+      stats.indexesUsed.includes("_scope__type_badge_playerId"),
       `expected the withIndex partial index to be used, got ${JSON.stringify(
         stats.indexesUsed,
       )}`,
@@ -169,28 +172,28 @@ test("lookup: planner uses the withIndex-created partial index", async () => {
 test("lookup: every form stays scope-isolated after the mixed-match change", async () => {
   await withDatabase("smc-lookup-isolation", async (db) => {
     const catalog = await makeCatalog(db);
-    const expoA = catalog.scope(EXPO_A);
-    const expoB = catalog.scope(EXPO_B);
+    const leagueA = catalog.scope(LEAGUE_A);
+    const leagueB = catalog.scope(LEAGUE_B);
 
-    const pidA = await expoA.insertOne("participant", { name: "Alice" });
-    await expoA.insertOne("badge", { participantId: pidA, label: "in-A" });
-    // Adversarial: a badge in ANOTHER scope pointing at A's participant id.
-    await expoB.insertOne("badge", { participantId: pidA, label: "in-B" });
+    const pidA = await leagueA.insertOne("player", { name: "Alice" });
+    await leagueA.insertOne("badge", { playerId: pidA, label: "in-A" });
+    // Adversarial: a badge in ANOTHER scope pointing at A's player id.
+    await leagueB.insertOne("badge", { playerId: pidA, label: "in-B" });
 
     // String form
-    const viaString = await expoA.aggregate((stage) => [
-      stage.match("participant", {}),
-      stage.lookup("badge", "_id", "participantId", "badges"),
+    const viaString = await leagueA.aggregate((stage) => [
+      stage.match("player", {}),
+      stage.lookup("badge", "_id", "playerId", "badges"),
     ]);
     assertEquals(viaString.length, 1);
     assertEquals(viaString[0].badges.length, 1);
     assertEquals(viaString[0].badges[0].label, "in-A");
-    assertEquals(viaString[0].badges[0]._scope, EXPO_A);
+    assertEquals(viaString[0].badges[0]._scope, LEAGUE_A);
 
     // Options form with a user sub-pipeline (appended AFTER the scope guard)
-    const viaOptions = await expoA.aggregate((stage) => [
-      stage.match("participant", {}),
-      stage.lookup("badge", "_id", "participantId", {
+    const viaOptions = await leagueA.aggregate((stage) => [
+      stage.match("player", {}),
+      stage.lookup("badge", "_id", "playerId", {
         as: "badges",
         pipeline: (s) => [s.sort({ label: 1 })],
       }),
@@ -199,34 +202,36 @@ test("lookup: every form stays scope-isolated after the mixed-match change", asy
     assertEquals(viaOptions[0].badges[0].label, "in-A");
 
     // anyLookup (no _type pin — _scope pin must still hold)
-    const viaAny = await expoA.aggregate((stage) => [
-      stage.match("participant", {}),
-      stage.anyLookup("_id", "participantId", "badges"),
+    const viaAny = await leagueA.aggregate((stage) => [
+      stage.match("player", {}),
+      stage.anyLookup("_id", "playerId", "badges"),
     ]);
     assertEquals(viaAny[0].badges.length, 1);
-    assertEquals(viaAny[0].badges[0]._scope, EXPO_A);
+    assertEquals(viaAny[0].badges[0]._scope, LEAGUE_A);
   });
 });
 
 test("lookup: multi-scope view sees its scopes, nothing beyond", async () => {
   await withDatabase("smc-lookup-multiscope", async (db) => {
     const catalog = await makeCatalog(db);
-    const expoA = catalog.scope(EXPO_A);
-    const expoB = catalog.scope(EXPO_B);
-    const expoC = catalog.scope("exposition:expoccccc03");
+    const leagueA = catalog.scope(LEAGUE_A);
+    const leagueB = catalog.scope(LEAGUE_B);
+    const leagueC = catalog.scope("league:leagccccc03");
 
-    const pidA = await expoA.insertOne("participant", { name: "Alice" });
-    await expoA.insertOne("badge", { participantId: pidA, label: "in-A" });
-    await expoB.insertOne("badge", { participantId: pidA, label: "in-B" });
-    await expoC.insertOne("badge", { participantId: pidA, label: "in-C" });
+    const pidA = await leagueA.insertOne("player", { name: "Alice" });
+    await leagueA.insertOne("badge", { playerId: pidA, label: "in-A" });
+    await leagueB.insertOne("badge", { playerId: pidA, label: "in-B" });
+    await leagueC.insertOne("badge", { playerId: pidA, label: "in-C" });
 
-    const rows = await catalog.scopes([EXPO_A, EXPO_B]).aggregate((stage) => [
-      stage.match("participant", {}),
-      stage.lookup("badge", "_id", "participantId", {
-        as: "badges",
-        pipeline: (s) => [s.sort({ label: 1 })],
-      }),
-    ]);
+    const rows = await catalog
+      .scopes([LEAGUE_A, LEAGUE_B])
+      .aggregate((stage) => [
+        stage.match("player", {}),
+        stage.lookup("badge", "_id", "playerId", {
+          as: "badges",
+          pipeline: (s) => [s.sort({ label: 1 })],
+        }),
+      ]);
     assertEquals(rows.length, 1);
     // A and B badges are reachable; C must never be.
     assertEquals(

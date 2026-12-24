@@ -1,9 +1,9 @@
 /**
- * Mirrors the diivento `consolidate_expositions_scoped` migration: root
+ * A two-source consolidation: root
  * documents in a global collection, a multi-model whose instances are named
  * after those SAME root ids, and a two-step `flowToScope` consolidation —
- * roots become `information` docs (scope = their own `_id`), instance docs
- * flow into scope = `ctx.instanceName` with the per-instance `information`
+ * roots become `overview` docs (scope = their own `_id`), instance docs
+ * flow into scope = `ctx.instanceName` with the per-instance `overview`
  * singleton re-keyed onto the scope so it MERGES with the root-derived one.
  *
  * Locks correlated identity generation: mock root ids and instance names
@@ -25,21 +25,21 @@ import * as v from "../../src/schema.ts";
 
 const PARENT_SCHEMAS = {
   collections: {
-    // Root documents own the "exposition" id space — the pool their ids fill
+    // Root documents own the "league" id space — the pool their ids fill
     // is where instance names are drawn from.
-    "+expositions": {
-      _id: refId("exposition"),
+    "+leagues": {
+      _id: refId("league"),
       name: v.string(), // root-only field
     },
   },
   multiModels: {
-    exposition: {
-      information: {
-        _id: refId("information"),
+    league: {
+      overview: {
+        _id: refId("overview"),
         description: v.string(), // instance-only field
       },
-      participant: {
-        _id: refId("participant"),
+      player: {
+        _id: refId("player"),
         label: v.string(),
       },
     },
@@ -48,18 +48,18 @@ const PARENT_SCHEMAS = {
 
 const CHILD_SCHEMAS = {
   scopedMultiCollections: {
-    "+expositions_scoped": {
-      scope: refId("exposition"),
+    "+leagues_scoped": {
+      scope: refId("league"),
       types: {
         // Root singleton: `_id === _scope`. Optional fields because a root
         // without a matching instance contributes name only, and vice versa.
-        information: {
-          _id: refId("exposition"),
+        overview: {
+          _id: refId("league"),
           name: v.optional(v.string()),
           description: v.optional(v.string()),
         },
-        participant: {
-          _id: refId("participant"),
+        player: {
+          _id: refId("player"),
           label: v.string(),
         },
       },
@@ -79,20 +79,20 @@ function consolidationChild() {
     migrate: (b) =>
       b
         .flowToScope({
-          // global roots → `information` docs (scope = their own _id)
-          from: { kind: "collection", name: "+expositions" },
-          into: { collection: "+expositions_scoped" },
-          toType: () => "information",
+          // global roots → `overview` docs (scope = their own _id)
+          from: { kind: "collection", name: "+leagues" },
+          into: { collection: "+leagues_scoped" },
+          toType: () => "overview",
           scope: (d) => d._id as string,
           source: "consume",
         })
         .flowToScope({
           // each instance's docs → its scope (= instance name)
-          from: { kind: "multiModelInstances", model: "exposition" },
-          into: { collection: "+expositions_scoped" },
+          from: { kind: "multiModelInstances", model: "league" },
+          into: { collection: "+leagues_scoped" },
           scope: (_d, ctx) => ctx.instanceName!,
           map: (d, ctx) =>
-            d._type === "information"
+            d._type === "overview"
               ? { ...d, _id: ctx.instanceName } // align with root → merge
               : d,
           onConflict: "merge",
@@ -115,41 +115,37 @@ test("simulation: correlated identities make the root↔instance merge branch ex
   );
 
   const state = result.data?.stateAfterMigration as SimulationDatabaseState;
-  const scoped = state.scopedMultiCollections["+expositions_scoped"].content;
+  const scoped = state.scopedMultiCollections["+leagues_scoped"].content;
 
   // The proof: a document carrying BOTH the root-only field (`name`) and the
   // instance-only field (`description`) can only exist if a mock instance
   // was named after a real root id AND the merge branch executed on it.
   const merged = scoped.filter(
     (d) =>
-      d._type === "information" &&
+      d._type === "overview" &&
       typeof d.name === "string" &&
       typeof d.description === "string",
   );
   assert(
     merged.length > 0,
-    "the onConflict: 'merge' branch never executed — no information " +
+    "the onConflict: 'merge' branch never executed — no overview " +
       "document carries both root and instance fields, so mock instance " +
       "names did not coincide with root ids",
   );
   // Root-singleton shape survives the merge: the document IS its scope's record.
   for (const doc of merged) {
-    assertEquals(
-      doc._id,
-      doc._scope,
-      "merged information keeps _id === _scope",
-    );
+    assertEquals(doc._id, doc._scope, "merged overview keeps _id === _scope");
   }
 
   // Instance documents landed in scopes that exist as root records — not in
   // a parallel universe of invented scopes.
-  const informationScopes = new Set(
-    scoped.filter((d) => d._type === "information").map((d) => d._scope),
+  const overviewScopes = new Set(
+    scoped.filter((d) => d._type === "overview").map((d) => d._scope),
   );
-  for (const p of scoped.filter((d) => d._type === "participant")) {
+  for (const p of scoped.filter((d) => d._type === "player")) {
     assert(
-      informationScopes.has(p._scope),
-      `participant scope "${p._scope}" has no information record`,
+      overviewScopes.has(p._scope),
+      `player scope "${p._scope}" has no overview record`,
     );
   }
 });

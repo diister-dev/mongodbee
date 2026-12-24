@@ -5,7 +5,7 @@ import { ulid } from "@std/ulid";
 const url = 'mongodb://localhost:27017';
 const client = new MongoClient(url);
 
-const db = client.db("test_diivento");
+const db = client.db("test_playground");
 
 const example = await collection(db, "user", {
     _id: v.optional(v.pipe(v.string(), v.regex(/^user:/)), () => `user:${ulid()}`),

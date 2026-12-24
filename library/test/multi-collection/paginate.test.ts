@@ -1129,7 +1129,7 @@ test("Multi-collection paginate with nested field sort", async (t) => {
   await withDatabase(t.name, async (db) => {
     const catalogModel = defineModel("catalog", {
       schema: {
-        exhibitor: {
+        scout: {
           data: v.object({
             company: v.string(),
             email: v.string(),
@@ -1140,8 +1140,8 @@ test("Multi-collection paginate with nested field sort", async (t) => {
 
     const catalog = await multiCollection(db, "catalog", catalogModel);
 
-    // Insert exhibitors with nested data
-    const exhibitors = [
+    // Insert scouts with nested data
+    const scouts = [
       { data: { company: "Alpha Corp", email: "alpha@test.com" } },
       { data: { company: "Beta Inc", email: "beta@test.com" } },
       { data: { company: "Charlie LLC", email: "charlie@test.com" } },
@@ -1150,14 +1150,14 @@ test("Multi-collection paginate with nested field sort", async (t) => {
       { data: { company: "Foxtrot SA", email: "foxtrot@test.com" } },
     ];
 
-    for (const exhibitor of exhibitors) {
-      await catalog.insertOne("exhibitor", exhibitor);
+    for (const scout of scouts) {
+      await catalog.insertOne("scout", scout);
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
 
     // First page sorted by nested field data.email ascending
     const page1 = await catalog.paginate(
-      "exhibitor",
+      "scout",
       {},
       {
         limit: 3,
@@ -1175,7 +1175,7 @@ test("Multi-collection paginate with nested field sort", async (t) => {
 
     // Second page with afterId
     const page2 = await catalog.paginate(
-      "exhibitor",
+      "scout",
       {},
       {
         limit: 3,
@@ -1207,7 +1207,7 @@ test("Multi-collection paginate with nested field sort descending", async (t) =>
   await withDatabase(t.name, async (db) => {
     const catalogModel = defineModel("catalog", {
       schema: {
-        exhibitor: {
+        scout: {
           data: v.object({
             company: v.string(),
             email: v.string(),
@@ -1218,8 +1218,8 @@ test("Multi-collection paginate with nested field sort descending", async (t) =>
 
     const catalog = await multiCollection(db, "catalog", catalogModel);
 
-    // Insert exhibitors with nested data
-    const exhibitors = [
+    // Insert scouts with nested data
+    const scouts = [
       { data: { company: "Alpha Corp", email: "alpha@test.com" } },
       { data: { company: "Beta Inc", email: "beta@test.com" } },
       { data: { company: "Charlie LLC", email: "charlie@test.com" } },
@@ -1228,14 +1228,14 @@ test("Multi-collection paginate with nested field sort descending", async (t) =>
       { data: { company: "Foxtrot SA", email: "foxtrot@test.com" } },
     ];
 
-    for (const exhibitor of exhibitors) {
-      await catalog.insertOne("exhibitor", exhibitor);
+    for (const scout of scouts) {
+      await catalog.insertOne("scout", scout);
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
 
     // First page sorted by nested field data.email descending
     const page1 = await catalog.paginate(
-      "exhibitor",
+      "scout",
       {},
       {
         limit: 3,
@@ -1253,7 +1253,7 @@ test("Multi-collection paginate with nested field sort descending", async (t) =>
 
     // Second page with afterId
     const page2 = await catalog.paginate(
-      "exhibitor",
+      "scout",
       {},
       {
         limit: 3,

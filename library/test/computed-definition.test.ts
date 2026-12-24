@@ -18,14 +18,14 @@ import {
 
 const Membership = defineType({
   schema: v.object({
-    participantId: refId("participant"),
-    organizationId: refId("expo_organization"),
+    playerId: refId("player"),
+    clubId: refId("club"),
     status: v.picklist(["active", "removed"]),
     note: v.optional(v.string()),
   }),
 });
 
-const Organization = defineType({
+const Club = defineType({
   schema: v.object({
     name: v.string(),
     data: v.object({
@@ -34,116 +34,118 @@ const Organization = defineType({
   }),
 });
 
-const Scan = defineType({
+const Sighting = defineType({
   schema: v.object({
-    participantId: refId("participant"),
-    scanType: v.picklist(["security", "business"]),
+    playerId: refId("player"),
+    sightingType: v.picklist(["security", "business"]),
   }),
 });
 
-const ScansModel = defineModel("scans", { schema: { scan: Scan } });
+const SightingsModel = defineModel("sightings", {
+  schema: { sighting: Sighting },
+});
 
-const participantSchema = v.object({
+const playerSchema = v.object({
   status: v.picklist(["active", "detached"]),
   name: v.string(),
 });
 
-const Participant = defineType({
-  schema: participantSchema,
+const Player = defineType({
+  schema: playerSchema,
   computed: {
-    organizationIds: from("org_membership", Membership)
-      .by((m) => m.participantId)
+    clubIds: from("club_membership", Membership)
+      .by((m) => m.playerId)
       .where((m) => [m.status, "active"])
-      .collect((m) => m.organizationId),
-    organizationCount: from("org_membership", Membership)
-      .by((m) => m.participantId)
+      .collect((m) => m.clubId),
+    clubCount: from("club_membership", Membership)
+      .by((m) => m.playerId)
       .where((m) => [m.status, ["active"]])
       .count(),
-    scanKinds: from(ScansModel, "scan")
-      .by((s) => s.participantId)
+    sightingKinds: from(SightingsModel, "sighting")
+      .by((s) => s.playerId)
       .sameScope()
-      .collect((s) => s.scanType)
+      .collect((s) => s.sightingType)
       .distinct()
       .maxEntries(4),
-    validatedOrganizationIds: from("org_membership", Membership)
-      .by((m) => m.participantId)
+    validatedClubIds: from("club_membership", Membership)
+      .by((m) => m.playerId)
       .where((m) => [m.status, "active"])
-      .through("expo_organization", Organization, (m) => m.organizationId)
+      .through("club", Club, (m) => m.clubId)
       .where((o) => [o.data.status, "validated"])
       .collect((o) => o._id),
   },
-  indexes: (f) => [index(f._computed.organizationIds)],
+  indexes: (f) => [index(f._computed.clubIds)],
 });
 
-type ParticipantComputed = NonNullable<
-  v.InferOutput<typeof Participant.schema>["_computed"]
+type PlayerComputed = NonNullable<
+  v.InferOutput<typeof Player.schema>["_computed"]
 >;
-const typed: ParticipantComputed = {
-  organizationIds: ["expo_organization:abc"],
-  organizationCount: 1,
-  scanKinds: ["security"],
-  validatedOrganizationIds: ["expo_organization:abc"],
+const typed: PlayerComputed = {
+  clubIds: ["club:abc"],
+  clubCount: 1,
+  sightingKinds: ["security"],
+  validatedClubIds: ["club:abc"],
 };
 
 // @ts-expect-error the collected entry keeps the source type: a reference, never a number
-export const mistyped: ParticipantComputed = { organizationIds: [1] };
+export const mistyped: PlayerComputed = { clubIds: [1] };
 
 test("computed: each declaration becomes a frozen, serializable descriptor", () => {
-  assertEquals(computedOf(Participant), {
-    organizationIds: {
-      source: { type: "org_membership" },
-      by: "participantId",
+  assertEquals(computedOf(Player), {
+    clubIds: {
+      source: { type: "club_membership" },
+      by: "playerId",
       sameScope: false,
       where: { status: "active" },
-      aggregate: { kind: "collect", path: "organizationId", distinct: false },
+      aggregate: { kind: "collect", path: "clubId", distinct: false },
     },
-    organizationCount: {
-      source: { type: "org_membership" },
-      by: "participantId",
+    clubCount: {
+      source: { type: "club_membership" },
+      by: "playerId",
       sameScope: false,
       where: { status: ["active"] },
       aggregate: { kind: "count" },
     },
-    scanKinds: {
-      source: { model: "scans", type: "scan" },
-      by: "participantId",
+    sightingKinds: {
+      source: { model: "sightings", type: "sighting" },
+      by: "playerId",
       sameScope: true,
       where: {},
       aggregate: {
         kind: "collect",
-        path: "scanType",
+        path: "sightingType",
         distinct: true,
         maxEntries: 4,
       },
     },
-    validatedOrganizationIds: {
-      source: { type: "org_membership" },
-      by: "participantId",
+    validatedClubIds: {
+      source: { type: "club_membership" },
+      by: "playerId",
       sameScope: false,
       where: { status: "active" },
       through: {
-        source: { type: "expo_organization" },
-        via: "organizationId",
+        source: { type: "club" },
+        via: "clubId",
         where: { "data.status": "validated" },
       },
       aggregate: { kind: "collect", path: "_id", distinct: false },
     },
   });
-  const descriptor = computedOf(Participant).organizationIds;
+  const descriptor = computedOf(Player).clubIds;
   assert(
     Object.isFrozen(descriptor) &&
       Object.isFrozen(descriptor.where) &&
       Object.isFrozen(descriptor.aggregate),
   );
   assertEquals(
-    JSON.parse(JSON.stringify(computedOf(Participant))),
-    computedOf(Participant),
+    JSON.parse(JSON.stringify(computedOf(Player))),
+    computedOf(Player),
   );
-  assertEquals(typed.organizationCount, 1);
+  assertEquals(typed.clubCount, 1);
 });
 
 test("computed: the schema gains a generated _computed root that validates what mongodbee will write", () => {
-  const schema = v.object(fieldsOf(Participant));
+  const schema = v.object(fieldsOf(Player));
   const base = { status: "active" as const, name: "Ada" };
 
   assert(
@@ -158,29 +160,33 @@ test("computed: the schema gains a generated _computed root that validates what 
   assert(
     !v.safeParse(schema, {
       ...base,
-      _computed: { organizationIds: ["user:nope"] },
+      _computed: { clubIds: ["user:nope"] },
     }).success,
     "the collected entry keeps the source field's type",
   );
   assert(
-    !v.safeParse(schema, { ...base, _computed: { organizationCount: -1 } })
-      .success,
+    !v.safeParse(schema, { ...base, _computed: { clubCount: -1 } }).success,
     "a count is a non-negative integer",
   );
   assert(
-    !v.safeParse(schema, { ...base, _computed: { organizationCount: 1.5 } })
-      .success,
+    !v.safeParse(schema, { ...base, _computed: { clubCount: 1.5 } }).success,
   );
   assert(
     !v.safeParse(schema, {
       ...base,
       _computed: {
-        scanKinds: ["security", "business", "security", "business", "security"],
+        sightingKinds: [
+          "security",
+          "business",
+          "security",
+          "business",
+          "security",
+        ],
       },
     }).success,
     "maxEntries bounds the array",
   );
-  assertEquals(Object.keys(fieldsOf(Participant)).sort(), [
+  assertEquals(Object.keys(fieldsOf(Player)).sort(), [
     "_computed",
     "name",
     "status",
@@ -188,19 +194,19 @@ test("computed: the schema gains a generated _computed root that validates what 
 });
 
 test("computed: a type without computed fields is left untouched", () => {
-  const Plain = defineType({ schema: participantSchema });
+  const Plain = defineType({ schema: playerSchema });
   assertEquals(Object.keys(fieldsOf(Plain)).sort(), ["name", "status"]);
   assertEquals(computedOf(Plain), {});
-  assert(Plain.schema === participantSchema);
+  assert(Plain.schema === playerSchema);
 });
 
 test("computed: withFields keeps the declarations and does not re-declare the generated root", () => {
-  const widened = withFields(Participant, { nickname: v.optional(v.string()) });
+  const widened = withFields(Player, { nickname: v.optional(v.string()) });
   assertEquals(Object.keys(computedOf(widened)).sort(), [
-    "organizationCount",
-    "organizationIds",
-    "scanKinds",
-    "validatedOrganizationIds",
+    "clubCount",
+    "clubIds",
+    "sightingKinds",
+    "validatedClubIds",
   ]);
   assertEquals(Object.keys(fieldsOf(widened)).sort(), [
     COMPUTED_ROOT,
@@ -214,8 +220,8 @@ test("computed: a loose or piped subject schema keeps its kind and its checks", 
   const Loose = defineType({
     schema: v.looseObject({ name: v.string() }),
     computed: {
-      n: from("org_membership", Membership)
-        .by((m) => m.participantId)
+      n: from("club_membership", Membership)
+        .by((m) => m.playerId)
         .count(),
     },
   });
@@ -226,8 +232,8 @@ test("computed: a loose or piped subject schema keeps its kind and its checks", 
       v.check((doc) => doc.name !== "forbidden", "name is forbidden"),
     ) as never,
     computed: {
-      n: from("org_membership", Membership)
-        .by((m) => m.participantId)
+      n: from("club_membership", Membership)
+        .by((m) => m.playerId)
         .count(),
     },
   });
@@ -241,13 +247,13 @@ test("computed: a mistake in a declaration fails at definition, naming what is w
   const cases: Array<[string, () => unknown, string]> = [
     [
       "no subject",
-      () => from("org_membership", Membership).count(),
+      () => from("club_membership", Membership).count(),
       "needs by()",
     ],
     [
       "unknown by path",
       () =>
-        from("org_membership", Membership)
+        from("club_membership", Membership)
           .by((m) => (m as never as { nope: never }).nope)
           .count(),
       '"nope" does not exist',
@@ -255,65 +261,65 @@ test("computed: a mistake in a declaration fails at definition, naming what is w
     [
       "unknown where path",
       () =>
-        from("org_membership", Membership)
-          .by((m) => m.participantId)
+        from("club_membership", Membership)
+          .by((m) => m.playerId)
           .where((m) => [(m as never as { nope: never }).nope, "x"]),
       '"nope" does not exist',
     ],
     [
       "unknown collected path",
       () =>
-        from("org_membership", Membership)
-          .by((m) => m.participantId)
+        from("club_membership", Membership)
+          .by((m) => m.playerId)
           .collect((m) => (m as never as { nope: never }).nope),
       '"nope" does not exist',
     ],
     [
       "unknown far path",
       () =>
-        from("org_membership", Membership)
-          .by((m) => m.participantId)
-          .through("expo_organization", Organization, (m) => m.organizationId)
+        from("club_membership", Membership)
+          .by((m) => m.playerId)
+          .through("club", Club, (m) => m.clubId)
           .collect((o) => (o as never as { nope: never }).nope),
       '"nope" does not exist',
     ],
     [
       "object in where",
       () =>
-        from("org_membership", Membership)
-          .by((m) => m.participantId)
+        from("club_membership", Membership)
+          .by((m) => m.playerId)
           .where((m) => [m.status, { $ne: "x" } as never]),
       "string, number, boolean or null",
     ],
     [
       "two hops",
       () =>
-        from("org_membership", Membership)
-          .by((m) => m.participantId)
-          .through("expo_organization", Organization, (m) => m.organizationId)
-          .through("expo_organization", Organization, () => ({}) as never),
+        from("club_membership", Membership)
+          .by((m) => m.playerId)
+          .through("club", Club, (m) => m.clubId)
+          .through("club", Club, () => ({}) as never),
       "at most one extra hop",
     ],
     [
       "by after through",
       () =>
-        from("org_membership", Membership)
-          .through("expo_organization", Organization, (m) => m.organizationId)
+        from("club_membership", Membership)
+          .through("club", Club, (m) => m.clubId)
           .by(() => ({}) as never),
       "before through()",
     ],
     [
       "bad maxEntries",
       () =>
-        from("org_membership", Membership)
-          .by((m) => m.participantId)
-          .collect((m) => m.organizationId)
+        from("club_membership", Membership)
+          .by((m) => m.playerId)
+          .collect((m) => m.clubId)
           .maxEntries(0),
       "positive integer",
     ],
     [
       "unknown model type",
-      () => from(ScansModel, "nope" as never),
+      () => from(SightingsModel, "nope" as never),
       'has no type "nope"',
     ],
     [
@@ -322,8 +328,8 @@ test("computed: a mistake in a declaration fails at definition, naming what is w
         defineType({
           schema: v.object({ _computed: v.object({}) }),
           computed: {
-            n: from("org_membership", Membership)
-              .by((m) => m.participantId)
+            n: from("club_membership", Membership)
+              .by((m) => m.playerId)
               .count(),
           },
         }),
@@ -333,10 +339,10 @@ test("computed: a mistake in a declaration fails at definition, naming what is w
       "bad name",
       () =>
         defineType({
-          schema: participantSchema,
+          schema: playerSchema,
           computed: {
-            "not-a-name": from("org_membership", Membership)
-              .by((m) => m.participantId)
+            "not-a-name": from("club_membership", Membership)
+              .by((m) => m.playerId)
               .count(),
           },
         }),
@@ -346,7 +352,7 @@ test("computed: a mistake in a declaration fails at definition, naming what is w
       "not a declaration",
       () =>
         defineType({
-          schema: participantSchema,
+          schema: playerSchema,
           computed: { raw: { kind: "count" } as never },
         }),
       "must be built with",
@@ -355,7 +361,7 @@ test("computed: a mistake in a declaration fails at definition, naming what is w
       "index on missing computed",
       () =>
         defineType({
-          schema: participantSchema,
+          schema: playerSchema,
           indexes: (f) => [
             index((f as never as { _computed: { x: never } })._computed.x),
           ],

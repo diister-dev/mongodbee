@@ -527,8 +527,8 @@ one fills up, a type can move out to a scoped collection of its own:
 
 ```typescript
 migrate(migration) {
-  migration.createScopedMultiCollection("+reading");
-  migration.scopedMultiCollection("+messaging").moveType("read_state", { into: "+reading" }).end();
+  migration.createScopedMultiCollection("+loans");
+  migration.scopedMultiCollection("+library").moveType("loan", { into: "+loans" }).end();
   return migration.compile();
 }
 ```

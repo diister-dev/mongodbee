@@ -188,11 +188,11 @@ const MIRROR_SCHEMAS = {
     },
   },
   scopedMultiCollections: {
-    "+expositions": {
-      scope: refId("exposition"),
+    "+leagues": {
+      scope: refId("league"),
       types: {
-        participant: {
-          _id: personId("participant", { of: ["user"] }),
+        player: {
+          _id: personId("player", { of: ["user"] }),
           userId: refId("user"),
           emailCopy: mirrorOf(v.string(), "user.email"),
         },
@@ -212,15 +212,15 @@ test("mirror: a copy in a scoped document equals the pseudonym of its unscoped s
     _id: USER_ID,
     email: "alice@corp.fr",
   });
-  for (const exposition of [
-    "exposition:01j5zk3v8n2q4x6y8z0b1c3d5f",
-    "exposition:01j5zk3v8n2q4x6y8z0b1c3d60",
+  for (const league of [
+    "league:01j5zk3v8n2q4x6y8z0b1c3d5f",
+    "league:01j5zk3v8n2q4x6y8z0b1c3d60",
   ]) {
     const copy = transformer.transform(
-      "scopedMultiCollections/+expositions/participant",
+      "scopedMultiCollections/+leagues/player",
       {
-        _id: "participant:01j5zk3v8n2q4x6y8z0b1c3d5e",
-        _scope: exposition,
+        _id: "player:01j5zk3v8n2q4x6y8z0b1c3d5e",
+        _scope: league,
         userId: USER_ID,
         emailCopy: "alice@corp.fr",
       },
@@ -232,17 +232,17 @@ test("mirror: a copy in a scoped document equals the pseudonym of its unscoped s
 test("mirror: a copy next to a scoped source follows the scope of its own document", () => {
   const schemas = {
     scopedMultiCollections: {
-      "+expositions": {
-        scope: refId("exposition"),
+      "+leagues": {
+        scope: refId("league"),
         types: {
-          participant: {
-            _id: personId("participant"),
+          player: {
+            _id: personId("player"),
             email: personal(v.pipe(v.string(), v.email()), { role: "direct" }),
           },
           badge: {
-            _id: personal(dbId("badge"), { of: "participant" }),
-            participantId: refId("participant"),
-            emailCopy: mirrorOf(v.string(), "participant.email"),
+            _id: personal(dbId("badge"), { of: "player" }),
+            playerId: refId("player"),
+            emailCopy: mirrorOf(v.string(), "player.email"),
           },
         },
       },
@@ -255,23 +255,23 @@ test("mirror: a copy next to a scoped source follows the scope of its own docume
     secret: "s3cret",
   });
   const fakeEmails = [
-    "exposition:01j5zk3v8n2q4x6y8z0b1c3d5f",
-    "exposition:01j5zk3v8n2q4x6y8z0b1c3d60",
+    "league:01j5zk3v8n2q4x6y8z0b1c3d5f",
+    "league:01j5zk3v8n2q4x6y8z0b1c3d60",
   ].map((_scope) => {
     const source = transformer.transform(
-      "scopedMultiCollections/+expositions/participant",
+      "scopedMultiCollections/+leagues/player",
       {
-        _id: "participant:01j5zk3v8n2q4x6y8z0b1c3d5e",
+        _id: "player:01j5zk3v8n2q4x6y8z0b1c3d5e",
         _scope,
         email: "alice@corp.fr",
       },
     );
     const copy = transformer.transform(
-      "scopedMultiCollections/+expositions/badge",
+      "scopedMultiCollections/+leagues/badge",
       {
         _id: "badge:01j5zk3v8n2q4x6y8z0b1c3d5e",
         _scope,
-        participantId: "participant:01j5zk3v8n2q4x6y8z0b1c3d5e",
+        playerId: "player:01j5zk3v8n2q4x6y8z0b1c3d5e",
         emailCopy: "alice@corp.fr",
       },
     );
@@ -762,13 +762,13 @@ test("collisions: values differing only by case get distinct fakes under a case-
   }
 });
 
-const ORG_ID = "organization:01j5zk3v8n2q4x6y8z0b1c3d5f";
+const CLUB_ID = "club:01j5zk3v8n2q4x6y8z0b1c3d5f";
 
 test("untyped payloads: ids of minted spaces are remapped deeply, other strings are faked under strict and kept in a strict-keep document", () => {
   const schemas = {
     collections: {
       "+users": { _id: personId("user") },
-      organizations: { _id: refId("organization"), displayName: v.string() },
+      clubs: { _id: refId("club"), displayName: v.string() },
       roles: {
         _id: dbId("role"),
         grants: v.array(
@@ -784,8 +784,8 @@ test("untyped payloads: ids of minted spaces are remapped deeply, other strings 
     },
   } as never;
   const payload = {
-    with: { memberships: { organizationId: ORG_ID, label: "Salon Pro" } },
-    "expositions.read": [ORG_ID, 3],
+    where: { club: { clubId: CLUB_ID, label: "League Pro" } },
+    "leagues.read": [CLUB_ID, 3],
   };
   const transformer = createPrivacyTransformer({
     plan: buildPrivacyPlan({ schemas, posture: "strict" }),
@@ -793,20 +793,20 @@ test("untyped payloads: ids of minted spaces are remapped deeply, other strings 
     secret: "s3cret",
     timeShiftMs: 0,
   });
-  const remapped = transformer.remapId(ORG_ID);
+  const remapped = transformer.remapId(CLUB_ID);
   const faked = transformer.transform("collections/roles/", {
     _id: "role:01j5zk3v8n2q4x6y8z0b1c3d5e",
     grants: [{ key: "k", value: payload }],
   }).doc.grants as { value: typeof payload }[];
-  assertEquals(faked[0].value.with.memberships.organizationId, remapped);
-  assertNotEquals(faked[0].value.with.memberships.label, "Salon Pro");
-  assertEquals(faked[0].value["expositions.read"], [remapped, 3]);
+  assertEquals(faked[0].value.where.club.clubId, remapped);
+  assertNotEquals(faked[0].value.where.club.label, "League Pro");
+  assertEquals(faked[0].value["leagues.read"], [remapped, 3]);
   const kept = transformer.transform("collections/flows/", {
     _id: "flow:01j5zk3v8n2q4x6y8z0b1c3d5e",
     payload,
   }).doc.payload as typeof payload;
-  assertEquals(kept.with.memberships.organizationId, remapped);
-  assertEquals(kept.with.memberships.label, "Salon Pro");
+  assertEquals(kept.where.club.clubId, remapped);
+  assertEquals(kept.where.club.label, "League Pro");
 });
 
 test("spaces: a declared space gives one fake across leaves whatever their key or local schema", () => {

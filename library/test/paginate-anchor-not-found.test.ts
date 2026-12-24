@@ -124,10 +124,10 @@ test("anchor not found: scoped throws — the one surface that fails loud", asyn
   await withDatabase(t.name, async (db) => {
     const catalog = await scopedMultiCollection(db, "catalog", {
       schemaManagement: "auto",
-      scope: refId("exposition"),
+      scope: refId("league"),
       types: { item: { n: v.number() } },
     });
-    const view = catalog.scope("exposition:expoaaaaa01");
+    const view = catalog.scope("league:leagaaaaa01");
     for (let i = 0; i < 3; i++) await view.insertOne("item", { n: i });
 
     await assertRejects(

@@ -10,7 +10,7 @@ import { DocumentValidationError } from "../src/validation-error.ts";
 import { type LogRecord, setLogSink } from "../src/utils/logger.ts";
 import { withDatabase } from "./+shared.ts";
 
-const SCOPE = "exposition:aaaaaaaaaaaaaaaaaaaaaaaaaa";
+const SCOPE = "league:aaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 type Reader = {
   getById: (id: string) => Promise<unknown>;
@@ -49,15 +49,15 @@ const kinds: {
   {
     kind: "scopedMultiCollection",
     open: async (db) => {
-      const scoped = await scopedMultiCollection(db, "+expositions", {
+      const scoped = await scopedMultiCollection(db, "+leagues", {
         schemaManagement: "auto",
-        scope: refId("exposition"),
+        scope: refId("league"),
         types: { person: { name: v.string() } },
       });
       const view = scoped.scope(SCOPE);
       const validId = await view.insertOne("person", { name: "Ada" });
       await db
-        .collection<StoredDocument>("+expositions")
+        .collection<StoredDocument>("+leagues")
         .insertOne(
           { _id: "person:invalid", _type: "person", _scope: SCOPE, name: 42 },
           { bypassDocumentValidation: true },

@@ -24,7 +24,7 @@ const TEST_URI =
   "mongodb://localhost:27017";
 const FIXTURE = new URL("./fixture.ts", import.meta.url).href;
 const SRC = new URL("../../../src/", import.meta.url).href;
-const BIRTH = "2026_01_01_0900_DIIVLIKE1@birth";
+const BIRTH = "2026_01_01_0900_USECASE01@birth";
 const SECRET = "usecase-secret";
 const SHIFT_DAYS = 30;
 
@@ -66,10 +66,10 @@ export default migrationDefinition(${JSON.stringify(BIRTH)}, "birth", { parent: 
 async function seedSource(db: Db): Promise<void> {
   const world = buildWorld();
   await db.collection("+users").insertMany(world.users);
-  await db.collection("+emails").insertMany(world.emails);
-  await db.collection("+entreprises").insertMany(world.entreprises);
-  await db.collection("+expositions").insertMany(world.expositions);
-  await db.collection("+scans").insertMany(world.scans);
+  await db.collection("+letters").insertMany(world.letters);
+  await db.collection("+sponsors").insertMany(world.sponsors);
+  await db.collection("+leagues").insertMany(world.leagues);
+  await db.collection("+sightings").insertMany(world.sightings);
   await markMigrationAsAdopted(db, BIRTH, "birth");
 }
 
@@ -137,7 +137,7 @@ const all = (d: Dump) => [...d.values()].flat();
 const ofType = (d: Dump, name: string, type: string) =>
   (d.get(name) ?? []).filter((doc) => doc._type === type);
 const field = (p: Doc, key: string) =>
-  (p.fields as Record<string, { v?: unknown }>)[key]?.v;
+  (p.fields as Record<string, { value?: unknown }>)[key]?.value;
 
 function joins(d: Dump): Map<string, number> {
   const ids = new Set(all(d).map((doc) => String(doc._id)));
@@ -160,18 +160,18 @@ function personMirrors(
 ): number {
   const users = new Map((d.get("+users") ?? []).map((u) => [u._id, u]));
   const identities = new Map(
-    ofType(d, "+expositions", "accountless_identity").map((a) => [a._id, a]),
+    ofType(d, "+leagues", "guest_profile").map((a) => [a._id, a]),
   );
-  return ofType(d, "+expositions", "participant").filter((p) => {
-    const ref = p.personRef as {
+  return ofType(d, "+leagues", "player").filter((p) => {
+    const ref = p.holder as {
       kind: string;
       userId?: string;
-      accountlessIdentityId?: string;
+      guestProfileId?: string;
     };
     const person =
       ref.kind === "user"
         ? users.get(ref.userId)
-        : identities.get(ref.accountlessIdentityId);
+        : identities.get(ref.guestProfileId);
     return person !== undefined && field(p, key) === person[key];
   }).length;
 }
@@ -187,28 +187,29 @@ function personalValues(d: Dump): Set<string> {
     add(u.lastname);
     for (const [, s] of strings(u.notes)) if (!ID.test(s)) add(s);
   }
-  for (const doc of d.get("+expositions") ?? []) {
-    if (doc._type === "accountless_identity") {
+  for (const doc of d.get("+leagues") ?? []) {
+    if (doc._type === "guest_profile") {
       for (const key of ["email", "firstname", "lastname", "phone"])
         add(doc[key]);
     }
-    if (doc._type === "participant") {
+    if (doc._type === "player") {
       for (const f of Object.values(
-        doc.fields as Record<string, { t: string; v: unknown }>,
+        doc.fields as Record<string, { kind: string; value: unknown }>,
       )) {
-        if (["text", "textarea", "email", "phone"].includes(f.t)) add(f.v);
+        if (["text", "paragraph", "email", "phone"].includes(f.kind))
+          add(f.value);
       }
     }
-    if (doc._type === "exhibitor_contact") {
+    if (doc._type === "scout_note") {
       for (const c of doc.comments as { content: string }[]) add(c.content);
     }
-    if (doc._type === "expo_organization") add(doc.displayName);
+    if (doc._type === "club") add(doc.displayName);
   }
-  for (const m of d.get("+emails") ?? []) {
+  for (const m of d.get("+letters") ?? []) {
     add(m.to);
-    for (const [, s] of strings(m.devSnapshot)) add(s);
+    for (const [, s] of strings(m.preview)) add(s);
   }
-  for (const e of d.get("+entreprises") ?? []) {
+  for (const e of d.get("+sponsors") ?? []) {
     for (const [, s] of strings(e.identity)) add(s);
     for (const [, s] of strings(e.contact)) add(s);
   }
@@ -218,7 +219,7 @@ function personalValues(d: Dump): Set<string> {
 const SLOW = { timeout: 600_000 };
 
 test({
-  name: "usecase: the realistic schemas classify without error under the strict posture",
+  name: "usecase: the league schemas classify without error under the strict posture",
   ...SLOW,
   fn: async () => {
     const plan = buildPrivacyPlan({ schemas: SCHEMAS, posture: "strict" });
@@ -227,8 +228,8 @@ test({
       [],
     );
     assertEquals([...plan.persons.keys()].sort(), [
-      "accountless_identity",
-      "participant",
+      "guest_profile",
+      "player",
       "user",
     ]);
     await prepare();
@@ -255,10 +256,10 @@ test({
       );
     assertEquals(count(target), count(source));
     const scopes = (d: Dump) =>
-      new Set((d.get("+expositions") ?? []).map((x) => x._scope)).size;
-    assertEquals(scopes(target), SIZES.expositions);
-    assert(ofType(source, "+expositions", "participant").length >= 900);
-    assertEquals((source.get("+scans") ?? []).length, SIZES.scans);
+      new Set((d.get("+leagues") ?? []).map((x) => x._scope)).size;
+    assertEquals(scopes(target), SIZES.leagues);
+    assert(ofType(source, "+leagues", "player").length >= 900);
+    assertEquals((source.get("+sightings") ?? []).length, SIZES.sightings);
   },
 });
 
@@ -271,13 +272,13 @@ test({
     const target = joins(await dump(DB.target));
     assertEquals(target, source);
     assert(
-      (source.get("+scans/business_scan:participantId") ?? 0) === SIZES.scans,
+      (source.get("+sightings/sighting:playerId") ?? 0) === SIZES.sightings,
     );
   },
 });
 
 test({
-  name: "usecase: emails coincide across users, accountless identities, participant fields and the outbox",
+  name: "usecase: emails coincide across users, guest identities, player fields and the outbox",
   ...SLOW,
   fn: async () => {
     await prepare();
@@ -288,11 +289,11 @@ test({
       personMirrors(source, "email"),
     );
     const users = new Set((target.get("+users") ?? []).map((u) => u.email));
-    for (const mail of target.get("+emails") ?? [])
+    for (const mail of target.get("+letters") ?? [])
       assert(users.has(mail.to), String(mail.to));
     const repeated = (d: Dump) => {
       const byEmail = new Map<unknown, Set<unknown>>();
-      for (const a of ofType(d, "+expositions", "accountless_identity")) {
+      for (const a of ofType(d, "+leagues", "guest_profile")) {
         byEmail.set(a.email, (byEmail.get(a.email) ?? new Set()).add(a._scope));
       }
       return [...byEmail.values()].filter((s) => s.size > 1).length;
@@ -303,7 +304,7 @@ test({
 });
 
 test({
-  name: "usecase: names coincide between a person and its participant fields",
+  name: "usecase: names coincide between a person and its player fields",
   ...SLOW,
   fn: async () => {
     await prepare();
@@ -417,11 +418,11 @@ test({
     assertEquals(joins(shifted), joins(source));
     const shiftMs = SHIFT_DAYS * 86_400_000;
     const byId = new Map(all(shifted).map((d) => [String(d._id), d]));
-    for (const scan of source.get("+scans") ?? []) {
-      const out = byId.get(remapId(SECRET, String(scan._id), shiftMs));
-      assert(out !== undefined, String(scan._id));
+    for (const sighting of source.get("+sightings") ?? []) {
+      const out = byId.get(remapId(SECRET, String(sighting._id), shiftMs));
+      assert(out !== undefined, String(sighting._id));
       assertEquals(
-        (out.at as Date).getTime() - (scan.at as Date).getTime(),
+        (out.at as Date).getTime() - (sighting.at as Date).getTime(),
         shiftMs,
       );
     }
@@ -444,50 +445,50 @@ test({
     await prepare();
     const db = client.db(DB.target);
     const users = await collection(db, "+users", SCHEMAS.collections["+users"]);
-    const expositions = await scopedMultiCollection(
+    const leagues = await scopedMultiCollection(
       db,
-      "+expositions",
-      SCHEMAS.scopedMultiCollections["+expositions"],
+      "+leagues",
+      SCHEMAS.scopedMultiCollections["+leagues"],
     );
-    const scans = await scopedMultiCollection(
+    const sightings = await scopedMultiCollection(
       db,
-      "+scans",
-      SCHEMAS.scopedMultiCollections["+scans"],
+      "+sightings",
+      SCHEMAS.scopedMultiCollections["+sightings"],
     );
     const scopes = await db
-      .collection("+expositions")
-      .distinct("_scope", { _type: "information" });
+      .collection("+leagues")
+      .distinct("_scope", { _type: "overview" });
     let joined = 0;
     let paged = 0;
     for (const scope of scopes.map(String)) {
-      const view = expositions.scope(scope);
-      const participants = await view.find("participant", {
-        "personRef.kind": "user",
+      const view = leagues.scope(scope);
+      const players = await view.find("player", {
+        "holder.kind": "user",
       });
-      for (const p of participants.slice(0, 20)) {
-        const ref = p.personRef as { userId: string };
+      for (const p of players.slice(0, 20)) {
+        const ref = p.holder as { userId: string };
         assert(await users.findOne({ _id: ref.userId }), ref.userId);
-        const back = await view.find("participant", {
-          "personRef.userId": ref.userId,
+        const back = await view.find("player", {
+          "holder.userId": ref.userId,
         });
         assert(back.some((x) => x._id === p._id));
         joined++;
       }
-      let page = await scans
+      let page = await sightings
         .scope(scope)
-        .paginate("business_scan", undefined, { limit: 50 });
+        .paginate("sighting", undefined, { limit: 50 });
       const total = page.total ?? 0;
       for (;;) {
-        for (const scan of page.data) {
+        for (const sighting of page.data) {
           assert(
-            await view.findOne("participant", { _id: scan.participantId }),
-            scan.participantId,
+            await view.findOne("player", { _id: sighting.playerId }),
+            sighting.playerId,
           );
           paged++;
         }
         const last = page.data[page.data.length - 1];
         if (page.data.length < 50 || last === undefined) break;
-        page = await scans.scope(scope).paginate("business_scan", undefined, {
+        page = await sightings.scope(scope).paginate("sighting", undefined, {
           limit: 50,
           afterId: last._id,
         });
@@ -495,7 +496,7 @@ test({
       assert(total > 0);
     }
     assert(joined > 0);
-    assertEquals(paged, SIZES.scans);
+    assertEquals(paged, SIZES.sightings);
   },
 });
 

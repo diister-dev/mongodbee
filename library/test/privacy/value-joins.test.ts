@@ -33,7 +33,7 @@ const SCHEMAS = {
   },
 } as unknown as SchemasDefinition;
 
-const ROLE_KEYS = ["owner", "organiser", "staff", "guest", "billing"];
+const ROLE_KEYS = ["owner", "captain", "staff", "guest", "billing"];
 const NAMES = [
   "Zebulon Quixotique",
   "Anne-Sophie Delacroix",
@@ -80,7 +80,7 @@ test("value joins: an undeclared string whose values are the keys of a kept path
       distinct: 5,
     },
   ]);
-  assertEquals(JSON.stringify(joins).includes("organiser"), false);
+  assertEquals(JSON.stringify(joins).includes("captain"), false);
 });
 
 test("value joins: free text that matches nothing is not reported", () => {

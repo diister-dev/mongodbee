@@ -12,18 +12,18 @@ import {
 } from "../../../src/privacy/mod.ts";
 
 const SECRET = "s3cret";
-const ORG = "expo_organization:01j5zk3v8n2q4x6y8z0b1c3d5e";
-const ROLE = "expo_organization_role:01j5zk3vt6bfqh0aer9a9s1nmc";
+const CLUB = "club:01j5zk3v8n2q4x6y8z0b1c3d5e";
+const ROLE = "club_role:01j5zk3vt6bfqh0aer9a9s1nmc";
 
 const SCHEMAS = {
   collections: {
     users: { _id: personId("user"), email: v.pipe(v.string(), v.email()) },
-    organizations: { _id: refId("expo_organization"), displayName: v.string() },
+    clubs: { _id: refId("club"), displayName: v.string() },
     roles: {
-      _id: notPersonal(refId("expo_organization_role"), "role configuration", {
+      _id: notPersonal(refId("club_role"), "role configuration", {
         strict: "keep",
       }),
-      organizationId: refId("expo_organization"),
+      clubId: refId("club"),
       permissions: v.array(
         v.object({ key: v.string(), value: v.optional(v.any()) }),
       ),
@@ -50,25 +50,25 @@ test({
   fn: () => {
     const out = transform("collections/roles/", {
       _id: ROLE,
-      organizationId: ORG,
+      clubId: CLUB,
       permissions: [
         {
-          key: "expositions.participants.list",
+          key: "players.read",
           value: {
-            with: { memberships_of_participant: { organizationId: ORG } },
+            where: { club_of_player: { clubId: CLUB } },
           },
         },
       ],
     });
     const permissions = out.permissions as {
       value: {
-        with: { memberships_of_participant: { organizationId: string } };
+        where: { club_of_player: { clubId: string } };
       };
     }[];
-    assertEquals(out.organizationId, remapId(SECRET, ORG));
+    assertEquals(out.clubId, remapId(SECRET, CLUB));
     assertEquals(
-      permissions[0].value.with.memberships_of_participant.organizationId,
-      remapId(SECRET, ORG),
+      permissions[0].value.where.club_of_player.clubId,
+      remapId(SECRET, CLUB),
     );
   },
 });
@@ -78,9 +78,9 @@ test({
   fn: () => {
     const out = transform("collections/flows/", {
       _id: "flow:01j5zk3v8n2q4x6y8z0b1c3d5e",
-      name: "Visiteur Salon Pro",
+      name: "Gabarit de licence",
     });
-    assertEquals(out.name, "Visiteur Salon Pro");
+    assertEquals(out.name, "Gabarit de licence");
     assertEquals(out._id, remapId(SECRET, "flow:01j5zk3v8n2q4x6y8z0b1c3d5e"));
   },
 });

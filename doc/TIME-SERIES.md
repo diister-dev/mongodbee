@@ -27,12 +27,12 @@ import {
 } from "@diister/mongodbee";
 import * as v from "@diister/mongodbee/schema";
 
-export const badgeScans = defineTimeSeries({
+export const parcelScans = defineTimeSeries({
   schema: v.object({
     at: v.date(), // when the badge was scanned, on the device's clock
-    meta: v.object({ exposition: v.string(), point: v.string() }),
+    meta: v.object({ warehouse: v.string(), dock: v.string() }),
     scanId: v.string(),
-    participantId: v.string(),
+    parcelId: v.string(),
     receivedAt: v.date(),
     data: v.optional(v.record(v.string(), v.unknown())),
   }),
@@ -42,23 +42,23 @@ export const badgeScans = defineTimeSeries({
   expireAfterSeconds: 2 * 365 * 24 * 3600,
   indexes: (f) => [
     index(f.scanId),
-    index(f.participantId, desc(f.at)),
+    index(f.parcelId, desc(f.at)),
     index(f.receivedAt),
   ],
 });
 
-const scans = await timeSeriesCollection(db, "badge_scans", badgeScans);
+const scans = await timeSeriesCollection(db, "parcel_scans", parcelScans);
 
-await scans.insertOne({ at, meta: { exposition, point }, scanId, participantId, receivedAt: new Date() });
+await scans.insertOne({ at, meta: { warehouse, dock }, scanId, parcelId, receivedAt: new Date() });
 
-const ofExposition = scans.withMeta({ exposition });
-const lastHour = await ofExposition
+const ofWarehouse = scans.withMeta({ warehouse });
+const lastHour = await ofWarehouse
   .find({ at: { $gte: since, $lt: until } })
   .sort({ at: -1 })
   .limit(100)
   .toArray();
 
-await scans.deleteMany({ participantId }); // GDPR erasure, on a measurement field
+await scans.deleteMany({ parcelId }); // a deletion on a measurement field
 ```
 
 ## Declaring: `defineTimeSeries`
@@ -106,7 +106,7 @@ and a time series has neither. Page by time instead, which the default
 `{ <metaField>: 1, <timeField>: 1 }` index serves:
 
 ```ts
-const page = await ofExposition
+const page = await ofWarehouse
   .find({ at: { $lt: lastSeenAt } })
   .sort({ at: -1 })
   .limit(50)
@@ -126,7 +126,7 @@ MongoDB accepts **no validator** on a time series collection (`create` and
 A write that goes around mongodbee (`scans.collection.insertOne`, another
 service) is therefore only caught when it is read.
 
-### `withMeta` — a view bound to an exposition
+### `withMeta` — a view bound to a warehouse
 
 `withMeta` is to a time series what `.scope(id)` is to a scoped
 multi-collection. It binds one or more keys of the meta object; the view's
@@ -134,17 +134,17 @@ inserts fill them, and its reads and deletes only see the measurements that
 carry them.
 
 ```ts
-const ofExposition = scans.withMeta({ exposition: "exposition:abc" });
+const ofWarehouse = scans.withMeta({ warehouse: "warehouse:abc" });
 
-// `meta.exposition` is filled; the rest of the meta is the caller's.
-await ofExposition.insertOne({ at, meta: { point }, scanId, participantId, receivedAt });
+// `meta.warehouse` is filled; the rest of the meta is the caller's.
+await ofWarehouse.insertOne({ at, meta: { dock }, scanId, parcelId, receivedAt });
 
-await ofExposition.find({ participantId }).toArray();
-await ofExposition.countDocuments();
-await ofExposition.aggregate([{ $group: { _id: "$meta.point", n: { $sum: 1 } } }]);
-await ofExposition.deleteMany({ participantId });
+await ofWarehouse.find({ parcelId }).toArray();
+await ofWarehouse.countDocuments();
+await ofWarehouse.aggregate([{ $group: { _id: "$meta.dock", n: { $sum: 1 } } }]);
+await ofWarehouse.deleteMany({ parcelId });
 
-const atDoor = ofExposition.withMeta({ point }); // narrows further; meta is now optional
+const atDock = ofWarehouse.withMeta({ dock }); // narrows further; meta is now optional
 ```
 
 - The bound filter is AND-ed with the caller's, so a filter cannot widen the
@@ -153,9 +153,9 @@ const atDoor = ofExposition.withMeta({ point }); // narrows further; meta is now
 - A measurement carrying another value for a bound key is refused.
 - The bound keys must exist in the meta schema and their values are validated
   against it. It needs a `metaField` whose schema is an object.
-- `deleteMany` still needs a filter of its own. Deleting a whole exposition is
+- `deleteMany` still needs a filter of its own. Deleting a whole warehouse is
   an explicit filter on the collection:
-  `scans.deleteMany({ "meta.exposition": id })`.
+  `scans.deleteMany({ "meta.warehouse": id })`.
 
 Unlike a scoped multi-collection, the unbound collection can read and write:
 the meta is ordinary data, not a tenant boundary enforced by the type system.
@@ -253,16 +253,16 @@ Declare the collection in `schemas.timeSeriesCollections` with the same
 creation options next to the measurement schema and the indexes.
 
 ```ts
-export default migrationDefinition(id, "badge scans", {
+export default migrationDefinition(id, "parcel scans", {
   parent,
   schemas: {
     ...parent.schemas,
     timeSeriesCollections: {
-      badge_scans: defineTimeSeries({ /* inlined, as every migration schema */ }),
+      parcel_scans: defineTimeSeries({ /* inlined, as every migration schema */ }),
     },
   },
   migrate: (migration) =>
-    migration.createTimeSeriesCollection("badge_scans").end().compile(),
+    migration.createTimeSeriesCollection("parcel_scans").end().compile(),
 });
 ```
 

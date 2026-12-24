@@ -30,7 +30,7 @@ test("looseObject: envelope validated, unknown keys PRESERVED end-to-end", async
       name: "kpi",
       node: {
         type: "kpi",
-        title: "Participants",
+        title: "Players",
         sources: [{ id: "A" }],
       } as never,
     });
@@ -41,7 +41,7 @@ test("looseObject: envelope validated, unknown keys PRESERVED end-to-end", async
     // "cannot read property of undefined" instead of naming the real failure.
     assertExists(stored, "the inserted document should be readable back");
     const node = stored.node as Record<string, unknown>;
-    assertEquals(node.title, "Participants");
+    assertEquals(node.title, "Players");
     assertEquals((node.sources as unknown[]).length, 1);
 
     // The REQUIRED entry is still enforced.

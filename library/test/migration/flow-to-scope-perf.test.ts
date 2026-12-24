@@ -1,6 +1,6 @@
 /**
- * PERF baseline for `flow_to_scope` — the consolidation primitive behind the
- * diivento migration (N legacy collections → ONE scopedMultiCollection).
+ * PERF baseline for `flow_to_scope` — the primitive that
+ * consolidates N collections into ONE scopedMultiCollection.
  *
  * This is the "measure" half of the measure → optimize → re-measure loop. It
  * drives a real `flow_to_scope` over a large single source collection and uses

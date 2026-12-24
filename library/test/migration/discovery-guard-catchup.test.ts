@@ -203,9 +203,9 @@ function flowOps(
 }
 
 test("[C8] flow_to_scope from this model's instances is relevant to that model", () => {
-  const ops = flowOps({ kind: "multiModelInstances", model: "exposition" });
+  const ops = flowOps({ kind: "multiModelInstances", model: "league" });
 
-  const relevant = filterOperationsForModelType(ops, "exposition");
+  const relevant = filterOperationsForModelType(ops, "league");
   assertEquals(relevant.length, 1);
   assertEquals(relevant[0].type, "flow_to_scope");
 

@@ -139,10 +139,10 @@ const MONGO_SCHEMAS = {
     },
   },
   scopedMultiCollections: {
-    "+expo": {
-      scope: refId("exposition"),
+    "+league": {
+      scope: refId("league"),
       types: {
-        participant: {
+        player: {
           label: v.string(),
           versionId: v.optional(v.string()),
           stampedAt: v.optional(v.date()),
@@ -172,8 +172,8 @@ test({
               down: (doc) => doc,
             })
             .end()
-            .scopedMultiCollection("+expo")
-            .type("participant")
+            .scopedMultiCollection("+league")
+            .type("player")
             .transform({
               up: (doc, ctx) => ({
                 ...doc,
@@ -189,11 +189,11 @@ test({
       await db
         .collection<StringIdDoc>("things")
         .insertMany(["a", "b", "c"].map((_id) => ({ _id })));
-      await db.collection<StringIdDoc>("+expo").insertMany(
+      await db.collection<StringIdDoc>("+league").insertMany(
         [1, 2, 3].map((n) => ({
-          _id: `participant:${n}`,
-          _type: "participant",
-          _scope: "exposition:x",
+          _id: `player:${n}`,
+          _type: "player",
+          _scope: "league:x",
           label: `p${n}`,
         })),
       );
@@ -205,7 +205,7 @@ test({
 
       const docs = [
         ...(await db.collection("things").find({}).toArray()),
-        ...(await db.collection("+expo").find({}).toArray()),
+        ...(await db.collection("+league").find({}).toArray()),
       ];
       assertEquals(docs.length, 6);
       const ids = docs.map((d) => String(d.versionId));

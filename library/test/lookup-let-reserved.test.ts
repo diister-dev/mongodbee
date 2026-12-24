@@ -19,19 +19,19 @@ import { scopedMultiCollection } from "../src/scoped-multi-collection.ts";
 import * as v from "../src/schema.ts";
 import { refId } from "../src/ids.ts";
 
-const EXPO = "exposition:expoaaaaa01";
+const LEAGUE = "league:leagaaaaa01";
 
 test("lookup: let.localValue is refused (multi aggregate builder)", async () => {
   await withDatabase("lookup-let-reserved-multi-agg", async (db) => {
     const catalog = await multiCollection(db, "catalog", {
-      participant: { name: v.string() },
-      badge: { participantId: v.string(), label: v.string() },
+      player: { name: v.string() },
+      badge: { playerId: v.string(), label: v.string() },
     });
     await assertRejects(
       () =>
         catalog.aggregate((stage) => [
-          stage.match("participant", {}),
-          stage.lookup("badge", "_id", "participantId", {
+          stage.match("player", {}),
+          stage.lookup("badge", "_id", "playerId", {
             as: "badges",
             let: { localValue: "$name" },
           }),
@@ -45,17 +45,17 @@ test("lookup: let.localValue is refused (multi aggregate builder)", async () => 
 test("lookup: let.localValue is refused (multi paginate builder)", async () => {
   await withDatabase("lookup-let-reserved-multi-pag", async (db) => {
     const catalog = await multiCollection(db, "catalog", {
-      participant: { name: v.string() },
-      badge: { participantId: v.string(), label: v.string() },
+      player: { name: v.string() },
+      badge: { playerId: v.string(), label: v.string() },
     });
     await assertRejects(
       () =>
         catalog.paginate(
-          "participant",
+          "player",
           {},
           {
             pipeline: (stage) => [
-              stage.lookup("badge", "_id", "participantId", {
+              stage.lookup("badge", "_id", "playerId", {
                 as: "badges",
                 let: { localValue: "$name" },
               }),
@@ -72,18 +72,18 @@ test("lookup: let.localValue is refused (scoped builder, lookup + anyLookup)", a
   await withDatabase("lookup-let-reserved-scoped", async (db) => {
     const catalog = await scopedMultiCollection(db, "catalog", {
       schemaManagement: "auto",
-      scope: refId("exposition"),
+      scope: refId("league"),
       types: {
-        participant: { name: v.string() },
-        badge: { participantId: v.string(), label: v.string() },
+        player: { name: v.string() },
+        badge: { playerId: v.string(), label: v.string() },
       },
     });
-    const view = catalog.scope(EXPO);
+    const view = catalog.scope(LEAGUE);
     await assertRejects(
       () =>
         view.aggregate((stage) => [
-          stage.match("participant", {}),
-          stage.lookup("badge", "_id", "participantId", {
+          stage.match("player", {}),
+          stage.lookup("badge", "_id", "playerId", {
             as: "badges",
             let: { localValue: "$name" },
           }),
@@ -94,8 +94,8 @@ test("lookup: let.localValue is refused (scoped builder, lookup + anyLookup)", a
     await assertRejects(
       () =>
         view.aggregate((stage) => [
-          stage.match("participant", {}),
-          stage.anyLookup("_id", "participantId", {
+          stage.match("player", {}),
+          stage.anyLookup("_id", "playerId", {
             as: "any",
             let: { localValue: "$name" },
           }),

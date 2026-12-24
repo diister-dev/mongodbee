@@ -32,7 +32,7 @@ function declaration(expireAfterSeconds: number): string {
   return `defineTimeSeries({
             schema: v.object({
               at: v.date(),
-              meta: v.object({ exposition: v.string() }),
+              meta: v.object({ warehouse: v.string() }),
               scanId: v.string(),
             }),
             timeField: "at",

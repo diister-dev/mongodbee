@@ -99,10 +99,10 @@ test("N12e: flow into a scoped multi-collection defers the id prefix too", () =>
       source: { _id: v.string(), name: v.string() },
     },
     scopedMultiCollections: {
-      "+scans": {
-        scope: refId("exposition"),
+      "+sightings": {
+        scope: refId("league"),
         types: {
-          scan: { _id: refId("scan"), badgeId: v.string() },
+          sighting: { _id: refId("sighting"), badgeId: v.string() },
         },
       },
     },
@@ -111,7 +111,7 @@ test("N12e: flow into a scoped multi-collection defers the id prefix too", () =>
   const state = migrationBuilder({ schemas })
     .flow({
       from: { collection: "source" },
-      into: { collection: "+scans" },
+      into: { collection: "+sightings" },
       map: (doc) => doc,
     })
     .compile();
@@ -193,17 +193,17 @@ test("N12d: simulation does not crash on a declared-but-never-created multi-coll
 test("N12b: createScopedMultiCollection marks the migration lossy and records the op", () => {
   const schemas = {
     scopedMultiCollections: {
-      "+scans": {
-        scope: refId("exposition"),
+      "+sightings": {
+        scope: refId("league"),
         types: {
-          scan: { _id: refId("scan"), badgeId: v.string() },
+          sighting: { _id: refId("sighting"), badgeId: v.string() },
         },
       },
     },
   };
 
   const state = migrationBuilder({ schemas })
-    .createScopedMultiCollection("+scans")
+    .createScopedMultiCollection("+sightings")
     .end()
     .compile();
 

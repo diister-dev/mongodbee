@@ -73,7 +73,7 @@ test("findAny - complex $or with per-type discriminators", async (t) => {
     await collection.insertOne("group", { name: "Small", memberCount: 5 });
     await collection.insertOne("group", { name: "Large", memberCount: 100 });
 
-    // Same pattern used by expo-visibility provider:
+    // Same pattern used by league-visibility provider:
     // each $or branch is self-discriminating via _type + type-specific fields.
     const matches = await collection.findAny({
       $or: [
@@ -165,16 +165,16 @@ test("findOneAny - returns null when no match", async (t) => {
   });
 });
 
-test("findOneAny - $or cross-type existence check (the expo-visibility pattern)", async (t) => {
+test("findOneAny - $or cross-type existence check (the league-visibility pattern)", async (t) => {
   await withDatabase(t.name, async (db) => {
     const model = defineModel("test", {
       schema: {
-        participant: {
-          personRef: v.object({ kind: v.string(), userId: v.string() }),
+        player: {
+          holder: v.object({ kind: v.string(), userId: v.string() }),
           status: v.string(),
         },
-        expo_organization: {
-          entrepriseId: v.string(),
+        club: {
+          sponsorId: v.string(),
           invalidatedAt: v.optional(v.string()),
         },
       },
@@ -182,62 +182,62 @@ test("findOneAny - $or cross-type existence check (the expo-visibility pattern)"
 
     const collection = await multiCollection(db, "test", model);
 
-    await collection.insertOne("participant", {
-      personRef: { kind: "user", userId: "user:alice" },
+    await collection.insertOne("player", {
+      holder: { kind: "user", userId: "user:alice" },
       status: "active",
     });
-    await collection.insertOne("expo_organization", {
-      entrepriseId: "entreprise:acme",
+    await collection.insertOne("club", {
+      sponsorId: "sponsor:acme",
     });
 
-    // Branche participant matche → one round-trip returns truthy
-    const viaParticipant = await collection.findOneAny({
+    // Branche player matche → one round-trip returns truthy
+    const viaPlayer = await collection.findOneAny({
       $or: [
         {
-          _type: "participant",
-          "personRef.kind": "user",
-          "personRef.userId": "user:alice",
+          _type: "player",
+          "holder.kind": "user",
+          "holder.userId": "user:alice",
           status: "active",
         },
         {
-          _type: "expo_organization",
-          entrepriseId: { $in: ["entreprise:nope"] },
+          _type: "club",
+          sponsorId: { $in: ["sponsor:nope"] },
           invalidatedAt: { $exists: false },
         },
       ],
     });
-    assertNotEquals(viaParticipant, null);
+    assertNotEquals(viaPlayer, null);
 
-    // Branche entreprise matche pour un user sans participant
-    const viaEntreprise = await collection.findOneAny({
+    // Branche sponsor matche pour un user sans player
+    const viaSponsor = await collection.findOneAny({
       $or: [
         {
-          _type: "participant",
-          "personRef.kind": "user",
-          "personRef.userId": "user:bob",
+          _type: "player",
+          "holder.kind": "user",
+          "holder.userId": "user:bob",
           status: "active",
         },
         {
-          _type: "expo_organization",
-          entrepriseId: { $in: ["entreprise:acme"] },
+          _type: "club",
+          sponsorId: { $in: ["sponsor:acme"] },
           invalidatedAt: { $exists: false },
         },
       ],
     });
-    assertNotEquals(viaEntreprise, null);
+    assertNotEquals(viaSponsor, null);
 
     // Aucune branche ne matche
     const noMatch = await collection.findOneAny({
       $or: [
         {
-          _type: "participant",
-          "personRef.kind": "user",
-          "personRef.userId": "user:ghost",
+          _type: "player",
+          "holder.kind": "user",
+          "holder.userId": "user:ghost",
           status: "active",
         },
         {
-          _type: "expo_organization",
-          entrepriseId: { $in: ["entreprise:ghost"] },
+          _type: "club",
+          sponsorId: { $in: ["sponsor:ghost"] },
           invalidatedAt: { $exists: false },
         },
       ],

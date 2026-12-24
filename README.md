@@ -293,26 +293,26 @@ journal, an audit trail, sensor readings. It needs MongoDB 8.0.
 ```ts
 import { defineTimeSeries, desc, index, timeSeriesCollection } from "@diister/mongodbee";
 
-const scans = await timeSeriesCollection(db, "badge_scans", defineTimeSeries({
+const scans = await timeSeriesCollection(db, "parcel_scans", defineTimeSeries({
   schema: v.object({
     at: v.date(),
-    meta: v.object({ exposition: v.string(), point: v.string() }),
+    meta: v.object({ warehouse: v.string(), dock: v.string() }),
     scanId: v.string(),
-    participantId: v.string(),
+    parcelId: v.string(),
   }),
   timeField: "at",
   metaField: "meta",
   granularity: "minutes",
   expireAfterSeconds: 2 * 365 * 24 * 3600,
-  indexes: (f) => [index(f.scanId), index(f.participantId, desc(f.at))],
+  indexes: (f) => [index(f.scanId), index(f.parcelId, desc(f.at))],
 }));
 
-await scans.insertOne({ at, meta: { exposition, point }, scanId, participantId });
+await scans.insertOne({ at, meta: { warehouse, dock }, scanId, parcelId });
 
-const ofExposition = scans.withMeta({ exposition }); // injects and filters meta.exposition
-await ofExposition.find({ at: { $gte: since } }).sort({ at: -1 }).limit(50).toArray();
+const ofWarehouse = scans.withMeta({ warehouse }); // injects and filters meta.warehouse
+await ofWarehouse.find({ at: { $gte: since } }).sort({ at: -1 }).limit(50).toArray();
 
-await scans.deleteMany({ participantId }); // any field, not only the meta
+await scans.deleteMany({ parcelId }); // any field, not only the meta
 ```
 
 It exposes inserts, reads and `deleteMany`, and nothing else: MongoDB gives a

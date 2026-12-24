@@ -22,32 +22,34 @@ import {
   pendingComputed,
 } from "../src/computed-marks.ts";
 
-const EXPO_A = "exposition:expoaaaaa01";
-const EXPO_B = "exposition:expobbbbb02";
-const ORGANIZATION = "expo_organization:01aaaaaaaaaaaaaaaaaaaaaaaa";
+const LEAGUE_A = "league:leagaaaaa01";
+const LEAGUE_B = "league:leagbbbbb02";
+const CLUB = "club:01aaaaaaaaaaaaaaaaaaaaaaaa";
 
 const Membership = defineType({
   schema: v.object({
-    participantId: withIndex(refId("participant")),
-    organizationId: refId("expo_organization"),
+    playerId: withIndex(refId("player")),
+    clubId: refId("club"),
     status: v.picklist(["active", "removed"]),
   }),
 });
 
-const Scan = defineType({
-  schema: v.object({ scannedIds: withIndex(v.array(refId("participant"))) }),
+const Sighting = defineType({
+  schema: v.object({ seenIds: withIndex(v.array(refId("player"))) }),
 });
-const ScansModel = defineModel("scans", { schema: { scan: Scan } });
+const SightingsModel = defineModel("sightings", {
+  schema: { sighting: Sighting },
+});
 
-const Participant = defineType({
+const Player = defineType({
   schema: v.object({ name: v.string() }),
   computed: {
-    activeCount: from("org_membership", Membership)
-      .by((m) => m.participantId)
+    activeCount: from("club_membership", Membership)
+      .by((m) => m.playerId)
       .where((m) => [m.status, "active"])
       .count(),
-    scanCount: from(ScansModel, "scan")
-      .by((s) => s.scannedIds)
+    sightingCount: from(SightingsModel, "sighting")
+      .by((s) => s.seenIds)
       .sameScope()
       .count(),
   },
@@ -55,28 +57,28 @@ const Participant = defineType({
 
 const schemas = {
   scopedMultiCollections: {
-    "+expositions": {
-      scope: refId("exposition"),
-      types: { participant: Participant, org_membership: Membership },
+    "+leagues": {
+      scope: refId("league"),
+      types: { player: Player, club_membership: Membership },
     },
-    "+scans": { scope: refId("exposition"), types: ScansModel.schema },
+    "+sightings": { scope: refId("league"), types: SightingsModel.schema },
   },
 };
 
 async function open(db: Db, inlineLimit: number) {
   const topology = computedTopology(schemas);
   registerComputed(db, topology, { inlineLimit });
-  const expositions = await scopedMultiCollection(db, "+expositions", {
+  const leagues = await scopedMultiCollection(db, "+leagues", {
     schemaManagement: "auto",
-    scope: refId("exposition"),
-    types: schemas.scopedMultiCollections["+expositions"].types,
+    scope: refId("league"),
+    types: schemas.scopedMultiCollections["+leagues"].types,
   });
-  const scans = await scopedMultiCollection(db, "+scans", {
+  const sightings = await scopedMultiCollection(db, "+sightings", {
     schemaManagement: "auto",
-    scope: refId("exposition"),
-    types: ScansModel.schema,
+    scope: refId("league"),
+    types: SightingsModel.schema,
   });
-  return { topology, expositions, scans };
+  return { topology, leagues, sightings };
 }
 
 async function stored(
@@ -84,7 +86,7 @@ async function stored(
   id: string,
 ): Promise<Record<string, unknown> | undefined> {
   return (
-    (await db.collection("+expositions").findOne({ _id: id as never })) as {
+    (await db.collection("+leagues").findOne({ _id: id as never })) as {
       _computed?: Record<string, unknown>;
     } | null
   )?._computed;
@@ -102,42 +104,42 @@ async function marks(db: Db) {
 
 test("computed marks: a write past the inline limit lands, leaves one durable mark bounded to its scope, and the drainer makes it exact", async (t) => {
   await withDatabase(t.name, async (db) => {
-    const { topology, expositions } = await open(db, 2);
-    const a = expositions.scope(EXPO_A);
-    const participant = await a.insertOne("participant", { name: "Ada" });
+    const { topology, leagues } = await open(db, 2);
+    const a = leagues.scope(LEAGUE_A);
+    const player = await a.insertOne("player", { name: "Ada" });
     await a.insertMany(
-      "org_membership",
+      "club_membership",
       [0, 1].map(() => ({
-        participantId: participant,
-        organizationId: ORGANIZATION,
+        playerId: player,
+        clubId: CLUB,
         status: "active" as const,
       })),
     );
-    await a.insertOne("org_membership", {
-      participantId: participant,
-      organizationId: ORGANIZATION,
+    await a.insertOne("club_membership", {
+      playerId: player,
+      clubId: CLUB,
       status: "active",
     });
-    assertEquals((await stored(db, participant))?.activeCount, 3);
+    assertEquals((await stored(db, player))?.activeCount, 3);
 
-    await a.deleteMany("org_membership", { status: "active" });
+    await a.deleteMany("club_membership", { status: "active" });
 
     assertEquals(
-      await a.countDocuments("org_membership"),
+      await a.countDocuments("club_membership"),
       0,
       "the write itself is never refused",
     );
     assertEquals(
-      (await stored(db, participant))?.activeCount,
+      (await stored(db, player))?.activeCount,
       3,
       "past the limit the value is late, not wrong forever",
     );
     assertEquals(await marks(db), [
       {
-        _id: `participant.activeCount|whole|${EXPO_A}`,
-        field: "participant.activeCount",
+        _id: `player.activeCount|whole|${LEAGUE_A}`,
+        field: "player.activeCount",
         kind: "whole",
-        scope: EXPO_A,
+        scope: LEAGUE_A,
         reason: "a write targeted more documents than the inline limit",
         generation: 1,
       },
@@ -146,93 +148,91 @@ test("computed marks: a write past the inline limit lands, leaves one durable ma
     const drained = await drainComputedPending(db, { topology });
     assertEquals(drained.drained, 1);
     assertEquals(drained.remaining, 0);
-    assertEquals((await stored(db, participant))?.activeCount, 0);
+    assertEquals((await stored(db, player))?.activeCount, 0);
     assertEquals((await checkComputed(db, topology)).drifts, []);
   });
 });
 
 test("computed marks: a write affecting more subjects than the limit marks the whole field", async (t) => {
   await withDatabase(t.name, async (db) => {
-    const { topology, expositions, scans } = await open(db, 2);
-    const participants: string[] = [];
+    const { topology, leagues, sightings } = await open(db, 2);
+    const players: string[] = [];
     for (const index of [0, 1, 2, 3])
-      participants.push(
-        await expositions
-          .scope(EXPO_A)
-          .insertOne("participant", { name: `P${index}` }),
+      players.push(
+        await leagues
+          .scope(LEAGUE_A)
+          .insertOne("player", { name: `P${index}` }),
       );
     assertEquals(await marks(db), [], "one subject at a time stays inline");
 
-    await scans.scope(EXPO_A).insertOne("scan", { scannedIds: participants });
+    await sightings.scope(LEAGUE_A).insertOne("sighting", { seenIds: players });
 
     assertEquals(
       (await marks(db)).map((mark) => mark._id),
-      ["participant.scanCount|whole|*"],
+      ["player.sightingCount|whole|*"],
     );
     await drainComputedPending(db, { topology });
-    for (const participant of participants)
-      assertEquals((await stored(db, participant))?.scanCount, 1);
+    for (const player of players)
+      assertEquals((await stored(db, player))?.sightingCount, 1);
     assertEquals((await pendingComputed(db)).count, 0);
   });
 });
 
 test("computed marks: dropping a source scope and dropping a source collection both leave the obligation durable", async (t) => {
   await withDatabase(t.name, async (db) => {
-    const { topology, expositions, scans } = await open(db, 1);
-    const a = await expositions
-      .scope(EXPO_A)
-      .insertMany("participant", [{ name: "A1" }, { name: "A2" }]);
-    const b = await expositions
-      .scope(EXPO_B)
-      .insertOne("participant", { name: "B1" });
-    await scans.scope(EXPO_A).insertOne("scan", { scannedIds: [a[0]!] });
-    await scans.scope(EXPO_A).insertOne("scan", { scannedIds: [a[1]!] });
-    await scans.scope(EXPO_B).insertOne("scan", { scannedIds: [b] });
+    const { topology, leagues, sightings } = await open(db, 1);
+    const a = await leagues
+      .scope(LEAGUE_A)
+      .insertMany("player", [{ name: "A1" }, { name: "A2" }]);
+    const b = await leagues.scope(LEAGUE_B).insertOne("player", { name: "B1" });
+    await sightings.scope(LEAGUE_A).insertOne("sighting", { seenIds: [a[0]!] });
+    await sightings.scope(LEAGUE_A).insertOne("sighting", { seenIds: [a[1]!] });
+    await sightings.scope(LEAGUE_B).insertOne("sighting", { seenIds: [b] });
     await drainComputedPending(db, { topology });
     assertEquals((await checkComputed(db, topology)).drifts, []);
 
-    await scans.dropScope(EXPO_A, { confirm: true });
+    await sightings.dropScope(LEAGUE_A, { confirm: true });
     assert(
       (await marks(db)).some(
-        (mark) => mark._id === `participant.scanCount|whole|${EXPO_A}`,
+        (mark) => mark._id === `player.sightingCount|whole|${LEAGUE_A}`,
       ),
       "the scoped drop marks only its scope",
     );
     await drainComputedPending(db, { topology });
-    assertEquals((await stored(db, a[0]!))?.scanCount, 0);
+    assertEquals((await stored(db, a[0]!))?.sightingCount, 0);
     assertEquals(
-      (await stored(db, b))?.scanCount,
+      (await stored(db, b))?.sightingCount,
       1,
       "the other scope keeps its value",
     );
 
-    await scans.drop({ force: true });
+    await sightings.drop({ force: true });
     assertEquals(
       (await marks(db)).map((mark) => mark._id),
-      ["participant.scanCount|whole|*"],
+      ["player.sightingCount|whole|*"],
     );
     await drainComputedPending(db, { topology });
-    assertEquals((await stored(db, b))?.scanCount, 0);
+    assertEquals((await stored(db, b))?.sightingCount, 0);
     assertEquals((await checkComputed(db, topology)).drifts, []);
   });
 });
 
 test("computed marks: a mark renewed while it is being drained is requeued, never lost", async (t) => {
   await withDatabase(t.name, async (db) => {
-    const { topology, expositions } = await open(db, 2);
-    const a = expositions.scope(EXPO_A);
-    const participant = await a.insertOne("participant", { name: "Ada" });
+    const { topology, leagues } = await open(db, 2);
+    const a = leagues.scope(LEAGUE_A);
+    const player = await a.insertOne("player", { name: "Ada" });
     const addThree = () =>
       a.insertMany(
-        "org_membership",
+        "club_membership",
         [0, 1, 2].map(() => ({
-          participantId: participant,
-          organizationId: ORGANIZATION,
+          playerId: player,
+          clubId: CLUB,
           status: "active" as const,
         })),
       );
     await addThree();
-    await a.deleteMany("org_membership", { status: "active" });
+    await a.deleteMany("club_membership", { status: "active" });
     assertEquals(
       (await marks(db)).map((mark) => mark.generation),
       [1],
@@ -246,7 +246,7 @@ test("computed marks: a mark renewed while it is being drained is requeued, neve
         if (renewed) return;
         renewed = true;
         await addThree();
-        await a.deleteMany("org_membership", { status: "active" });
+        await a.deleteMany("club_membership", { status: "active" });
       },
     });
     assertEquals(
@@ -260,33 +260,33 @@ test("computed marks: a mark renewed while it is being drained is requeued, neve
       "the renewed obligation is still there",
     );
     assertEquals(
-      (await stored(db, participant))?.activeCount,
+      (await stored(db, player))?.activeCount,
       3,
       "the value is stale until the next drain",
     );
 
     const second = await drainComputedPending(db, { topology });
     assertEquals(second.remaining, 0);
-    assertEquals((await stored(db, participant))?.activeCount, 0);
+    assertEquals((await stored(db, player))?.activeCount, 0);
   });
 });
 
 test("computed marks: a drainer past its lease never deletes the fresh mark a later write left under the same generation", async (t) => {
   await withDatabase(t.name, async (db) => {
-    const { topology, expositions } = await open(db, 2);
-    const a = expositions.scope(EXPO_A);
-    const participant = await a.insertOne("participant", { name: "Ada" });
+    const { topology, leagues } = await open(db, 2);
+    const a = leagues.scope(LEAGUE_A);
+    const player = await a.insertOne("player", { name: "Ada" });
     const addThree = () =>
       a.insertMany(
-        "org_membership",
+        "club_membership",
         [0, 1, 2].map(() => ({
-          participantId: participant,
-          organizationId: ORGANIZATION,
+          playerId: player,
+          clubId: CLUB,
           status: "active" as const,
         })),
       );
     await addThree();
-    await a.deleteMany("org_membership", { status: "active" });
+    await a.deleteMany("club_membership", { status: "active" });
 
     let overtaken = false;
     await drainComputedPending(db, {
@@ -300,7 +300,7 @@ test("computed marks: a drainer past its lease never deletes the fresh mark a la
         await drainComputedPending(db, { topology });
         assertEquals(await marks(db), [], "another drainer took it over");
         await addThree();
-        await a.deleteMany("org_membership", { status: "active" });
+        await a.deleteMany("club_membership", { status: "active" });
         assertEquals(
           (await marks(db)).map((mark) => mark.generation),
           [1],
@@ -315,19 +315,19 @@ test("computed marks: a drainer past its lease never deletes the fresh mark a la
       "the mark of the write the late drainer never read survives it",
     );
     await drainComputedPending(db, { topology });
-    assertEquals((await stored(db, participant))?.activeCount, 0);
+    assertEquals((await stored(db, player))?.activeCount, 0);
     assertEquals((await checkComputed(db, topology)).drifts, []);
   });
 });
 
 test("computed marks: concurrent drainers and concurrent past-limit writers converge to the truth with no mark left", async (t) => {
   await withDatabase(t.name, async (db) => {
-    const { topology, expositions } = await open(db, 2);
-    const views = [expositions.scope(EXPO_A), expositions.scope(EXPO_B)];
-    const participants = await Promise.all(
+    const { topology, leagues } = await open(db, 2);
+    const views = [leagues.scope(LEAGUE_A), leagues.scope(LEAGUE_B)];
+    const players = await Promise.all(
       views.map((view) =>
         view.insertMany(
-          "participant",
+          "player",
           [0, 1, 2].map((index) => ({ name: `P${index}` })),
         ),
       ),
@@ -335,11 +335,11 @@ test("computed marks: concurrent drainers and concurrent past-limit writers conv
     await Promise.all(
       views.map((view, index) =>
         view.insertMany(
-          "org_membership",
-          participants[index]!.flatMap((participant) =>
+          "club_membership",
+          players[index]!.flatMap((player) =>
             [0, 1].map(() => ({
-              participantId: participant,
-              organizationId: ORGANIZATION,
+              playerId: player,
+              clubId: CLUB,
               status: "active" as const,
             })),
           ),
@@ -350,7 +350,7 @@ test("computed marks: concurrent drainers and concurrent past-limit writers conv
     let writing = true;
     const writers = Array.from({ length: 12 }, (_, index) =>
       views[index % 2]!.updateWhere(
-        "org_membership",
+        "club_membership",
         {},
         { status: index % 3 === 0 ? "active" : "removed" },
       ),
@@ -373,30 +373,30 @@ test("computed marks: concurrent drainers and concurrent past-limit writers conv
 
 test("computed marks: a bulkWrite past the limit in one scope still recomputes inline what it changes in another scope", async (t) => {
   await withDatabase(t.name, async (db) => {
-    const { topology, expositions } = await open(db, 2);
-    const a = expositions.scope(EXPO_A);
-    const b = expositions.scope(EXPO_B);
-    const inA = await a.insertOne("participant", { name: "Ada" });
-    const inB = await b.insertOne("participant", { name: "Bob" });
+    const { topology, leagues } = await open(db, 2);
+    const a = leagues.scope(LEAGUE_A);
+    const b = leagues.scope(LEAGUE_B);
+    const inA = await a.insertOne("player", { name: "Ada" });
+    const inB = await b.insertOne("player", { name: "Bob" });
     await a.insertMany(
-      "org_membership",
+      "club_membership",
       [0, 1, 2].map(() => ({
-        participantId: inA,
-        organizationId: ORGANIZATION,
+        playerId: inA,
+        clubId: CLUB,
         status: "active" as const,
       })),
     );
-    const membershipInB = await b.insertOne("org_membership", {
-      participantId: inB,
-      organizationId: ORGANIZATION,
+    const membershipInB = await b.insertOne("club_membership", {
+      playerId: inB,
+      clubId: CLUB,
       status: "active",
     });
     assertEquals((await stored(db, inB))?.activeCount, 1);
 
-    await expositions.collection.bulkWrite([
+    await leagues.collection.bulkWrite([
       {
         updateMany: {
-          filter: { _scope: EXPO_A, _type: "org_membership" },
+          filter: { _scope: LEAGUE_A, _type: "club_membership" },
           update: { $set: { status: "removed" } },
         },
       },
@@ -410,7 +410,7 @@ test("computed marks: a bulkWrite past the limit in one scope still recomputes i
 
     assertEquals(
       (await marks(db)).map((mark) => mark._id),
-      [`participant.activeCount|whole|${EXPO_A}`],
+      [`player.activeCount|whole|${LEAGUE_A}`],
     );
     assertEquals(
       (await stored(db, inB))?.activeCount,
@@ -424,29 +424,29 @@ test("computed marks: a bulkWrite past the limit in one scope still recomputes i
 
 test("computed marks: an update past the limit that moves documents to another scope marks every scope", async (t) => {
   await withDatabase(t.name, async (db) => {
-    const { topology, expositions } = await open(db, 2);
-    const a = expositions.scope(EXPO_A);
-    const inA = await a.insertOne("participant", { name: "Ada" });
-    const inB = await expositions
-      .scope(EXPO_B)
-      .insertOne("participant", { name: "Bob" });
+    const { topology, leagues } = await open(db, 2);
+    const a = leagues.scope(LEAGUE_A);
+    const inA = await a.insertOne("player", { name: "Ada" });
+    const inB = await leagues
+      .scope(LEAGUE_B)
+      .insertOne("player", { name: "Bob" });
     await a.insertMany(
-      "org_membership",
+      "club_membership",
       [0, 1, 2].map(() => ({
-        participantId: inA,
-        organizationId: ORGANIZATION,
+        playerId: inA,
+        clubId: CLUB,
         status: "active" as const,
       })),
     );
 
-    await expositions.collection.updateMany(
-      { _scope: EXPO_A, _type: "org_membership" },
-      { $set: { _scope: EXPO_B, participantId: inB } },
+    await leagues.collection.updateMany(
+      { _scope: LEAGUE_A, _type: "club_membership" },
+      { $set: { _scope: LEAGUE_B, playerId: inB } },
     );
 
     assertEquals(
       (await marks(db)).map((mark) => mark._id),
-      ["participant.activeCount|whole|*"],
+      ["player.activeCount|whole|*"],
     );
     await drainComputedPending(db, { topology });
     assertEquals((await stored(db, inA))?.activeCount, 0);
@@ -460,7 +460,7 @@ test("computed marks: a mark for a field that no longer exists is discarded", as
     const { topology } = await open(db, 10);
     await markWhole(
       db,
-      topology.field("participant", "activeCount"),
+      topology.field("player", "activeCount"),
       undefined,
       "old",
     );

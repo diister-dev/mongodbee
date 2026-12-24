@@ -6,8 +6,8 @@
  *  1. `scopedMultiCollections` — a scoped collection present in the project
  *     but absent from the last migration's snapshot (or with drifted
  *     scope/type schemas) MUST fail the gate with a speaking diff. This is
- *     the exact class of drift that let a real project ship a migration
- *     chain that never froze its `+scans` scoped collection, undetected.
+ *     the exact class of drift that lets a project ship a migration
+ *     chain that never froze its `+sightings` scoped collection, undetected.
  *  2. Index metadata (`withIndex`) — index config drives real MongoDB
  *     indexes (unique, TTL, collation, partial filters); it is symbol-keyed
  *     valibot metadata, invisible to Object.keys/JSON.stringify and
@@ -28,19 +28,19 @@ import { withIndex } from "../../src/indexes.ts";
 import { refId } from "../../src/ids.ts";
 import * as v from "../../src/schema.ts";
 
-const SCAN_TYPES = {
-  scan: { _id: v.string(), badgeId: v.string(), at: v.date() },
+const SIGHTING_TYPES = {
+  sighting: { _id: v.string(), badgeId: v.string(), at: v.date() },
 };
 
 function scopedSchemas(
-  types: Record<string, Record<string, unknown>> = SCAN_TYPES,
+  types: Record<string, Record<string, unknown>> = SIGHTING_TYPES,
 ) {
   return {
     collections: { users: { _id: v.string(), name: v.string() } },
     scopedMultiCollections: {
-      "+scans": {
-        scope: refId("exposition"),
-        types: types as typeof SCAN_TYPES,
+      "+sightings": {
+        scope: refId("league"),
+        types: types as typeof SIGHTING_TYPES,
       },
     },
   };
@@ -55,11 +55,11 @@ function lastMigrationWith(schemas: ReturnType<typeof scopedSchemas>) {
 }
 
 test("gate: scoped multi-collection missing in snapshot fails with a speaking error", () => {
-  const lastMigration = migrationDefinition("001", "baseline-no-scans", {
+  const lastMigration = migrationDefinition("001", "baseline-no-sightings", {
     parent: null,
     schemas: {
       collections: { users: { _id: v.string(), name: v.string() } },
-      // BUG on purpose: project declares "+scans" but the snapshot never froze it
+      // BUG on purpose: project declares "+sightings" but the snapshot never froze it
     },
     migrate: (b) => b.compile(),
   });
@@ -73,9 +73,10 @@ test("gate: scoped multi-collection missing in snapshot fails with a speaking er
   assert(
     result.errors.some(
       (e) =>
-        e.includes("Scoped multi-collections missing") && e.includes("+scans"),
+        e.includes("Scoped multi-collections missing") &&
+        e.includes("+sightings"),
     ),
-    `expected a missing-scoped error naming "+scans", got: ${result.errors.join(
+    `expected a missing-scoped error naming "+sightings", got: ${result.errors.join(
       " | ",
     )}`,
   );
@@ -85,7 +86,7 @@ test("gate: scoped type drift fails naming the collection and the type", () => {
   const lastMigration = lastMigrationWith(scopedSchemas());
 
   const projectWithDriftedType = scopedSchemas({
-    scan: {
+    sighting: {
       _id: v.string(),
       badgeId: v.string(),
       at: v.date(),
@@ -103,9 +104,10 @@ test("gate: scoped type drift fails naming the collection and the type", () => {
   assert(
     result.errors.some(
       (e) =>
-        e.includes('Scoped multi-collection "+scans"') && e.includes('"scan"'),
+        e.includes('Scoped multi-collection "+sightings"') &&
+        e.includes('"sighting"'),
     ),
-    `expected a scoped type diff naming "+scans"/"scan", got: ${result.errors.join(
+    `expected a scoped type diff naming "+sightings"/"sighting", got: ${result.errors.join(
       " | ",
     )}`,
   );
@@ -115,7 +117,7 @@ test("gate: scoped missing TYPE (not just field drift) is named explicitly", () 
   const lastMigration = lastMigrationWith(scopedSchemas());
 
   const projectWithExtraType = scopedSchemas({
-    ...SCAN_TYPES,
+    ...SIGHTING_TYPES,
     checkpoint: { _id: v.string(), label: v.string() },
   });
 
@@ -252,7 +254,7 @@ test("simulation: declared-but-not-created scoped multi-collection is flagged", 
   const m = migrationDefinition("001", "declare-scoped-without-create", {
     parent: null,
     schemas: scopedSchemas(),
-    // BUG on purpose: never calls createScopedMultiCollection("+scans"),
+    // BUG on purpose: never calls createScopedMultiCollection("+sightings"),
     // but creates the regular collection so only the scoped one is missing
     migrate: (b) => b.createCollection("users").end().compile(),
   });
@@ -262,7 +264,7 @@ test("simulation: declared-but-not-created scoped multi-collection is flagged", 
   assert(
     result.errors.some(
       (e) =>
-        e.includes('Scoped multi-collection "+scans"') &&
+        e.includes('Scoped multi-collection "+sightings"') &&
         e.includes("not created"),
     ),
     `expected a scoped declared-but-not-created error, got: ${result.errors.join(
@@ -279,7 +281,7 @@ test("simulation: properly created scoped multi-collection validates cleanly", a
       b
         .createCollection("users")
         .end()
-        .createScopedMultiCollection("+scans")
+        .createScopedMultiCollection("+sightings")
         .end()
         .compile(),
   });

@@ -16,7 +16,7 @@ import { registerComputed } from "../src/computed-maintenance.ts";
 import { TEST_URI } from "./+shared.ts";
 
 const READS = new Set(["find", "aggregate", "count"]);
-const EXPO = "exposition:returning01";
+const LEAGUE = "league:returning01";
 
 async function withCountedDatabase(
   work: (db: Db, reads: () => number) => Promise<void>,
@@ -48,7 +48,7 @@ const Event = defineType({
   }),
 });
 
-const Organization = defineType({
+const Club = defineType({
   schema: v.object({
     name: v.string(),
     status: v.picklist(["pending", "validated"]),
@@ -57,19 +57,19 @@ const Organization = defineType({
 
 const Membership = defineType({
   schema: v.object({
-    participantId: withIndex(refId("participant")),
-    organizationId: withIndex(refId("expo_organization")),
+    playerId: withIndex(refId("player")),
+    clubId: withIndex(refId("club")),
     status: v.picklist(["active", "removed"]),
   }),
 });
 
-const Participant = defineType({
+const Player = defineType({
   schema: v.object({ name: v.string() }),
   computed: {
-    validatedOrganizationIds: from("org_membership", Membership)
-      .by((m) => m.participantId)
+    validatedClubIds: from("club_membership", Membership)
+      .by((m) => m.playerId)
       .where((m) => [m.status, "active"])
-      .through("expo_organization", Organization, (m) => m.organizationId)
+      .through("club", Club, (m) => m.clubId)
       .where((o) => [o.status, "validated"])
       .collect((o) => o._id),
   },
@@ -77,13 +77,13 @@ const Participant = defineType({
 
 const schemas = {
   scopedMultiCollections: {
-    "+expositions": {
-      scope: refId("exposition"),
+    "+leagues": {
+      scope: refId("league"),
       types: {
         event: Event,
-        participant: Participant,
-        org_membership: Membership,
-        expo_organization: Organization,
+        player: Player,
+        club_membership: Membership,
+        club: Club,
       },
     },
   },
@@ -91,12 +91,12 @@ const schemas = {
 
 async function open(db: Db) {
   registerComputed(db, computedTopology(schemas));
-  const expositions = await scopedMultiCollection(db, "+expositions", {
+  const leagues = await scopedMultiCollection(db, "+leagues", {
     schemaManagement: "auto",
-    scope: refId("exposition"),
-    types: schemas.scopedMultiCollections["+expositions"].types,
+    scope: refId("league"),
+    types: schemas.scopedMultiCollections["+leagues"].types,
   });
-  return expositions.scope(EXPO);
+  return leagues.scope(LEAGUE);
 }
 
 test("insertOneReturning: returns what getById reads, without reading", async () => {
@@ -124,11 +124,11 @@ test("insertOneReturning: a type with computed fields is read back with them", a
     const view = await open(db);
 
     const before = reads();
-    const returned = await view.insertOneReturning("participant", {
+    const returned = await view.insertOneReturning("player", {
       name: "Ada",
     });
     assertEquals(reads() - before > 0, true);
-    assertEquals(returned, await view.getById("participant", returned._id));
+    assertEquals(returned, await view.getById("player", returned._id));
   });
 });
 
@@ -168,17 +168,17 @@ test("insertManyReturning: a type with computed fields costs one read more than 
     const view = await open(db);
 
     const plainStart = reads();
-    await view.insertMany("participant", [{ name: "Ada" }, { name: "Grace" }]);
+    await view.insertMany("player", [{ name: "Ada" }, { name: "Grace" }]);
     const plainReads = reads() - plainStart;
 
     const before = reads();
-    const returned = await view.insertManyReturning("participant", [
+    const returned = await view.insertManyReturning("player", [
       { name: "Alan" },
       { name: "Edsger" },
     ]);
     assertEquals(reads() - before, plainReads + 1);
     for (const doc of returned) {
-      assertEquals(doc, await view.getById("participant", doc._id));
+      assertEquals(doc, await view.getById("player", doc._id));
     }
   });
 });
@@ -186,9 +186,9 @@ test("insertManyReturning: a type with computed fields costs one read more than 
 const CrmModel = defineModel("crm", {
   schema: {
     event: Event,
-    participant: Participant,
-    org_membership: Membership,
-    expo_organization: Organization,
+    player: Player,
+    club_membership: Membership,
+    club: Club,
   },
 });
 
@@ -236,16 +236,16 @@ test("multiCollection insertManyReturning: input order, no read, and a computed 
       assertEquals(doc, await crm.getById("event", doc._id));
 
     const plainStart = reads();
-    await crm.insertMany("participant", [{ name: "Ada" }]);
+    await crm.insertMany("player", [{ name: "Ada" }]);
     const plainReads = reads() - plainStart;
     const computedStart = reads();
-    const participants = await crm.insertManyReturning("participant", [
+    const players = await crm.insertManyReturning("player", [
       { name: "Alan" },
       { name: "Edsger" },
     ]);
     assertEquals(reads() - computedStart, plainReads + 1);
-    for (const doc of participants)
-      assertEquals(doc, await crm.getById("participant", doc._id));
+    for (const doc of players)
+      assertEquals(doc, await crm.getById("player", doc._id));
   });
 });
 

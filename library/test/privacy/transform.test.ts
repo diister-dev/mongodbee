@@ -54,42 +54,42 @@ const SCHEMAS = {
     },
   },
   scopedMultiCollections: {
-    "+expositions": {
-      scope: refId("exposition"),
+    "+leagues": {
+      scope: refId("league"),
       types: {
-        accountless_identity: {
-          _id: personId("accountless_identity"),
+        guest_profile: {
+          _id: personId("guest_profile"),
           email: EmailSchema,
           firstname: v.optional(FirstNameSchema),
         },
-        participant: {
-          _id: personId("participant", {
-            of: ["user", "accountless_identity"],
+        player: {
+          _id: personId("player", {
+            of: ["user", "guest_profile"],
           }),
-          personRef: v.variant("kind", [
+          holder: v.variant("kind", [
             v.object({ kind: v.literal("user"), userId: refId("user") }),
             v.object({
-              kind: v.literal("accountless"),
-              accountlessIdentityId: refId("accountless_identity"),
+              kind: v.literal("guest"),
+              guestProfileId: refId("guest_profile"),
             }),
           ]),
           fields: dynamic(
             v.record(
               v.string(),
               v.object({
-                t: v.string(),
-                v: v.unknown(),
-                o: v.optional(v.picklist(["flow", "dashboard"])),
+                kind: v.string(),
+                value: v.unknown(),
+                by: v.optional(v.picklist(["form", "coach"])),
               }),
             ),
           ),
           birthday: personal(DateSchema, { role: "quasi" }),
-          invitedBy: v.optional(refId("participant")),
+          invitedBy: v.optional(refId("player")),
         },
-        scan_history: {
-          _id: personal(dbId("scan_history"), { of: "participant" }),
-          participantId: refId("participant"),
-          scannedBy: v.nullable(refId("user")),
+        sighting_log: {
+          _id: personal(dbId("sighting_log"), { of: "player" }),
+          playerId: refId("player"),
+          seenBy: v.nullable(refId("user")),
           label: v.picklist(["security", "business"]),
           at: DateSchema,
         },
@@ -100,13 +100,13 @@ const SCHEMAS = {
 
 const PLAN = buildPrivacyPlan({ schemas: SCHEMAS });
 const USERS = "collections/+users/";
-const ACCOUNTLESS = "scopedMultiCollections/+expositions/accountless_identity";
-const PARTICIPANT = "scopedMultiCollections/+expositions/participant";
-const SCAN = "scopedMultiCollections/+expositions/scan_history";
+const GUEST = "scopedMultiCollections/+leagues/guest_profile";
+const PLAYER = "scopedMultiCollections/+leagues/player";
+const SIGHTING = "scopedMultiCollections/+leagues/sighting_log";
 
 const USER_ID = "user:01j5zk3v8n2q4x6y8z0b1c3d5e";
 const USER_ID_LATER = "user:01j5zk3vt6bfqh0aer9a9s1nmc";
-const PARTICIPANT_ID = "participant:01j5zk4a1b2c3d4e5f6g7h8j9k";
+const PLAYER_ID = "player:01j5zk4a1b2c3d4e5f6g7h8j9k";
 
 function user(overrides: Record<string, unknown> = {}) {
   return {
@@ -120,7 +120,7 @@ function user(overrides: Record<string, unknown> = {}) {
     createdAt: new Date("2026-03-10T09:15:00.000Z"),
     searchTokens: ["ali", "alice", "corp"],
     tags: ["vip"],
-    bio: "Alice runs the Corp booth every year",
+    bio: "Alice runs the Corp stand every year",
     ...overrides,
   };
 }
@@ -144,9 +144,9 @@ function kinds(
 test("pseudonym: the same value gives the same fake value across collections, and never the original", () => {
   const t = transformer();
   const a = t.transform(USERS, user()).doc;
-  const b = t.transform(ACCOUNTLESS, {
-    _id: "accountless_identity:01j5zk5a1b2c3d4e5f6g7h8j9k",
-    _scope: "exposition:E",
+  const b = t.transform(GUEST, {
+    _id: "guest_profile:01j5zk5a1b2c3d4e5f6g7h8j9k",
+    _scope: "league:E",
     email: " alice@corp.fr ",
   }).doc;
   assertEquals(a.email, b.email);
@@ -165,20 +165,20 @@ test("pseudonym: deterministic across runs", () => {
 
 test("consistency: relationship separates scopes, person joins them, and a space can pin its own policy", () => {
   const doc = (scope: string) => ({
-    _id: "accountless_identity:01j5zk5a1b2c3d4e5f6g7h8j9k",
+    _id: "guest_profile:01j5zk5a1b2c3d4e5f6g7h8j9k",
     _scope: scope,
     email: "bob@corp.fr",
     firstname: "Bob",
   });
   const relationship = transformer({ consistency: "relationship" });
-  const a = relationship.transform(ACCOUNTLESS, doc("exposition:A")).doc;
-  const b = relationship.transform(ACCOUNTLESS, doc("exposition:B")).doc;
+  const a = relationship.transform(GUEST, doc("league:A")).doc;
+  const b = relationship.transform(GUEST, doc("league:B")).doc;
   assertNotEquals(a.firstname, b.firstname);
   assertEquals(a.email, b.email);
   const person = transformer({ consistency: "person" });
   assertEquals(
-    person.transform(ACCOUNTLESS, doc("exposition:A")).doc.firstname,
-    person.transform(ACCOUNTLESS, doc("exposition:B")).doc.firstname,
+    person.transform(GUEST, doc("league:A")).doc.firstname,
+    person.transform(GUEST, doc("league:B")).doc.firstname,
   );
 });
 
@@ -211,33 +211,30 @@ test("ids: prefix kept, ulid shape kept, order and intervals kept, absolute time
 test("references: a remapped reference equals the remapped _id it points to", () => {
   const t = transformer();
   const userOut = t.transform(USERS, user()).doc;
-  const participantOut = t.transform(PARTICIPANT, {
-    _id: PARTICIPANT_ID,
-    _scope: "exposition:E",
-    personRef: { kind: "user", userId: USER_ID },
-    fields: { company: { t: "text", v: "Corp" } },
+  const playerOut = t.transform(PLAYER, {
+    _id: PLAYER_ID,
+    _scope: "league:E",
+    holder: { kind: "user", userId: USER_ID },
+    fields: { company: { kind: "text", value: "Corp" } },
     birthday: new Date("1990-06-17T00:00:00.000Z"),
   }).doc;
   assertEquals(
-    (participantOut.personRef as Record<string, unknown>).userId,
+    (playerOut.holder as Record<string, unknown>).userId,
     userOut._id,
   );
-  assertEquals(
-    (participantOut.personRef as Record<string, unknown>).kind,
-    "user",
-  );
-  const scanOut = t.transform(SCAN, {
-    _id: "scan_history:01j5zk6a1b2c3d4e5f6g7h8j9k",
-    _scope: "exposition:E",
-    participantId: PARTICIPANT_ID,
-    scannedBy: null,
+  assertEquals((playerOut.holder as Record<string, unknown>).kind, "user");
+  const sightingOut = t.transform(SIGHTING, {
+    _id: "sighting_log:01j5zk6a1b2c3d4e5f6g7h8j9k",
+    _scope: "league:E",
+    playerId: PLAYER_ID,
+    seenBy: null,
     label: "business",
     at: "2026-03-11T10:00:00.000Z",
   }).doc;
-  assertEquals(scanOut.participantId, participantOut._id);
-  assertEquals(scanOut._scope, participantOut._scope);
-  assertEquals(scanOut.scannedBy, null);
-  assertEquals(scanOut.label, "business");
+  assertEquals(sightingOut.playerId, playerOut._id);
+  assertEquals(sightingOut._scope, playerOut._scope);
+  assertEquals(sightingOut.seenBy, null);
+  assertEquals(sightingOut.label, "business");
 });
 
 test("fail-closed: unknown keys and unknown-tier values never reach the output", () => {
@@ -255,18 +252,18 @@ test("fail-closed: unknown keys and unknown-tier values never reach the output",
 
 test("fail-closed: a required unknown value is replaced by a valid generated one, and said so", () => {
   const t = transformer();
-  const { doc, notes } = t.transform(PARTICIPANT, {
-    _id: PARTICIPANT_ID,
-    _scope: "exposition:E",
-    personRef: { kind: "user", userId: USER_ID },
-    fields: { company: { t: "text", v: "Corp" } },
+  const { doc, notes } = t.transform(PLAYER, {
+    _id: PLAYER_ID,
+    _scope: "league:E",
+    holder: { kind: "user", userId: USER_ID },
+    fields: { company: { kind: "text", value: "Corp" } },
     birthday: new Date("1990-06-17T00:00:00.000Z"),
   });
   const company = (doc.fields as Record<string, Record<string, unknown>>)
     .company;
-  assertNotEquals(company.t, "text");
-  assert(kinds(notes, "generated_required").includes("fields.*.t"));
-  assert(kinds(notes, "unresolved").includes("fields.*.t"));
+  assertNotEquals(company.kind, "text");
+  assert(kinds(notes, "generated_required").includes("fields.*.kind"));
+  assert(kinds(notes, "unresolved").includes("fields.*.kind"));
   assertEquals(kinds(notes, "invalid"), []);
 });
 
@@ -308,7 +305,7 @@ test("keep, exempt, content and dates", () => {
   );
   assertEquals(doc.status, "active");
   assertEquals(doc.tags, ["vip"]);
-  assertNotEquals(doc.bio, "Alice runs the Corp booth every year");
+  assertNotEquals(doc.bio, "Alice runs the Corp stand every year");
   assertEquals(typeof doc.bio, "string");
   assertEquals(
     (doc.createdAt as Date).getTime(),
@@ -319,12 +316,12 @@ test("keep, exempt, content and dates", () => {
 
 test("generalise: a quasi-identifying date collapses to its month after the shift", () => {
   const shift = 40 * 24 * 3600 * 1000;
-  const { doc } = transformer({ timeShiftMs: shift }).transform(PARTICIPANT, {
-    _id: PARTICIPANT_ID,
-    _scope: "exposition:E",
-    personRef: {
-      kind: "accountless",
-      accountlessIdentityId: "accountless_identity:01j5zk5a1b2c3d4e5f6g7h8j9k",
+  const { doc } = transformer({ timeShiftMs: shift }).transform(PLAYER, {
+    _id: PLAYER_ID,
+    _scope: "league:E",
+    holder: {
+      kind: "guest",
+      guestProfileId: "guest_profile:01j5zk5a1b2c3d4e5f6g7h8j9k",
     },
     fields: {},
     birthday: "1990-06-17T00:00:00.000Z",
@@ -336,16 +333,16 @@ test("validation: every transformed document still satisfies its schema", () => 
   const t = transformer({ timeShiftMs: 1000 });
   const results = [
     t.transform(USERS, user()),
-    t.transform(ACCOUNTLESS, {
-      _id: "accountless_identity:01j5zk5a1b2c3d4e5f6g7h8j9k",
-      _scope: "exposition:E",
+    t.transform(GUEST, {
+      _id: "guest_profile:01j5zk5a1b2c3d4e5f6g7h8j9k",
+      _scope: "league:E",
       email: "x@y.io",
     }),
-    t.transform(SCAN, {
-      _id: "scan_history:01j5zk6a1b2c3d4e5f6g7h8j9k",
-      _scope: "exposition:E",
-      participantId: PARTICIPANT_ID,
-      scannedBy: USER_ID,
+    t.transform(SIGHTING, {
+      _id: "sighting_log:01j5zk6a1b2c3d4e5f6g7h8j9k",
+      _scope: "league:E",
+      playerId: PLAYER_ID,
+      seenBy: USER_ID,
       label: "security",
       at: new Date(),
     }),
@@ -363,11 +360,11 @@ test("input: a document that violates its own schema is reported before anything
 
 test("dynamic: the resolver classifies each entry from its data, and joins values across collections", () => {
   const resolveDynamic = (unit: { value: unknown }) => {
-    const t = (unit.value as { t: string }).t;
+    const t = (unit.value as { kind: string }).kind;
     if (t === "email") {
       return {
-        t: { role: "technical" as const },
-        v: {
+        kind: { role: "technical" as const },
+        value: {
           role: "direct" as const,
           consistent: "person" as const,
           schema: EmailSchema,
@@ -376,34 +373,34 @@ test("dynamic: the resolver classifies each entry from its data, and joins value
     }
     if (t === "text") {
       return {
-        t: { role: "technical" as const },
-        v: { role: "content" as const, schema: v.string() },
+        kind: { role: "technical" as const },
+        value: { role: "content" as const, schema: v.string() },
       };
     }
     return SKIP_DYNAMIC;
   };
   const t = transformer({ resolveDynamic });
   const userOut = t.transform(USERS, user()).doc;
-  const { doc, notes } = t.transform(PARTICIPANT, {
-    _id: PARTICIPANT_ID,
-    _scope: "exposition:E",
-    personRef: { kind: "user", userId: USER_ID },
+  const { doc, notes } = t.transform(PLAYER, {
+    _id: PLAYER_ID,
+    _scope: "league:E",
+    holder: { kind: "user", userId: USER_ID },
     fields: {
-      email: { t: "email", v: "alice@corp.fr", o: "flow" },
-      bio: { t: "text", v: "Runs the booth", o: "dashboard" },
-      agree: { t: "checkbox", v: true },
+      email: { kind: "email", value: "alice@corp.fr", by: "form" },
+      bio: { kind: "text", value: "Runs the stand", by: "coach" },
+      agree: { kind: "checkbox", value: true },
     },
     birthday: new Date("1990-06-17T00:00:00.000Z"),
   });
   const fields = doc.fields as Record<string, Record<string, unknown>>;
-  assertEquals(fields.email.v, userOut.email);
-  assertEquals(fields.email.t, "email");
-  assertEquals(fields.email.o, "flow");
-  assertEquals(fields.bio.t, "text");
-  assertNotEquals(fields.bio.v, "Runs the booth");
-  assertEquals(typeof fields.bio.v, "string");
-  assertNotEquals(fields.agree.t, "checkbox");
-  assert(kinds(notes, "unresolved").includes("fields.*.t"));
+  assertEquals(fields.email.value, userOut.email);
+  assertEquals(fields.email.kind, "email");
+  assertEquals(fields.email.by, "form");
+  assertEquals(fields.bio.kind, "text");
+  assertNotEquals(fields.bio.value, "Runs the stand");
+  assertEquals(typeof fields.bio.value, "string");
+  assertNotEquals(fields.agree.kind, "checkbox");
+  assert(kinds(notes, "unresolved").includes("fields.*.kind"));
   assertEquals(kinds(notes, "invalid"), []);
 });
 

@@ -4,7 +4,7 @@ Statut : proposition de brainstorm. Les signatures sont des esquisses pour discu
 
 ## 0. La thèse
 
-Le schéma valibot est déjà le registre le plus fidèle des données de Diivento. Il sait la forme, les relations (`refId`), l'unicité (`withIndex` unique), la durée (`expireAfterSeconds`), la sémantique de certains types (`v.email()`, clés de champ). Il ne sait pas deux choses : **à qui se rapporte une donnée**, et **ce qu'il faut en faire quand elle sort de son domaine**.
+Le schéma valibot est déjà le registre le plus fidèle des données d'une application. Il sait la forme, les relations (`refId`), l'unicité (`withIndex` unique), la durée (`expireAfterSeconds`), la sémantique de certains types (`v.email()`, clés de champ). Il ne sait pas deux choses : **à qui se rapporte une donnée**, et **ce qu'il faut en faire quand elle sort de son domaine**.
 
 La proposition : un petit vocabulaire de métadonnées, inféré autant que possible depuis ce qui existe, déclaré pour le reste, extrait par la mécanique de `withIndex`, et consommé par trois directions et un rapport :
 
@@ -43,7 +43,7 @@ C'est le niveau zéro de l'inférence. Chaque signal existant porte déjà un fa
 | clé de champ dans `DEFAULT_SEMANTICS` (`firstname`, `phone`, `city`, `company`...) | type sémantique **probable** | faker adapté, déjà câblé | classification inférée, à confirmer |
 | `v.picklist([...])` | catégorie fermée | distribution | **quasi-identifiant potentiel** (EDPB §101 cite le genre, la profession, la langue) |
 | `v.string()` nu, `v.unknown()` | rien | aléatoire | **inconnu**, cas fail-closed |
-| clés `ciphertext`, `dekRef`, `iv`, `authTag`, `passwordHash`, `token` | valeur opaque | ne pas générer, ou générer par le vrai chiffrement | ne pas transformer, supprimer ou rechiffrer |
+| clés `ciphertext`, `iv`, `authTag`, `passwordHash`, `token` | valeur opaque | ne pas générer, ou générer par le vrai chiffrement | ne pas transformer, supprimer ou rechiffrer |
 
 Deux lignes méritent un arrêt.
 
@@ -85,12 +85,12 @@ Le rôle porte le défaut. Le `treatment` explicite l'écrase.
 
 C'est l'axe que personne n'a, et celui qui débloque le plus.
 
-- `self` : le document est le dossier d'une personne. `+users`, `accountless_identity`.
-- un chemin : le document se rapporte à la personne désignée par ce `refId`. `participant.personRef.userId`, `scan_history.participantId`, `comment.authorId`.
+- `self` : le document est le dossier d'une personne. `+users`, `guest_profile`.
+- un chemin : le document se rapporte à la personne désignée par ce `refId`. `player.holder.userId`, `sighting.playerId`, `comment.authorId`.
 
-Un document peut avoir plusieurs sujets. `scan_history` porte `participantId` (le scanné) et `scannedBy` (le scanneur). Ce sont deux personnes, deux sujets. Le rapport doit le montrer, et la projection art. 20 doit savoir lequel « a fourni » quoi.
+Un document peut avoir plusieurs sujets. `sighting` porte `playerId` (la personne observée) et `seenBy` (l'observateur). Ce sont deux personnes, deux sujets. Le rapport doit le montrer, et la projection art. 20 doit savoir lequel « a fourni » quoi.
 
-Pour le seeding, `subject` est l'unité de génération. Aujourd'hui le moteur corrèle par espace : il mint des `user:...` puis fait tirer les références dans le pool. Avec `subject`, on peut générer **par personne** : N identités cohérentes, puis leurs comptes, leurs participations, leurs scans, avec un prénom qui coïncide entre `users.firstname` et `participant.fields.firstname`. C'est la troisième préoccupation de `scripts/fakegen/engine.ts` (« denormalised alignment ») que valibot-mock seul ne sait pas faire.
+Pour le seeding, `subject` est l'unité de génération. Aujourd'hui le moteur corrèle par espace : il mint des `user:...` puis fait tirer les références dans le pool. Avec `subject`, on peut générer **par personne** : N identités cohérentes, puis leurs comptes, leurs inscriptions, leurs observations, avec un prénom qui coïncide entre `users.firstname` et `player.fields.firstname`. Cet alignement des copies dénormalisées, valibot-mock seul ne sait pas le faire.
 
 Pour les droits, `subject` est ce qui rend possible « tout ce qui se rapporte à `user:X` » : le parcours résout chaque `subject` et collecte. L'art. 15, l'art. 17 et l'art. 20 sont trois projections du même parcours, avec trois filtres.
 
@@ -98,19 +98,19 @@ Pour les droits, `subject` est ce qui rend possible « tout ce qui se rapporte �
 
 | Valeur | Clé de pool | Sens EDPB | Quand |
 |---|---|---|---|
-| `person` | espace seul | pseudonyme de personne, §116 | quand la même personne doit rester reliable entre expositions (compte utilisateur) |
-| `relationship` | espace × scope | pseudonyme de relation, §117 | **le défaut actuel du moteur** : une identité par exposition |
-| `transaction` | pas de pool | pseudonyme de transaction, §119, préféré par §121 | scans, événements, tout ce qui n'a pas besoin d'être relié |
+| `person` | espace seul | pseudonyme de personne, §116 | quand la même personne doit rester reliable entre scopes (compte utilisateur) |
+| `relationship` | espace × scope | pseudonyme de relation, §117 | **le défaut actuel du moteur** : une identité par scope |
+| `transaction` | pas de pool | pseudonyme de transaction, §119, préféré par §121 | journaux, événements, tout ce qui n'a pas besoin d'être relié |
 
 Ce n'est pas un nouveau mécanisme. C'est la clé de pool existante, nommée avec le mot que l'EDPB emploie. Le seeding y gagne aussi : `transaction` dit au générateur qu'il n'a pas besoin de corréler ce champ, ce qui est aujourd'hui la déclaration inversée `uncorrelatedSpaces`.
 
 ### `mirrorOf` : la copie dénormalisée
 
-`participant.fields.email` reflète `accountless_identity.email` ou `users.email`. `emails.to` reflète l'email du destinataire. `expo_organization.name` peut refléter `entreprises.name`.
+`player.fields.email` reflète `guest_profile.email` ou `users.email`. `letters.to` reflète l'email du destinataire. `club.name` peut refléter `sponsors.name`.
 
-Pour transformer : la copie doit recevoir **la même valeur pseudonymisée** que l'original, sinon l'extrait ne se joint plus par email et le débogage d'un flow d'inscription devient impossible. Avec `mirrorOf`, le transformateur tire la valeur de la même entrée de pool au lieu de retransformer.
+Pour transformer : la copie doit recevoir **la même valeur pseudonymisée** que l'original, sinon l'extrait ne se joint plus par email et suivre une personne d'une collection à l'autre devient impossible. Avec `mirrorOf`, le transformateur tire la valeur de la même entrée de pool au lieu de retransformer.
 
-Pour générer : même chose, la copie est tirée, pas régénérée. C'est aujourd'hui fait à la main dans chaque `build` de `fakegen`.
+Pour générer : même chose, la copie est tirée, pas régénérée. Sans cela, chaque générateur doit le refaire à la main.
 
 ### `treatment` : ce qu'on fait de la valeur
 
@@ -121,7 +121,7 @@ Pour générer : même chose, la copie est tirée, pas régénérée. C'est aujo
 | `generalise` | réduction de précision : date vers mois, code postal vers département, âge vers tranche | exige de connaître le type ; les pipes valibot (`isoDate`, `minValue`) aident |
 | `drop` | champ retiré, ou remplacé par la valeur par défaut du schéma si le champ est requis | |
 | `keep` | inchangé | |
-| `opaque` | jamais généré ni transformé par faker. Supprimé, ou rechiffré si une source de clé est fournie. | `ciphertext`, `iv`, `authTag`, `dekRef`, hachages argon2, jetons, ids de session |
+| `opaque` | jamais généré ni transformé par faker. Supprimé, ou rechiffré si une source de clé est fournie. | `ciphertext`, `iv`, `authTag`, hachages de mots de passe, jetons, ids de session |
 
 Un point sur les `_id`. Les ULID encodent un horodatage à la milliseconde. Remapper un `_id` par un nouvel ULID minté « maintenant » casse l'ordre relatif des documents et donc les tris paginés. Le remapper en gardant l'horodatage d'origine conserve l'ordre mais fuit la date exacte. Option à discuter : un **décalage temporel global** par extrait, tiré au hasard, appliqué à tous les ULID et à toutes les dates. L'ordre et les intervalles sont préservés, l'absolu est masqué.
 
@@ -131,23 +131,23 @@ Uniquement pour nourrir le rapport art. 30. Pas de mécanique derrière. À ne m
 
 ### `notPersonal` : l'échappatoire inversée
 
-Même doctrine que `uncorrelatedSpaces` dans le moteur de corrélation : on déclare ce qu'on assume ne **pas** être personnel, avec une raison écrite. `company` sur une fiche participant en est le cas limite : il aide à identifier quelqu'un, une entreprise n'est pourtant pas une personne. La raison écrite dans le schéma vaut mieux qu'un silence.
+Même doctrine que `uncorrelatedSpaces` dans le moteur de corrélation : on déclare ce qu'on assume ne **pas** être personnel, avec une raison écrite. `company` sur une fiche de contact en est le cas limite : il aide à identifier quelqu'un, une entreprise n'est pourtant pas une personne. La raison écrite dans le schéma vaut mieux qu'un silence.
 
 ## 4. Les champs dynamiques : la classification vit dans la donnée
 
-`ParticipantSchema.fields` est un `v.record(v.string(), FieldValueSchema)` dont chaque valeur est `{ t: typeId, v: unknown, o: origin }`. La nature d'un champ n'est pas dans le schéma statique, elle est dans le document `FieldDefinition` de l'exposition : `key`, `typeId`, `config: v.unknown()`, `source: module | system | organizer`.
+Une application qui laisse ses clients définir leurs formulaires stocke les réponses dans un `v.record(v.string(), AnswerSchema)`, dont chaque valeur est `{ kind, value: unknown, by }`. La nature d'un champ n'est pas dans le schéma statique, elle est dans un autre document du même scope, la question : `key` et `answerKind`.
 
-Aucune métadonnée statique ne peut classer `fields.religion` créé par un organisateur. Il faut un **résolveur fourni par le consommateur** :
+Aucune métadonnée statique ne peut classer `fields.religion` créé par un client. Il faut un **résolveur fourni par le consommateur** :
 
 ```ts
 resolveDynamic: (node, ctx) => Classification | SKIP
 ```
 
-où `node` porte le chemin, la valeur, le document parent et le scope, et où Diivento répond en lisant `t` (un `typeId` `email` est un `direct`, un `checkbox` est `technical`) et la `FieldDefinition` correspondante. Inconnu : `drop`, jamais `keep`.
+où `node` porte le chemin, la valeur, le document parent et le scope, et où l'application répond en lisant `kind` (`email` est un `direct`, `boolean` est `technical`) et la question correspondante. Inconnu : `drop`, jamais `keep`.
 
-Le point qui compte : **le seeding a besoin du même résolveur dans l'autre sens.** Générer des `fields` réalistes pour une exposition, c'est lire ses `FieldDefinition` et produire une valeur par `typeId`. Un seul hook, deux directions, exactement comme `resolve` dans valibot-mock sert aujourd'hui à la fois la corrélation et les overrides.
+Le point qui compte : **le seeding a besoin du même résolveur dans l'autre sens.** Générer des réponses réalistes pour un scope, c'est lire ses questions et produire une valeur par `answerKind`. Un seul hook, deux directions, exactement comme `resolve` dans valibot-mock sert aujourd'hui à la fois la corrélation et les overrides.
 
-Cela pose une question de forme : ce résolveur doit-il pouvoir être asynchrone (lecture de `FieldDefinition` en base) ? Le moteur de population est synchrone aujourd'hui. Le plus simple est de précharger les définitions par scope avant la marche, ce que fait déjà `populateExistingMultiModelInstances` pour les instances.
+Cela pose une question de forme : ce résolveur doit-il pouvoir être asynchrone (lecture des questions en base) ? Le moteur de population est synchrone aujourd'hui. Le plus simple est de précharger les définitions par scope avant la marche, ce que fait déjà `populateExistingMultiModelInstances` pour les instances.
 
 ## 5. Ce que le moteur de corrélation apporte déjà, et ce qui manque
 
@@ -157,7 +157,7 @@ Le moteur de `library/src/migration/validators/mock/correlation.ts` fait cinq ph
 |---|---|---|
 | plan | qui possède quel espace, qui référence quoi | identique, plus la classification |
 | mint | inventer les ids des propriétaires | **dériver** le pseudonyme de chaque id réel : `HMAC(secret, id)` |
-| realize | tirer les noms d'instances et les `_scope` | remapper les noms de collections d'instance (`exposition:<ulid>`) |
+| realize | tirer les noms d'instances et les `_scope` | remapper les noms de collections d'instance (`league:<ulid>`) |
 | populate | générer chaque document | transformer chaque document, feuille par feuille |
 | link | résoudre les références dans les pools | résoudre les références vers les pseudonymes |
 
@@ -171,50 +171,49 @@ Ce qui manque et qui est neuf :
 
 Le rapport de classification est d'abord un verrou. Il peut devenir plus.
 
-L'art. 30(1)(c) demande les catégories de données par traitement, l'art. 30(1)(f) les délais d'effacement. Les deux sont dans le schéma dès que `role` et `expireAfterSeconds` y sont. Une section du registre du consommateur (les catégories de données et la durée de conservation de chaque fiche) pourrait être **dérivée** plutôt que rédigée, et comparée à la version rédigée comme le gate compare le dernier snapshot de migration à `schemas.ts`.
+L'art. 30(1)(c) demande les catégories de données par traitement, l'art. 30(1)(f) les délais d'effacement. Les deux sont dans le schéma dès que `role` et `expireAfterSeconds` y sont. Une partie du registre du consommateur pourrait être **dérivée** plutôt que rédigée, et comparée à la version rédigée comme le gate compare le dernier snapshot de migration à `schemas.ts`.
 
 C'est un usage secondaire. Il ne justifie pas seul le vocabulaire, mais il justifie que le rapport soit une donnée structurée et pas seulement un affichage.
 
-## 7. Ce que ça donne sur deux schémas Diivento
+## 7. Ce que ça donne sur deux schémas
 
-Esquisse sur `+users`, pour voir la densité de déclaration. Les lignes sans commentaire sont inférées.
+Esquisse sur les adhérents d'une bibliothèque, pour voir la densité de déclaration. Les lignes sans commentaire « à déclarer » sont inférées.
 
 ```ts
 {
-  _id: dbId("user"),                                  // identité, pseudonyme de personne
+  _id: dbId("reader"),                                // identité, pseudonyme de personne
   email: withIndex(EmailSchema, { unique: true }),    // direct, certain (v.email + unique)
-  firstname: v.optional(FirstNameSchema),             // direct, inféré par clé
-  lastname: v.optional(LastNameSchema),               // direct, inféré par clé
-  roles: v.array(refId("role")),                      // relation, keep
-  status: UserStatusSchema,                           // technical, picklist
-  statusReason: personal(v.string(), { role: "content" }),          // à déclarer : texte libre sur la personne
-  statusChangedBy: v.optional(refId("user")),         // relation, second sujet
-  picture: v.optional(PictureSchema),                 // direct (une photo identifie), à déclarer opaque ou drop
-  preferredLocale: v.optional(LocaleSchema),          // quasi (langue, EDPB §101), inféré si picklist
-  tags: v.optional(v.array(TagSchema)),               // content ou technical, à déclarer
-  notes: v.optional(v.array(UserNoteSchema)),         // content, avec authorId = second sujet
+  firstname: v.string(),                              // direct, inféré par clé
+  lastname: v.string(),                               // direct, inféré par clé
+  city: v.optional(v.string()),                       // quasi, inféré par clé
+  language: v.picklist(["fr", "en"]),                 // quasi (langue, EDPB §101)
+  branchId: refId("branch"),                          // relation, keep
+  card: v.picklist(["child", "adult"]),               // technical, picklist
+  sponsoredBy: v.optional(refId("reader")),           // relation, second sujet
+  portrait: v.optional(v.string()),                   // direct (une photo identifie), à déclarer opaque ou drop
+  remark: personal(v.string(), { role: "content" }),  // à déclarer : texte libre sur la personne
 }
 ```
 
-Sur douze champs, quatre demandent une déclaration. Les huit autres sont inférés, et le rapport listerait `statusReason`, `picture`, `tags`, `notes` comme inconnus tant qu'ils ne sont pas déclarés. C'est le ratio qu'on veut : la déclaration là où le schéma ne peut pas savoir, et nulle part ailleurs.
+Sur onze champs, deux demandent une déclaration. Les neuf autres sont inférés, et le rapport listerait `portrait` et `remark` comme inconnus tant qu'ils ne sont pas déclarés. C'est le ratio qu'on veut : la déclaration là où le schéma ne peut pas savoir, et nulle part ailleurs.
 
-Sur `accountless_identity` tout est inféré : `email` certain, `firstname`, `lastname`, `phone` par clé, `locale` quasi, `updatedAt` technique. Zéro déclaration.
+Sur une fiche de contact (`email`, `firstname`, `lastname`, `phone`, `updatedAt`) tout est inféré : `email` certain, les noms et le téléphone par clé, la date technique. Zéro déclaration.
 
 ## 8. Ce que le seeding y gagne, résumé
 
 - **Cohérence par personne** grâce à `subject` : N personnes, puis tout ce qui s'y rattache, avec des identités qui coïncident entre collections.
 - **Copies alignées** grâce à `mirrorOf`, sans code de build à la main.
-- **Champs personnalisés réalistes** grâce au résolveur dynamique, lu depuis les `FieldDefinition` de l'exposition.
+- **Champs personnalisés réalistes** grâce au résolveur dynamique, lu depuis les questions du scope.
 - **Moins de déclarations d'exclusion** : `consistent: "transaction"` remplace `uncorrelatedSpaces` pour les espaces qui n'ont pas à être reliés.
 - **Champs opaques honnêtes** : générés par le vrai chiffrement quand une source de clé est fournie, omis sinon, jamais fabriqués en base64 aléatoire.
 
-Ce que le vocabulaire ne couvre pas : la **cohérence de domaine** (énumérations pondérées, dates qui se suivent, un participant validé après avoir été créé). C'est la deuxième préoccupation de `fakegen`. Elle reste du ressort de `fake()` par champ et d'un hook de cohérence par document, hors de ce document.
+Ce que le vocabulaire ne couvre pas : la **cohérence de domaine** (énumérations pondérées, dates qui se suivent, un joueur validé après avoir été créé). Elle reste du ressort de `fake()` par champ et d'un hook de cohérence par document, hors de ce document.
 
 ## 9. Forks à trancher pour cette couche
 
 1. **Une action ou plusieurs.** Un seul `personal({...})` porteur de tous les axes, ou des actions fines composables en pipe (`subject()`, `mirrorOf()`, `sensitive()`), à la manière de `title()` et `description()` de valibot. Je penche pour les actions fines sous un seul symbole de namespace : un pipe se lit, un objet de six clés se devine.
 2. **`subject` déclaré ou inféré.** Inférer depuis le premier `refId` vers un espace « personne », avec rapport quand un document en porte plusieurs, ou exiger la déclaration sur tout document contenant du personnel. Je penche pour l'inférence avec rapport, par cohérence avec la doctrine.
-3. **Où déclarer les espaces « personne ».** `user`, `accountless_identity`, `participant` sont des personnes ; `role`, `exposition` ne le sont pas. Option de session, ou métadonnée sur le `dbId` de la collection. La métadonnée sur `dbId` est plus locale et survit aux renommages.
-4. **Le résolveur dynamique.** Synchrone avec préchargement, ou asynchrone avec un moteur de population réécrit. Le préchargement est moins de travail et suffit à `FieldDefinition`.
+3. **Où déclarer les espaces « personne ».** `user`, `guest_profile`, `player` sont des personnes ; `role`, `league` ne le sont pas. Option de session, ou métadonnée sur le `dbId` de la collection. La métadonnée sur `dbId` est plus locale et survit aux renommages.
+4. **Le résolveur dynamique.** Synchrone avec préchargement, ou asynchrone avec un moteur de population réécrit. Le préchargement est moins de travail et suffit ici.
 5. **Le nom.** `personal`, `pii`, `privacy`, `subject`. L'API mongodbee est en anglais. `personal` colle au texte de l'art. 4(1), `pii` est un terme américain qui n'existe pas dans le RGPD.
 6. **Le décalage temporel global.** Le faire, ou accepter que les dates absolues soient un quasi-identifiant assumé dans un domaine restreint (EDPB §103 permet de garder des quasi-identifiants quand le domaine est petit et contrôlé).

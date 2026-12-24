@@ -36,9 +36,9 @@ const DAY = 24 * HOUR;
 
 const scanSchema = v.object({
   at: v.date(),
-  meta: v.object({ exposition: v.string(), point: v.string() }),
+  meta: v.object({ warehouse: v.string(), dock: v.string() }),
   scanId: v.string(),
-  participantId: v.string(),
+  parcelId: v.string(),
   receivedAt: v.date(),
   data: v.optional(v.record(v.string(), v.unknown())),
 });
@@ -51,7 +51,7 @@ const scans = defineTimeSeries({
   expireAfterSeconds: 2 * 365 * 24 * 3600,
   indexes: (f) => [
     index(f.scanId),
-    index(f.participantId, desc(f.at)),
+    index(f.parcelId, desc(f.at)),
     index(f.receivedAt),
   ],
 });
@@ -62,9 +62,9 @@ function scan(
 ): v.InferInput<typeof scanSchema> {
   return {
     at,
-    meta: { exposition: "expo-a", point: "door-1" },
+    meta: { warehouse: "warehouse-a", dock: "gate-1" },
     scanId: `scan-${at.getTime()}`,
-    participantId: "p-1",
+    parcelId: "p-1",
     receivedAt: new Date(),
     ...overrides,
   };
@@ -73,7 +73,7 @@ function scan(
 test("defineTimeSeries: refuses what MongoDB refuses, where it is declared", () => {
   const schema = v.object({
     at: v.date(),
-    meta: v.object({ exposition: v.string() }),
+    meta: v.object({ warehouse: v.string() }),
     scanId: v.string(),
     label: v.optional(v.date()),
   });
@@ -341,10 +341,10 @@ test({
       const perDay = await collection
         .aggregate<{ _id: string; count: number }>([
           { $match: { at: { $gte: at(4 * DAY) } } },
-          { $group: { _id: "$meta.exposition", count: { $sum: 1 } } },
+          { $group: { _id: "$meta.warehouse", count: { $sum: 1 } } },
         ])
         .toArray();
-      assertEquals(perDay, [{ _id: "expo-a", count: 5 }]);
+      assertEquals(perDay, [{ _id: "warehouse-a", count: 5 }]);
 
       const cursor = collection.find({}).sort({ at: 1 });
       const seen: string[] = [];
@@ -365,7 +365,7 @@ test({
         () =>
           collection.insertOne({
             ...scan(new Date()),
-            participantId: 42 as never,
+            parcelId: 42 as never,
           }),
         DocumentValidationError,
       );
@@ -404,7 +404,7 @@ test({
         (await db.collection("scans").indexes()).map((i) => i.name).sort();
 
       assertEquals(await names(), [
-        "_idx_participantId_asc_at_desc",
+        "_idx_parcelId_asc_at_desc",
         "_idx_receivedAt_asc",
         "_idx_scanId_asc",
         "meta_1_at_1",
@@ -412,8 +412,8 @@ test({
       const byName = Object.fromEntries(
         (await db.collection("scans").indexes()).map((i) => [i.name, i]),
       );
-      assertEquals(byName["_idx_participantId_asc_at_desc"].key, {
-        participantId: 1,
+      assertEquals(byName["_idx_parcelId_asc_at_desc"].key, {
+        parcelId: 1,
         at: -1,
       });
       assertEquals(byName["_idx_scanId_asc"].unique, undefined);
@@ -423,7 +423,7 @@ test({
         Array.from({ length: 40 }, (_, i) =>
           scan(new Date(now - i * 60_000), {
             scanId: `s-${i}`,
-            participantId: `p-${i % 4}`,
+            parcelId: `p-${i % 4}`,
           }),
         ),
       );
@@ -432,10 +432,7 @@ test({
         .toArray();
       assertEquals(found.length, 1);
       const recent = await collection
-        .find(
-          { participantId: "p-2" },
-          { hint: "_idx_participantId_asc_at_desc" },
-        )
+        .find({ parcelId: "p-2" }, { hint: "_idx_parcelId_asc_at_desc" })
         .sort({ at: -1 })
         .limit(3)
         .toArray();
@@ -463,15 +460,12 @@ test({
         expireAfterSeconds: 2 * 365 * 24 * 3600,
         indexes: (f) => [
           index(f.scanId),
-          index(f.meta.point, f.participantId).where(
-            f.meta.exposition,
-            "expo-a",
-          ),
+          index(f.meta.dock, f.parcelId).where(f.meta.warehouse, "warehouse-a"),
         ],
       });
       await timeSeriesCollection(db, "scans", changed, AUTO);
       assertEquals(await names(), [
-        "_idx_meta.point_asc_participantId_asc",
+        "_idx_meta.dock_asc_parcelId_asc",
         "_idx_scanId_asc",
         "by_hand",
         "meta_1_at_1",
@@ -491,19 +485,19 @@ test({
       const collection = await timeSeriesCollection(db, "scans", scans, AUTO);
       const now = Date.now();
       await collection.insertMany([
-        scan(new Date(now), { scanId: "a", participantId: "alice" }),
-        scan(new Date(now - HOUR), { scanId: "b", participantId: "bob" }),
-        scan(new Date(now - 2 * HOUR), { scanId: "c", participantId: "alice" }),
+        scan(new Date(now), { scanId: "a", parcelId: "alice" }),
+        scan(new Date(now - HOUR), { scanId: "b", parcelId: "bob" }),
+        scan(new Date(now - 2 * HOUR), { scanId: "c", parcelId: "alice" }),
         scan(new Date(now - 3 * HOUR), {
           scanId: "d",
-          participantId: "bob",
-          meta: { exposition: "expo-b", point: "door-9" },
+          parcelId: "bob",
+          meta: { warehouse: "warehouse-b", dock: "gate-9" },
         }),
-        scan(new Date(now - 4 * DAY), { scanId: "e", participantId: "carol" }),
+        scan(new Date(now - 4 * DAY), { scanId: "e", parcelId: "carol" }),
       ]);
 
-      // GDPR erasure of one participant: a measurement field, mid-bucket.
-      const erased = await collection.deleteMany({ participantId: "alice" });
+      // GDPR erasure of one parcel: a measurement field, mid-bucket.
+      const erased = await collection.deleteMany({ parcelId: "alice" });
       assertEquals(erased.deletedCount, 2);
       assertEquals(
         (await collection.find({}).sort({ at: -1 }).toArray()).map(
@@ -512,9 +506,9 @@ test({
         ["b", "d", "e"],
       );
 
-      // A whole exposition: the meta.
+      // A whole warehouse: the meta.
       assertEquals(
-        (await collection.deleteMany({ "meta.exposition": "expo-b" }))
+        (await collection.deleteMany({ "meta.warehouse": "warehouse-b" }))
           .deletedCount,
         1,
       );
@@ -567,7 +561,7 @@ test({
         await assertRejects(
           () =>
             collection
-              .withMeta({ exposition: "expo-a" })
+              .withMeta({ warehouse: "warehouse-a" })
               .insertOne(scan(new Date())),
           TimeSeriesTransactionError,
         );
@@ -673,86 +667,95 @@ test({
 });
 
 test({
-  name: "Time series: withMeta binds a view to an exposition, as .scope(id) does",
+  name: "Time series: withMeta binds a view to a warehouse, as .scope(id) does",
   ignore: needs8,
   fn: async (t) => {
     await withDatabase(t.name, async (db) => {
       const collection = await timeSeriesCollection(db, "scans", scans, AUTO);
       const now = Date.now();
-      const expoA = collection.withMeta({ exposition: "expo-a" });
-      const expoB = collection.withMeta({ exposition: "expo-b" });
+      const warehouseA = collection.withMeta({ warehouse: "warehouse-a" });
+      const warehouseB = collection.withMeta({ warehouse: "warehouse-b" });
 
       // The bound key is filled by the view; the rest of the meta is the caller's.
-      await expoA.insertOne({
+      await warehouseA.insertOne({
         at: new Date(now),
-        meta: { point: "door-1" },
+        meta: { dock: "gate-1" },
         scanId: "a1",
-        participantId: "alice",
+        parcelId: "alice",
         receivedAt: new Date(),
       });
-      await expoA.insertMany([
-        { ...scan(new Date(now - HOUR)), scanId: "a2", participantId: "bob" },
+      await warehouseA.insertMany([
+        { ...scan(new Date(now - HOUR)), scanId: "a2", parcelId: "bob" },
       ]);
-      await expoB.insertOne({
+      await warehouseB.insertOne({
         at: new Date(now - 2 * HOUR),
-        meta: { point: "door-7" },
+        meta: { dock: "gate-7" },
         scanId: "b1",
-        participantId: "alice",
+        parcelId: "alice",
         receivedAt: new Date(),
       });
 
       const stored = await collection.findOne({ scanId: "a1" });
-      assertEquals(stored?.meta, { exposition: "expo-a", point: "door-1" });
+      assertEquals(stored?.meta, { warehouse: "warehouse-a", dock: "gate-1" });
 
       assertEquals(
-        (await expoA.find({}).sort({ at: -1 }).toArray()).map((d) => d.scanId),
+        (await warehouseA.find({}).sort({ at: -1 }).toArray()).map(
+          (d) => d.scanId,
+        ),
         ["a1", "a2"],
       );
-      assertEquals(await expoB.countDocuments({ participantId: "alice" }), 1);
-      assertEquals(await expoA.findOne({ scanId: "b1" }), null);
+      assertEquals(await warehouseB.countDocuments({ parcelId: "alice" }), 1);
+      assertEquals(await warehouseA.findOne({ scanId: "b1" }), null);
       assertEquals(
-        await expoB
+        await warehouseB
           .aggregate([{ $group: { _id: null, count: { $sum: 1 } } }])
           .toArray(),
         [{ _id: null, count: 1 }],
       );
       // A filter cannot widen the view, even naming the bound key.
       assertEquals(
-        await expoA.countDocuments({ "meta.exposition": "expo-b" } as never),
+        await warehouseA.countDocuments({
+          "meta.warehouse": "warehouse-b",
+        } as never),
         0,
       );
       assertEquals(
-        await expoA.countDocuments({
+        await warehouseA.countDocuments({
           $or: [{ scanId: "b1" }, { scanId: "a1" }],
         }),
         1,
       );
 
       // A fully bound view makes the meta optional.
-      const door = expoA.withMeta({ point: "door-1" });
-      await door.insertOne({
+      const gate = warehouseA.withMeta({ dock: "gate-1" });
+      await gate.insertOne({
         at: new Date(now - 3 * HOUR),
         scanId: "a3",
-        participantId: "carol",
+        parcelId: "carol",
         receivedAt: new Date(),
       });
-      assertEquals(door.boundMeta, { exposition: "expo-a", point: "door-1" });
-      assertEquals(await door.countDocuments(), 3);
+      assertEquals(gate.boundMeta, {
+        warehouse: "warehouse-a",
+        dock: "gate-1",
+      });
+      assertEquals(await gate.countDocuments(), 3);
       assertEquals(
-        await expoA.withMeta({ point: "door-2" }).countDocuments(),
+        await warehouseA.withMeta({ dock: "gate-2" }).countDocuments(),
         0,
       );
 
       await assertRejects(
         () =>
-          expoA.insertOne(
-            scan(new Date(), { meta: { exposition: "expo-b", point: "x" } }),
+          warehouseA.insertOne(
+            scan(new Date(), {
+              meta: { warehouse: "warehouse-b", dock: "x" },
+            }),
           ),
         Error,
         "this view is bound to",
       );
       assertThrows(
-        () => expoA.withMeta({ exposition: "expo-b" }),
+        () => warehouseA.withMeta({ warehouse: "warehouse-b" }),
         TimeSeriesDefinitionError,
         "already bound",
       );
@@ -762,7 +765,7 @@ test({
         "not a key of meta",
       );
       assertThrows(
-        () => collection.withMeta({ exposition: 12 } as never),
+        () => collection.withMeta({ warehouse: 12 } as never),
         DocumentValidationError,
       );
       assertThrows(
@@ -773,19 +776,19 @@ test({
 
       // Deleting through the view stays inside it.
       assertEquals(
-        (await expoA.deleteMany({ participantId: "alice" })).deletedCount,
+        (await warehouseA.deleteMany({ parcelId: "alice" })).deletedCount,
         1,
       );
-      assertEquals(await expoB.countDocuments({ participantId: "alice" }), 1);
+      assertEquals(await warehouseB.countDocuments({ parcelId: "alice" }), 1);
       await assertRejects(
-        () => expoA.deleteMany({}),
+        () => warehouseA.deleteMany({}),
         Error,
         "the filter is empty",
       );
 
-      // Removing an exposition is an explicit filter on the collection.
+      // Removing a warehouse is an explicit filter on the collection.
       assertEquals(
-        (await collection.deleteMany({ "meta.exposition": "expo-a" }))
+        (await collection.deleteMany({ "meta.warehouse": "warehouse-a" }))
           .deletedCount,
         2,
       );

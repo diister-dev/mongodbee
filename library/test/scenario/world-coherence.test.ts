@@ -29,8 +29,8 @@ const USERS = {
 const MIRRORED = birth({
   collections: {
     "+users": USERS,
-    participants: {
-      _id: personId("participant", { of: ["user"] }),
+    players: {
+      _id: personId("player", { of: ["user"] }),
       userId: refId("user"),
       email: mirrorOf(v.pipe(v.string(), v.email()), "user.email", {
         normalize: "lowercase",
@@ -45,16 +45,16 @@ test("scenario world: a mirrored field carries its source's value, normalised", 
     scenario: {
       name: "mirror",
       birth: MIRRORED.id,
-      shape: { "+users": 6, participants: 12 },
+      shape: { "+users": 6, players: 12 },
     },
   });
   assertEquals(report.violations, []);
   const emails = new Map(
     state.collections["+users"].content.map((u) => [u._id, u.email]),
   );
-  const participants = state.collections.participants.content;
-  assertEquals(participants.length, 12);
-  for (const p of participants) {
+  const players = state.collections.players.content;
+  assertEquals(players.length, 12);
+  for (const p of players) {
     assertEquals(p.email, String(emails.get(p.userId as string)).toLowerCase());
   }
 });
@@ -68,25 +68,25 @@ test("scenario oracle: a mirrored field that drifted from its source is reported
         "+users": [
           {
             _id: "user:01j5zk3v8n2q4x6y8z0b1c3d5e",
-            email: "real@diister.fr",
+            email: "real@league.example",
           },
         ],
-        participants: [
+        players: [
           {
-            _id: "participant:01j5zk3v8n2q4x6y8z0b1c3d5f",
+            _id: "player:01j5zk3v8n2q4x6y8z0b1c3d5f",
             userId: "user:01j5zk3v8n2q4x6y8z0b1c3d5e",
-            email: "someone-else@diister.fr",
+            email: "someone-else@league.example",
           },
         ],
       },
     },
-    shape: { "+users": 0, participants: 0 },
+    shape: { "+users": 0, players: 0 },
   };
   const { report } = await runScenario({ migrations: [MIRRORED], scenario });
   assert(!report.ok);
   assertEquals(
     report.violations.map((x) => [x.kind, x.target]),
-    [["mirror_mismatch", "collections/participants/"]],
+    [["mirror_mismatch", "collections/players/"]],
   );
 });
 
@@ -139,10 +139,10 @@ test("scenario oracle: an unsatisfiable unique index is reported, not silently w
 
 const UNIQUE_PER_SCOPE = birth({
   scopedMultiCollections: {
-    "+expo": {
-      scope: refId("exposition"),
+    "+league": {
+      scope: refId("league"),
       types: {
-        information: { _id: refId("exposition"), title: v.string() },
+        overview: { _id: refId("league"), title: v.string() },
         badge: {
           code: withIndex(v.picklist(["A", "B", "C"]), { unique: true }),
         },
@@ -164,14 +164,14 @@ test("scenario world: a scoped unique index is per scope, a global one spans eve
       name: "unique-scoped",
       birth: UNIQUE_PER_SCOPE.id,
       shape: {
-        information: 4,
+        overview: 4,
         badge: { per: "scope", count: 3 },
         slug: { per: "scope", count: 5 },
       },
     },
   });
   assertEquals(report.violations, []);
-  const docs = state.scopedMultiCollections["+expo"].content;
+  const docs = state.scopedMultiCollections["+league"].content;
   assertEquals(docs.filter((d) => d._type === "badge").length, 12);
   const slugs = docs.filter((d) => d._type === "slug").map((d) => d.value);
   assertEquals(slugs.length, 20);
@@ -181,10 +181,10 @@ test("scenario world: a scoped unique index is per scope, a global one spans eve
 const MODEL = birth({
   collections: {
     "+users": USERS,
-    expositions: { _id: refId("exposition"), name: v.string() },
+    leagues: { _id: refId("league"), name: v.string() },
   },
   multiModels: {
-    exposition: {
+    league: {
       badge: {
         _id: dbId("badge"),
         owner: refId("user"),
@@ -193,34 +193,34 @@ const MODEL = birth({
       scan: {
         _id: dbId("scan"),
         badgeId: refId("badge"),
-        expositionId: refId("exposition"),
+        leagueId: refId("league"),
       },
     },
   },
 });
 
-test("scenario world: every exposition gets a multi-model instance, filled and self-contained", async () => {
+test("scenario world: every league gets a multi-model instance, filled and self-contained", async () => {
   const { state, report } = await runScenario({
     migrations: [MODEL],
     scenario: {
       name: "model",
       birth: MODEL.id,
-      shape: { "+users": 4, expositions: 3, badge: 5, scan: 7 },
+      shape: { "+users": 4, leagues: 3, badge: 5, scan: 7 },
     },
   });
   assertEquals(report.violations, []);
-  const expositionIds = state.collections.expositions.content
+  const leagueIds = state.collections.leagues.content
     .map((e) => String(e._id))
     .sort();
-  assertEquals(Object.keys(state.multiModels).sort(), expositionIds);
-  assertEquals(report.generated["multiModels/exposition/badge"], 15);
-  assertEquals(report.generated["multiModels/exposition/scan"], 21);
+  assertEquals(Object.keys(state.multiModels).sort(), leagueIds);
+  assertEquals(report.generated["multiModels/league/badge"], 15);
+  assertEquals(report.generated["multiModels/league/scan"], 21);
 
   const userIds = new Set(
     state.collections["+users"].content.map((u) => u._id),
   );
   for (const [name, instance] of Object.entries(state.multiModels)) {
-    assertEquals(instance.modelType, "exposition");
+    assertEquals(instance.modelType, "league");
     const badges = instance.content.filter((d) => d._type === "badge");
     const scans = instance.content.filter((d) => d._type === "scan");
     assertEquals([badges.length, scans.length], [5, 7]);
@@ -228,7 +228,7 @@ test("scenario world: every exposition gets a multi-model instance, filled and s
     for (const badge of badges) assert(userIds.has(badge.owner));
     for (const scan of scans) {
       assert(badgeIds.has(scan.badgeId), "a scan points inside its instance");
-      assertEquals(scan.expositionId, name);
+      assertEquals(scan.leagueId, name);
     }
     for (const doc of instance.content) assertEquals(doc._scope, undefined);
   }
@@ -240,21 +240,21 @@ test("scenario world: anchored multi-model instances are kept and completed, the
     birth: MODEL.id,
     anchors: {
       collections: {
-        expositions: [
+        leagues: [
           {
-            _id: "exposition:01j5zk0a1b2c3d4e5f6g7h8j9k",
-            name: "Salon",
+            _id: "league:01j5zk0a1b2c3d4e5f6g7h8j9k",
+            name: "League",
           },
         ],
       },
       multiModels: {
-        "exposition:01j5zk0a1b2c3d4e5f6g7h8j9k": {
-          modelType: "exposition",
+        "league:01j5zk0a1b2c3d4e5f6g7h8j9k": {
+          modelType: "league",
           content: [],
         },
       },
     },
-    shape: { "+users": 2, expositions: 1, badge: 2, scan: 1 },
+    shape: { "+users": 2, leagues: 1, badge: 2, scan: 1 },
   };
   const first = await runScenario({ migrations: [MODEL], scenario });
   const second = await runScenario({ migrations: [MODEL], scenario });
@@ -262,8 +262,7 @@ test("scenario world: anchored multi-model instances are kept and completed, the
   assertEquals(first.report.violations, []);
   assertEquals(Object.keys(first.state.multiModels).length, 2);
   assertEquals(
-    first.state.multiModels["exposition:01j5zk0a1b2c3d4e5f6g7h8j9k"].content
-      .length,
+    first.state.multiModels["league:01j5zk0a1b2c3d4e5f6g7h8j9k"].content.length,
     3,
   );
 });

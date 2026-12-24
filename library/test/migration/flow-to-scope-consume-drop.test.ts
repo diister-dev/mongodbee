@@ -4,8 +4,7 @@
  * error. A real drop failure (auth denial, write conflict, transient cluster
  * error) was therefore silently ignored: the migration reported success and
  * was recorded as applied, while the source collection survived with its data
- * intact — a consolidation falsely reported complete, on the exact diivento
- * consume path. flowToScope is irreversible, so there is no rollback.
+ * intact — a consolidation falsely reported complete. flowToScope is irreversible, so there is no rollback.
  *
  * The fix tolerates ONLY "collection does not exist" (idempotent re-run) and
  * rethrows anything else.
@@ -81,8 +80,8 @@ function operationTarget(operations: readonly MigrationRule[]): string {
 test("mongodb flowToScope consume: a real drop() failure fails the migration loudly (not green)", async () => {
   await withDatabase("flow-consume-drop-fail", async (db) => {
     await db.collection("roots").insertMany([
-      { _id: "exposition:A", v: 1 },
-      { _id: "exposition:B", v: 2 },
+      { _id: "league:A", v: 1 },
+      { _id: "league:B", v: 2 },
     ] as never);
 
     const m = consumeMigration();
@@ -119,7 +118,7 @@ test("mongodb flowToScope consume: NamespaceNotFound on drop is tolerated (idemp
   await withDatabase("flow-consume-drop-missing", async (db) => {
     await db
       .collection("roots")
-      .insertMany([{ _id: "exposition:A", v: 1 }] as never);
+      .insertMany([{ _id: "league:A", v: 1 }] as never);
 
     const m = consumeMigration();
     const ops = m.migrate(migrationBuilder({ schemas: S })).operations;

@@ -66,33 +66,33 @@ import { personal, personId } from "${SRC}privacy/mod.ts";
 
 export const Membership = defineType({
   schema: v.object({
-    participantId: withIndex(refId("participant")),
-    organizationId: refId("organization"),
+    playerId: withIndex(refId("player")),
+    clubId: refId("club"),
     label: personal(v.string(), { role: "content" }),
   }),
 });
 
-export const Participant = defineType({
+export const Player = defineType({
   schema: v.object({
-    _id: personId("participant"),
+    _id: personId("player"),
     name: personal(v.string(), { role: "direct" }),
   }),
   computed: {
-    organizationIds: from("org_membership", Membership)
-      .by((m) => m.participantId)
-      .collect((m) => m.organizationId)
+    clubIds: from("club_membership", Membership)
+      .by((m) => m.playerId)
+      .collect((m) => m.clubId)
       .maxEntries(20),
-    membershipCount: from("org_membership", Membership)
-      .by((m) => m.participantId)
+    membershipCount: from("club_membership", Membership)
+      .by((m) => m.playerId)
       .count(),
   },
 });
 
 export const schemas = {
   scopedMultiCollections: {
-    "+expositions": {
-      scope: refId("exposition"),
-      types: { participant: Participant, org_membership: Membership },
+    "+leagues": {
+      scope: refId("league"),
+      types: { player: Player, club_membership: Membership },
     },
   },
 };
@@ -108,30 +108,30 @@ test({
       const client = new MongoClient(TEST_URI);
       await client.connect();
       try {
-        const scope = `exposition:${newId()}`;
-        const participantId = `participant:${newId()}`;
-        const organizationId = `organization:${newId()}`;
+        const scope = `league:${newId()}`;
+        const playerId = `player:${newId()}`;
+        const clubId = `club:${newId()}`;
         await client
           .db(source)
-          .collection<Raw>("+expositions")
+          .collection<Raw>("+leagues")
           .insertMany([
             {
-              _id: participantId,
-              _type: "participant",
+              _id: playerId,
+              _type: "player",
               _scope: scope,
               name: "Realname",
               _computed: {
-                organizationIds: [organizationId],
+                clubIds: [clubId],
                 membershipCount: 1,
                 _rev: 4,
               },
             },
             {
-              _id: `org_membership:${newId()}`,
-              _type: "org_membership",
+              _id: `club_membership:${newId()}`,
+              _type: "club_membership",
               _scope: scope,
-              participantId,
-              organizationId,
+              playerId,
+              clubId,
               label: "Real secret club",
             },
           ]);
@@ -148,19 +148,19 @@ test({
         assertEquals(check.checked, 1);
         assertEquals(check.drifts, []);
         const stored = await out
-          .collection<Raw>("+expositions")
-          .findOne({ _type: "participant" });
+          .collection<Raw>("+leagues")
+          .findOne({ _type: "player" });
         const membership = await out
-          .collection<Raw>("+expositions")
-          .findOne({ _type: "org_membership" });
+          .collection<Raw>("+leagues")
+          .findOne({ _type: "club_membership" });
         assertEquals(computedValues(stored?._computed), {
-          organizationIds: [membership?.organizationId],
+          clubIds: [membership?.clubId],
           membershipCount: 1,
         });
         const computed = stored?._computed as
-          | { organizationIds: string[]; _rev: number }
+          | { clubIds: string[]; _rev: number }
           | undefined;
-        assertNotEquals(computed?.organizationIds, [organizationId]);
+        assertNotEquals(computed?.clubIds, [clubId]);
         assertEquals(computed?._rev, 4);
       } finally {
         await client.db(source).dropDatabase();

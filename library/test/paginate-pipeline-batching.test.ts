@@ -12,7 +12,7 @@ import { closeAllWatchers } from "../src/change-stream.ts";
 import { setLogSink } from "../src/utils/logger.ts";
 import { TEST_URI } from "./+shared.ts";
 
-const SCOPE = "exposition:aaaaaaaaaaaaaaaaaaaaaaaaaa";
+const SCOPE = "league:aaaaaaaaaaaaaaaaaaaaaaaaaa";
 const ROWS = 60;
 const INVALID_EVERY = 7;
 const DROPPED_EVERY = 5;
@@ -224,9 +224,9 @@ const surfaces: Surface[] = [
   {
     kind: "scopedMultiCollection",
     seed: async (db) => {
-      const scoped = await scopedMultiCollection(db, "+expositions", {
+      const scoped = await scopedMultiCollection(db, "+leagues", {
         schemaManagement: "auto",
-        scope: refId("exposition"),
+        scope: refId("league"),
         types: {
           person: {
             name: v.string(),
@@ -237,7 +237,7 @@ const surfaces: Surface[] = [
       });
       await seedOrgs(db);
       for (let index = 0; index < ROWS; index++) {
-        await db.collection<StoredDocument>("+expositions").insertOne(
+        await db.collection<StoredDocument>("+leagues").insertOne(
           {
             _id: `person:${String(index).padStart(4, "0")}`,
             _type: "person",
@@ -259,7 +259,7 @@ const surfaces: Surface[] = [
             peek: options.peek,
             skipTotal: options.skipTotal,
             sort: { name: 1 },
-            pipeline: () => stages(options.filtering, "+expositions") as never,
+            pipeline: () => stages(options.filtering, "+leagues") as never,
             ...(options.jsFilter
               ? { filter: (doc: { name: string }) => !doc.name.endsWith("2") }
               : {}),

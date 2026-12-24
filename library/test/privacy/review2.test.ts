@@ -202,7 +202,7 @@ test({
     const schemas = {
       collections: { "+users": { _id: personId("user") } },
       multiModels: {
-        exposition: {
+        league: {
           badge: {
             _id: personal(dbId("badge"), { of: "user" }),
             userId: refId("user"),
@@ -219,14 +219,14 @@ test({
     } as never as SchemasDefinition;
     const userId = `user:${ulid(1)}`;
     const instances: Record<string, string> = {
-      [`exposition:${ulid(20)}`]: "Bob",
-      [`exposition:${ulid(21)}`]: "bob",
+      [`league:${ulid(20)}`]: "Bob",
+      [`league:${ulid(21)}`]: "bob",
     };
     const extractIn = (order: string[]) => {
       const state = stateWith({ "+users": [{ _id: userId }] });
       for (const name of order) {
         state.multiModels[name] = {
-          modelType: "exposition",
+          modelType: "league",
           content: [
             {
               _id: `badge:${ulid(30)}`,
@@ -275,7 +275,7 @@ test({
         },
       },
       multiModels: {
-        exposition: {
+        league: {
           zone: {
             _id: refId("zone"),
             name: personal(v.pipe(v.string(), v.minLength(1)), {
@@ -293,8 +293,8 @@ test({
         { _id: `booking:${ulid(3)}`, userId, zoneId, zoneName: "Hall Dupont" },
       ],
     });
-    state.multiModels[`exposition:${ulid(4)}`] = {
-      modelType: "exposition",
+    state.multiModels[`league:${ulid(4)}`] = {
+      modelType: "league",
       content: [{ _id: zoneId, _type: "zone", name: "Hall Dupont" }],
     };
     assertEquals(mirrorViolations(schemas, state), []);
@@ -511,36 +511,36 @@ test({
     const schemas = {
       collections: {
         "+users": { _id: personId("user") },
-        expositions: {
-          _id: refId("exposition"),
+        leagues: {
+          _id: refId("league"),
           name: v.pipe(v.string(), v.minLength(1)),
         },
         tickets: {
           _id: personal(dbId("ticket"), { of: "user" }),
           userId: refId("user"),
-          expositionId: refId("exposition"),
-          expositionName: mirrorOf(v.string(), "exposition.name"),
+          leagueId: refId("league"),
+          leagueName: mirrorOf(v.string(), "league.name"),
         },
       },
     } as never as SchemasDefinition;
     const userId = `user:${ulid(1)}`;
-    const expositionId = `exposition:${ulid(2)}`;
+    const leagueId = `league:${ulid(2)}`;
     const state = stateWith({
       "+users": [{ _id: userId }],
-      expositions: [{ _id: expositionId, name: "Salon Dupont 2026" }],
+      leagues: [{ _id: leagueId, name: "Salon Dupont 2026" }],
       tickets: [
         {
           _id: `ticket:${ulid(3)}`,
           userId,
-          expositionId,
-          expositionName: "Salon Dupont 2026",
+          leagueId,
+          leagueName: "Salon Dupont 2026",
         },
       ],
     });
     const { state: out } = run(schemas, state);
     assertEquals(
-      out.collections.tickets.content[0].expositionName,
-      out.collections.expositions.content[0].name,
+      out.collections.tickets.content[0].leagueName,
+      out.collections.leagues.content[0].name,
     );
     assertEquals(mirrorViolations(schemas, state), []);
   },
@@ -886,8 +886,8 @@ test("V1 a scoped leaf of a space shares the identity of the unscoped unique lea
       },
     },
     scopedMultiCollections: {
-      expo: {
-        scope: refId("exposition"),
+      league: {
+        scope: refId("league"),
         types: {
           identity: {
             _id: personal(dbId("identity"), { of: "user" }),
@@ -905,11 +905,11 @@ test("V1 a scoped leaf of a space shares the identity of the unscoped unique lea
     }),
   );
   const state = stateWith({ "+users": users });
-  state.scopedMultiCollections.expo = {
+  state.scopedMultiCollections.league = {
     content: users.map((u, i) => ({
       _id: `identity:${ulid(10 + i)}`,
       _type: "identity",
-      _scope: `exposition:${ulid(20)}`,
+      _scope: `league:${ulid(20)}`,
       userId: u._id,
       email: u.email,
     })),
@@ -918,7 +918,7 @@ test("V1 a scoped leaf of a space shares the identity of the unscoped unique lea
   const fakeOf = new Map(
     out.collections["+users"].content.map((u) => [u._id, u.email]),
   );
-  for (const identity of out.scopedMultiCollections.expo.content) {
+  for (const identity of out.scopedMultiCollections.league.content) {
     assertEquals(identity.email, fakeOf.get(identity.userId as string));
   }
 });

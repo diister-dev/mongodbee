@@ -16,31 +16,31 @@ import {
 } from "../src/computed-maintenance.ts";
 
 const URI = process.env.MONGODBEE_TEST_URI ?? "mongodb://localhost:27017";
-const SCOPE = "exposition:benchaaaa01";
-const ORG = "expo_organization:01aaaaaaaaaaaaaaaaaaaaaaaa";
+const SCOPE = "league:benchaaaa01";
+const CLUB = "club:01aaaaaaaaaaaaaaaaaaaaaaaa";
 const ROUNDS = 5;
 
 const Membership = defineType({
   schema: v.object({
-    participantId: withIndex(refId("participant")),
-    organizationId: refId("expo_organization"),
+    playerId: withIndex(refId("player")),
+    clubId: refId("club"),
     status: v.picklist(["active", "removed"]),
   }),
 });
-const Participant = defineType({
+const Player = defineType({
   schema: v.object({ name: v.string() }),
   computed: {
-    organizationIds: from("org_membership", Membership)
-      .by((m) => m.participantId)
+    clubIds: from("club_membership", Membership)
+      .by((m) => m.playerId)
       .where((m) => [m.status, "active"])
-      .collect((m) => m.organizationId),
+      .collect((m) => m.clubId),
   },
 });
 const schemas = {
   scopedMultiCollections: {
-    "+expositions": {
-      scope: refId("exposition"),
-      types: { participant: Participant, org_membership: Membership },
+    "+leagues": {
+      scope: refId("league"),
+      types: { player: Player, club_membership: Membership },
     },
   },
 };
@@ -60,19 +60,19 @@ async function run(
         maintained ? computedTopology(schemas) : new ComputedTopology([]),
         { retry },
       );
-      const expositions = await scopedMultiCollection(db, "+expositions", {
+      const leagues = await scopedMultiCollection(db, "+leagues", {
         schemaManagement: "auto",
-        scope: refId("exposition"),
-        types: schemas.scopedMultiCollections["+expositions"].types,
+        scope: refId("league"),
+        types: schemas.scopedMultiCollections["+leagues"].types,
       });
-      const view = expositions.scope(SCOPE);
-      const participant = await view.insertOne("participant", { name: "P" });
+      const view = leagues.scope(SCOPE);
+      const player = await view.insertOne("player", { name: "P" });
       const start = performance.now();
       await Promise.all(
         Array.from({ length: concurrency }, () =>
-          view.insertOne("org_membership", {
-            participantId: participant,
-            organizationId: ORG,
+          view.insertOne("club_membership", {
+            playerId: player,
+            clubId: CLUB,
             status: "active",
           }),
         ),
@@ -116,7 +116,7 @@ const variants: Array<[string, ComputedRetryOptions | undefined]> = [
 try {
   for (const concurrency of [5, 20, 50]) {
     console.log(
-      `\n== ${concurrency} concurrent inserts on one participant, median of ${ROUNDS}`,
+      `\n== ${concurrency} concurrent inserts on one player, median of ${ROUNDS}`,
     );
     console.log(
       `  unmaintained baseline: ${await run(client, concurrency, undefined, false)} ms`,

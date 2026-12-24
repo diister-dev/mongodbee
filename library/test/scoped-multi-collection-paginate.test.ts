@@ -5,7 +5,7 @@
 // Regression it guards: a previous impl returned only `{ total, data }`. A
 // downstream wrapper computing `hasMore = position + data.length < total`
 // then evaluated `undefined + len < total` → `NaN < total` → always `false`,
-// silently killing "next/prev/load-more" on EVERY exposition-scoped list while
+// silently killing "next/prev/load-more" on EVERY league-scoped list while
 // still rendering "1–25 / 58". Page 1 `position` MUST be `0`.
 
 import { test } from "./+harness.ts";
@@ -15,39 +15,39 @@ import { scopedMultiCollection } from "../src/scoped-multi-collection.ts";
 import * as v from "../src/schema.ts";
 import { refId } from "../src/ids.ts";
 
-const EXPO_A = "exposition:expoaaaaa01";
-const EXPO_B = "exposition:expobbbbb02";
+const LEAGUE_A = "league:leagaaaaa01";
+const LEAGUE_B = "league:leagbbbbb02";
 
 async function makeCatalog(
   db: Parameters<Parameters<typeof withDatabase>[1]>[0],
 ) {
   return await scopedMultiCollection(db, "catalog", {
     schemaManagement: "auto",
-    scope: refId("exposition"),
+    scope: refId("league"),
     types: {
-      participant: {
+      player: {
         name: v.string(),
         seat: v.number(),
         vip: v.boolean(),
       },
       membership: {
-        participantId: v.string(),
-        org: v.string(),
+        playerId: v.string(),
+        club: v.string(),
       },
     },
   });
 }
 
-/** Seed `count` participants in `expo`, returns their ids in insertion order. */
-async function seedParticipants(
+/** Seed `count` players in `league`, returns their ids in insertion order. */
+async function seedPlayers(
   catalog: any,
-  expo: string,
+  league: string,
   count: number,
 ): Promise<string[]> {
-  const view = catalog.scope(expo);
+  const view = catalog.scope(league);
   const ids: string[] = [];
   for (let i = 0; i < count; i++) {
-    const id = await view.insertOne("participant", {
+    const id = await view.insertOne("player", {
       name: `P${String(i).padStart(3, "0")}`,
       seat: i,
       vip: i % 5 === 0,
@@ -67,13 +67,11 @@ function hasMore(page: { position?: number; data: unknown[]; total?: number }) {
 test("paginate: page 1 exposes position=0 + total (the verrou)", async () => {
   await withDatabase("smc-paginate-pos", async (db) => {
     const catalog = await makeCatalog(db);
-    await seedParticipants(catalog, EXPO_A, 58);
+    await seedPlayers(catalog, LEAGUE_A, 58);
 
-    const page = await catalog
-      .scope(EXPO_A)
-      .paginate("participant", undefined, {
-        limit: 25,
-      });
+    const page = await catalog.scope(LEAGUE_A).paginate("player", undefined, {
+      limit: 25,
+    });
 
     assertEquals(page.total, 58);
     assertEquals(page.position, 0, "page 1 position must be 0, not undefined");
@@ -86,20 +84,20 @@ test("paginate: page 1 exposes position=0 + total (the verrou)", async () => {
 test("paginate: afterId advances position + returns the next slice", async () => {
   await withDatabase("smc-paginate-after", async (db) => {
     const catalog = await makeCatalog(db);
-    await seedParticipants(catalog, EXPO_A, 58);
-    const view = catalog.scope(EXPO_A);
+    await seedPlayers(catalog, LEAGUE_A, 58);
+    const view = catalog.scope(LEAGUE_A);
 
     // Authoritative default (_id-asc) order. ULIDs are NOT insertion-monotonic
     // within the same millisecond, so the order must be read from the DB rather
     // than assumed to equal the insertion order.
     const ordered: string[] = (
-      await view.paginate("participant", undefined, { limit: 1000 })
+      await view.paginate("player", undefined, { limit: 1000 })
     ).data.map((d: { _id: string }) => d._id);
 
-    const p1 = await view.paginate("participant", undefined, { limit: 25 });
+    const p1 = await view.paginate("player", undefined, { limit: 25 });
     const lastOfP1 = p1.data[p1.data.length - 1]._id as string;
 
-    const p2 = await view.paginate("participant", undefined, {
+    const p2 = await view.paginate("player", undefined, {
       limit: 25,
       afterId: lastOfP1,
     });
@@ -111,7 +109,7 @@ test("paginate: afterId advances position + returns the next slice", async () =>
     assertEquals(p2.data[0]._id, ordered[25]);
     assert(hasMore(p2), "still more after page 2 (50<58)");
 
-    const p3 = await view.paginate("participant", undefined, {
+    const p3 = await view.paginate("player", undefined, {
       limit: 25,
       afterId: p2.data[p2.data.length - 1]._id as string,
     });
@@ -124,16 +122,16 @@ test("paginate: afterId advances position + returns the next slice", async () =>
 test("paginate: beforeId returns the prior page in forward order", async () => {
   await withDatabase("smc-paginate-before", async (db) => {
     const catalog = await makeCatalog(db);
-    await seedParticipants(catalog, EXPO_A, 58);
-    const view = catalog.scope(EXPO_A);
+    await seedPlayers(catalog, LEAGUE_A, 58);
+    const view = catalog.scope(LEAGUE_A);
 
     // Authoritative _id-asc order (ULIDs aren't insertion-monotonic, see above).
     const ordered: string[] = (
-      await view.paginate("participant", undefined, { limit: 1000 })
+      await view.paginate("player", undefined, { limit: 1000 })
     ).data.map((d: { _id: string }) => d._id);
 
     // Anchor at the 26th doc in that order, walk back → must rebuild page 1.
-    const back = await view.paginate("participant", undefined, {
+    const back = await view.paginate("player", undefined, {
       limit: 25,
       beforeId: ordered[25],
     });
@@ -149,10 +147,10 @@ test("paginate: beforeId returns the prior page in forward order", async () => {
 test("paginate: peek sets hasMore without a count", async () => {
   await withDatabase("smc-paginate-peek", async (db) => {
     const catalog = await makeCatalog(db);
-    await seedParticipants(catalog, EXPO_A, 30);
-    const view = catalog.scope(EXPO_A);
+    await seedPlayers(catalog, LEAGUE_A, 30);
+    const view = catalog.scope(LEAGUE_A);
 
-    const more = await view.paginate("participant", undefined, {
+    const more = await view.paginate("player", undefined, {
       limit: 25,
       peek: true,
       skipTotal: true,
@@ -162,7 +160,7 @@ test("paginate: peek sets hasMore without a count", async () => {
     assertEquals(more.total, undefined);
     assertEquals(more.position, undefined);
 
-    const last = await view.paginate("participant", undefined, {
+    const last = await view.paginate("player", undefined, {
       limit: 25,
       afterId: more.data[more.data.length - 1]._id as string,
       peek: true,
@@ -173,36 +171,34 @@ test("paginate: peek sets hasMore without a count", async () => {
   });
 });
 
-test("paginate: stays scoped — never bleeds across expositions", async () => {
+test("paginate: stays scoped — never bleeds across leagues", async () => {
   await withDatabase("smc-paginate-scope", async (db) => {
     const catalog = await makeCatalog(db);
-    await seedParticipants(catalog, EXPO_A, 30);
-    await seedParticipants(catalog, EXPO_B, 7);
+    await seedPlayers(catalog, LEAGUE_A, 30);
+    await seedPlayers(catalog, LEAGUE_B, 7);
 
-    const a = await catalog.scope(EXPO_A).paginate("participant", undefined, {
+    const a = await catalog.scope(LEAGUE_A).paginate("player", undefined, {
       limit: 100,
     });
-    const b = await catalog.scope(EXPO_B).paginate("participant", undefined, {
+    const b = await catalog.scope(LEAGUE_B).paginate("player", undefined, {
       limit: 100,
     });
 
     assertEquals(a.total, 30);
     assertEquals(b.total, 7);
-    for (const row of b.data) assertEquals(row._scope, EXPO_B);
+    for (const row of b.data) assertEquals(row._scope, LEAGUE_B);
   });
 });
 
 test("paginate: filter(doc) shrinks the page, position/total untouched", async () => {
   await withDatabase("smc-paginate-filter", async (db) => {
     const catalog = await makeCatalog(db);
-    await seedParticipants(catalog, EXPO_A, 30);
+    await seedPlayers(catalog, LEAGUE_A, 30);
 
-    const page = await catalog
-      .scope(EXPO_A)
-      .paginate("participant", undefined, {
-        limit: 25,
-        filter: (doc: any) => doc.vip === true,
-      });
+    const page = await catalog.scope(LEAGUE_A).paginate("player", undefined, {
+      limit: 25,
+      filter: (doc: any) => doc.vip === true,
+    });
 
     assertEquals(page.total, 30, "total reflects the DB query, not the filter");
     assertEquals(page.position, 0);
@@ -215,22 +211,22 @@ test("paginate: filter(doc) shrinks the page, position/total untouched", async (
 test("paginate: pipeline count reflects docs surviving the JOIN", async () => {
   await withDatabase("smc-paginate-pipeline", async (db) => {
     const catalog = await makeCatalog(db);
-    const ids = await seedParticipants(catalog, EXPO_A, 30);
-    const view = catalog.scope(EXPO_A);
+    const ids = await seedPlayers(catalog, LEAGUE_A, 30);
+    const view = catalog.scope(LEAGUE_A);
 
-    // Give only the first 12 participants a membership.
+    // Give only the first 12 players a membership.
     for (let i = 0; i < 12; i++) {
       await view.insertOne("membership", {
-        participantId: ids[i],
-        org: "org:acme",
+        playerId: ids[i],
+        club: "club:acme",
       });
     }
 
-    // INNER-JOIN-style filter: keep participants that have ≥1 membership.
-    const page = await view.paginate("participant", undefined, {
+    // INNER-JOIN-style filter: keep players that have ≥1 membership.
+    const page = await view.paginate("player", undefined, {
       limit: 25,
       pipeline: (stage: any) => [
-        stage.lookup("membership", "_id", "participantId", "memberships"),
+        stage.lookup("membership", "_id", "playerId", "memberships"),
         { $match: { "memberships.0": { $exists: true } } },
       ],
     });
@@ -251,29 +247,29 @@ test("paginate: pipeline count reflects docs surviving the JOIN", async () => {
 test("paginate: afterId with no anchor throws, naming id + scope (N9)", async () => {
   await withDatabase("smc-paginate-afterid-missing", async (db) => {
     const catalog = await makeCatalog(db);
-    await seedParticipants(catalog, EXPO_A, 10);
-    await seedParticipants(catalog, EXPO_B, 5);
-    const view = catalog.scope(EXPO_A);
+    await seedPlayers(catalog, LEAGUE_A, 10);
+    await seedPlayers(catalog, LEAGUE_B, 5);
+    const view = catalog.scope(LEAGUE_A);
 
     // Well-formed id (right prefix) but not present in this scope+type.
     const err = await assertRejects(
       () =>
-        view.paginate("participant", undefined, {
+        view.paginate("player", undefined, {
           limit: 5,
-          afterId: "participant:doesnotexist",
+          afterId: "player:doesnotexist",
         }),
       Error,
     );
-    assert(err.message.includes("participant:doesnotexist"));
-    assert(err.message.includes(EXPO_A));
+    assert(err.message.includes("player:doesnotexist"));
+    assert(err.message.includes(LEAGUE_A));
 
     // An id that exists only in ANOTHER scope must not silently reset to page 1.
     const bPage = await catalog
-      .scope(EXPO_B)
-      .paginate("participant", undefined, { limit: 5 });
+      .scope(LEAGUE_B)
+      .paginate("player", undefined, { limit: 5 });
     const bId = bPage.data[0]._id as string;
     await assertRejects(
-      () => view.paginate("participant", undefined, { limit: 5, afterId: bId }),
+      () => view.paginate("player", undefined, { limit: 5, afterId: bId }),
       Error,
     );
   });
@@ -282,19 +278,19 @@ test("paginate: afterId with no anchor throws, naming id + scope (N9)", async ()
 test("paginate: beforeId with no anchor throws, naming id + scope (N9)", async () => {
   await withDatabase("smc-paginate-beforeid-missing", async (db) => {
     const catalog = await makeCatalog(db);
-    await seedParticipants(catalog, EXPO_A, 10);
-    const view = catalog.scope(EXPO_A);
+    await seedPlayers(catalog, LEAGUE_A, 10);
+    const view = catalog.scope(LEAGUE_A);
 
     const err = await assertRejects(
       () =>
-        view.paginate("participant", undefined, {
+        view.paginate("player", undefined, {
           limit: 5,
-          beforeId: "participant:nopenope",
+          beforeId: "player:nopenope",
         }),
       Error,
     );
-    assert(err.message.includes("participant:nopenope"));
-    assert(err.message.includes(EXPO_A));
+    assert(err.message.includes("player:nopenope"));
+    assert(err.message.includes(LEAGUE_A));
   });
 });
 
@@ -305,34 +301,34 @@ test("paginate: beforeId with no anchor throws, naming id + scope (N9)", async (
 test("paginate: beforeId position is pipeline-aware (N6)", async () => {
   await withDatabase("smc-paginate-before-pipeline", async (db) => {
     const catalog = await makeCatalog(db);
-    const view = catalog.scope(EXPO_A);
+    const view = catalog.scope(LEAGUE_A);
 
     // Deterministic, lexicographically sortable ids → a fixed _id-asc order.
-    const pid = (i: number) => `participant:p${String(i).padStart(2, "0")}`;
+    const pid = (i: number) => `player:p${String(i).padStart(2, "0")}`;
     for (let i = 0; i < 20; i++) {
-      await view.insertOne("participant", {
+      await view.insertOne("player", {
         _id: pid(i),
         name: `P${i}`,
         seat: i,
         vip: false,
       });
     }
-    // Only ODD-indexed participants get a membership → 10 JOIN survivors,
+    // Only ODD-indexed players get a membership → 10 JOIN survivors,
     // interleaved with non-survivors in _id order.
     for (let i = 1; i < 20; i += 2) {
       await view.insertOne("membership", {
         _id: `membership:m${String(i).padStart(2, "0")}`,
-        participantId: pid(i),
-        org: "org:x",
+        playerId: pid(i),
+        club: "club:x",
       });
     }
 
     const pipeline = (stage: any) => [
-      stage.lookup("membership", "_id", "participantId", "m"),
+      stage.lookup("membership", "_id", "playerId", "m"),
       { $match: { "m.0": { $exists: true } } },
     ];
 
-    const p1 = await view.paginate("participant", undefined, {
+    const p1 = await view.paginate("player", undefined, {
       limit: 5,
       pipeline,
     });
@@ -341,7 +337,7 @@ test("paginate: beforeId position is pipeline-aware (N6)", async () => {
     const p1ids = p1.data.map((d: { _id: string }) => d._id);
     assertEquals(p1ids, [pid(1), pid(3), pid(5), pid(7), pid(9)]);
 
-    const p2 = await view.paginate("participant", undefined, {
+    const p2 = await view.paginate("player", undefined, {
       limit: 5,
       pipeline,
       afterId: p1ids[p1ids.length - 1],
@@ -351,8 +347,8 @@ test("paginate: beforeId position is pipeline-aware (N6)", async () => {
 
     // Walk BACK from page 2's first row → must rebuild page 1 at position 0.
     // Before the fix the before-count ignored the pipeline and counted ALL 11
-    // participants with _id < anchor → position = 6 (wrong).
-    const back = await view.paginate("participant", undefined, {
+    // players with _id < anchor → position = 6 (wrong).
+    const back = await view.paginate("player", undefined, {
       limit: 5,
       pipeline,
       beforeId: anchor,

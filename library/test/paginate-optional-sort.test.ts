@@ -10,7 +10,7 @@
 // `position` jumping to 11 so the truncation read as the end of the list.
 //
 // This is the shape of a badge list sorted by generation date — the
-// participants with no badge yet carry no value, and they are the majority
+// players with no badge yet carry no value, and they are the majority
 // early in an event.
 
 import { test } from "./+harness.ts";
@@ -22,7 +22,7 @@ import { scopedMultiCollection } from "../src/scoped-multi-collection.ts";
 import * as v from "../src/schema.ts";
 import { dbId, refId } from "../src/ids.ts";
 
-const EXPO = "exposition:expoaaaaa01";
+const LEAGUE = "league:leagaaaaa01";
 
 /** 12 documents with no value, then 12 with one — the boundary sits mid-set. */
 const WITHOUT = 12;
@@ -76,20 +76,20 @@ test("paginate (scoped): an optional sort field walks the whole set", async () =
   await withDatabase("paginate-optsort-scoped", async (db) => {
     const catalog = await scopedMultiCollection(db, "catalog", {
       schemaManagement: "auto",
-      scope: refId("exposition"),
+      scope: refId("league"),
       types: {
-        participant: { name: v.string(), generatedAt: v.optional(v.date()) },
+        player: { name: v.string(), generatedAt: v.optional(v.date()) },
       },
     });
-    const view = catalog.scope(EXPO);
+    const view = catalog.scope(LEAGUE);
 
     const ids: string[] = [];
     for (let i = 0; i < WITHOUT; i++) {
-      ids.push(await view.insertOne("participant", { name: `none-${i}` }));
+      ids.push(await view.insertOne("player", { name: `none-${i}` }));
     }
     for (let i = 0; i < WITH; i++) {
       ids.push(
-        await view.insertOne("participant", {
+        await view.insertOne("player", {
           name: `set-${i}`,
           generatedAt: valueAt(i),
         }),
@@ -99,7 +99,7 @@ test("paginate (scoped): an optional sort field walks the whole set", async () =
     for (const dir of [1, -1] as const) {
       const seen = await walkAll(
         (afterId) =>
-          view.paginate("participant", undefined, {
+          view.paginate("player", undefined, {
             sort: { generatedAt: dir, _id: 1 },
             limit: 5,
             ...(afterId ? { afterId } : {}),
@@ -113,16 +113,16 @@ test("paginate (scoped): an optional sort field walks the whole set", async () =
 test("paginate (multiCollection): an optional sort field walks the whole set", async () => {
   await withDatabase("paginate-optsort-multi", async (db) => {
     const catalog = await multiCollection(db, "catalog", {
-      participant: { name: v.string(), generatedAt: v.optional(v.date()) },
+      player: { name: v.string(), generatedAt: v.optional(v.date()) },
     });
 
     const ids: string[] = [];
     for (let i = 0; i < WITHOUT; i++) {
-      ids.push(await catalog.insertOne("participant", { name: `none-${i}` }));
+      ids.push(await catalog.insertOne("player", { name: `none-${i}` }));
     }
     for (let i = 0; i < WITH; i++) {
       ids.push(
-        await catalog.insertOne("participant", {
+        await catalog.insertOne("player", {
           name: `set-${i}`,
           generatedAt: valueAt(i),
         }),
@@ -132,7 +132,7 @@ test("paginate (multiCollection): an optional sort field walks the whole set", a
     for (const dir of [1, -1] as const) {
       const seen = await walkAll(
         (afterId) =>
-          catalog.paginate("participant", undefined, {
+          catalog.paginate("player", undefined, {
             sort: { generatedAt: dir, _id: 1 },
             limit: 5,
             ...(afterId ? { afterId } : {}),

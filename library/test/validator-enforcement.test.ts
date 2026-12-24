@@ -50,12 +50,12 @@ const opened = [
   },
   {
     kind: "scopedMultiCollection",
-    name: "+expositions",
+    name: "+leagues",
     open: (db: Db) =>
-      scopedMultiCollection(db, "+expositions", {
+      scopedMultiCollection(db, "+leagues", {
         schemaManagement: "auto",
-        scope: refId("exposition"),
-        types: { participant: { name: v.string() } },
+        scope: refId("league"),
+        types: { player: { name: v.string() } },
       }),
   },
 ] as const;

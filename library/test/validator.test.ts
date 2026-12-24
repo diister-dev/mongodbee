@@ -286,14 +286,14 @@ test("Variant schema (discriminated union)", () => {
   // `v.union`, with the discriminator naturally enforced by each branch's
   // literal field producing an `enum: [value]` constraint.
   const schema = v.object({
-    personRef: v.variant("kind", [
+    holder: v.variant("kind", [
       v.object({
         kind: v.literal("user"),
         userId: v.string(),
       }),
       v.object({
-        kind: v.literal("accountless"),
-        accountlessIdentityId: v.string(),
+        kind: v.literal("guest"),
+        guestProfileId: v.string(),
       }),
     ]),
   });
@@ -302,11 +302,11 @@ test("Variant schema (discriminated union)", () => {
   const jsonSchema = validator.$jsonSchema!;
 
   // Top level must include the variant field as required.
-  assertEquals(jsonSchema.required!.includes("personRef"), true);
+  assertEquals(jsonSchema.required!.includes("holder"), true);
 
   // Each branch is emitted as an object validator with its own required
   // fields and the discriminator pinned via the literal's `enum: [value]`.
-  assertEquals(jsonSchema.properties!.personRef, {
+  assertEquals(jsonSchema.properties!.holder, {
     anyOf: [
       {
         bsonType: "object",
@@ -328,15 +328,15 @@ test("Variant schema (discriminated union)", () => {
         properties: {
           kind: {
             bsonType: "string",
-            enum: ["accountless"],
-            description: "must be accountless",
+            enum: ["guest"],
+            description: "must be guest",
           },
-          accountlessIdentityId: {
+          guestProfileId: {
             bsonType: "string",
             description: "must be a string",
           },
         },
-        required: ["kind", "accountlessIdentityId"],
+        required: ["kind", "guestProfileId"],
       },
     ],
   });

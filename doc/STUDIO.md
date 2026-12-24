@@ -174,7 +174,7 @@ A dense table whose columns come from the type's schema (or from the documents
 themselves for an undeclared collection).
 
 The query reads as a sentence above the table, for example
-`artwork in exposition:alpha01 where year at least 2000 and status is published,
+`artwork in league:alpha01 where year at least 2000 and status is published,
 sorted by year descending`, and every part of it is a control:
 
 - Pick a type in the left rail to narrow a multi-collection to that `_type`.
@@ -247,11 +247,11 @@ sorted by year descending`, and every part of it is a control:
 - Computed fields (`_computed`) are never mixed with the application's own
   fields. In the table each one is its own column, after the user fields,
   headed by its name and a dashed "computed" tag, and it can be filtered and
-  sorted like any field (`_computed.organizationIds`). In the documents view
+  sorted like any field (`_computed.clubIds`). In the documents view
   they sit under a dashed "computed" rule. In the drawer they get their own
   block below the document: the revision, each value (a list of references
-  shows its type once), the declaration it comes from ("organizationId of
-  org_membership by participantId where status = active"), and a link that
+  shows its type once), the declaration it comes from ("clubId of
+  club_membership by playerId where status = active"), and a link that
   opens the source documents already filtered: the `by` field equal to this
   document, the declaration's `where` conditions, and the scope when the
   sources are scoped.
@@ -274,8 +274,8 @@ three modes:
   leftovers of an old shape stand out.
   `defineType` composite indexes are listed under the type.
   Computed fields sit under `_computed`, tagged as computed, each with the
-  declaration it comes from ("organizationId of org_membership by
-  participantId, where status"); `_computed._rev` is tagged as the revision
+  declaration it comes from ("clubId of club_membership by
+  playerId, where status"); `_computed._rev` is tagged as the revision
   mongodbee bumps on every recompute.
   A constraint MongoDB ignores for the field's type (such as `minItems` on a
   string, which `nonEmpty` emitted for both strings and arrays before

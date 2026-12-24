@@ -11,8 +11,8 @@ import { desc, index, unique, withIndex } from "../src/indexes.ts";
 import { defineType, isTypeDefinition } from "../src/type-definition.ts";
 import { projectComposites } from "../src/indexes-applier.ts";
 
-const EXPO_A = "exposition:expoaaaaa01";
-const EXPO_B = "exposition:expobbbbb02";
+const LEAGUE_A = "league:leagaaaaa01";
+const LEAGUE_B = "league:leagbbbbb02";
 const USER_A = "user:aaaaaaaaaa";
 const USER_B = "user:bbbbbbbbbb";
 
@@ -35,14 +35,14 @@ const TeamRole = defineType({
       userId: v.optional(refId("user")),
     }),
     context: v.object({
-      organizationId: v.optional(refId("expo_organization")),
+      clubId: v.optional(refId("club")),
     }),
   }),
   indexes: (f) => [
     unique(f.userId, f.roleId).where(f.status, "active").named("active_role"),
     index(f.roleId, desc(f.addedAt), desc(f._id)).named("roster"),
     index(f.addedBy.userId, desc(f.addedAt)).where(f.addedBy.kind, "user"),
-    index(f.context.organizationId, f.roleId).exists(f.context.organizationId),
+    index(f.context.clubId, f.roleId).exists(f.context.clubId),
   ],
 });
 
@@ -55,7 +55,7 @@ test("defineType: exposes the schema, its entries and the resolved indexes", () 
 
   const parsed = v.parse(UserRole.schema, {
     userId: USER_A,
-    roleId: "role:ORGANIZER",
+    roleId: "role:CAPTAIN",
   });
   assertEquals(Object.keys(parsed).sort(), ["roleId", "userId"]);
 });
@@ -76,8 +76,8 @@ test("defineType: the declaration derives from the fields, nested paths included
     partialFilterExpression: { "addedBy.kind": "user" },
   });
   assertEquals(TeamRole.indexes[3], {
-    key: { "context.organizationId": 1, roleId: 1 },
-    partialFilterExpression: { "context.organizationId": { $exists: true } },
+    key: { "context.clubId": 1, roleId: 1 },
+    partialFilterExpression: { "context.clubId": { $exists: true } },
   });
 });
 
@@ -172,22 +172,22 @@ test("projection: two directions on the same path derive distinct names", () => 
 
 test("live scoped: the composite unique rejects the duplicate assignment", async () => {
   await withDatabase("dt-scoped", async (db) => {
-    const expo = await scopedMultiCollection(db, "+expositions", {
+    const league = await scopedMultiCollection(db, "+leagues", {
       schemaManagement: "auto",
-      scope: refId("exposition"),
+      scope: refId("league"),
       types: { user_role: UserRole },
     });
 
-    const a = expo.scope(EXPO_A);
-    const b = expo.scope(EXPO_B);
+    const a = league.scope(LEAGUE_A);
+    const b = league.scope(LEAGUE_B);
 
     await a.insertOne("user_role", {
       userId: USER_A,
-      roleId: "role:ORGANIZER",
+      roleId: "role:CAPTAIN",
     });
     await assertRejects(
       () =>
-        a.insertOne("user_role", { userId: USER_A, roleId: "role:ORGANIZER" }),
+        a.insertOne("user_role", { userId: USER_A, roleId: "role:CAPTAIN" }),
       undefined,
       undefined,
       "a duplicate (userId, roleId) must be refused",
@@ -195,11 +195,11 @@ test("live scoped: the composite unique rejects the duplicate assignment", async
     await a.insertOne("user_role", { userId: USER_A, roleId: "role:SECURITY" });
     await a.insertOne("user_role", {
       userId: USER_B,
-      roleId: "role:ORGANIZER",
+      roleId: "role:CAPTAIN",
     });
     await b.insertOne("user_role", {
       userId: USER_A,
-      roleId: "role:ORGANIZER",
+      roleId: "role:CAPTAIN",
     });
 
     assertEquals(await a.countDocuments("user_role"), 3);
@@ -211,84 +211,84 @@ test("live scoped: the index is owned by the chain, stable across inits, pruned 
   await withDatabase("dt-owned", async (db) => {
     const name = "_scope__type_user_role__idx_userId_asc_roleId_asc";
 
-    await scopedMultiCollection(db, "+expositions", {
+    await scopedMultiCollection(db, "+leagues", {
       schemaManagement: "auto",
-      scope: refId("exposition"),
+      scope: refId("league"),
       types: { user_role: UserRole },
     });
-    const first = await db.collection("+expositions").indexes();
+    const first = await db.collection("+leagues").indexes();
     assert(
       first.some((i) => i.name === name),
       `missing ${name}`,
     );
 
-    await scopedMultiCollection(db, "+expositions", {
+    await scopedMultiCollection(db, "+leagues", {
       schemaManagement: "auto",
-      scope: refId("exposition"),
+      scope: refId("league"),
       types: { user_role: UserRole },
     });
-    const second = await db.collection("+expositions").indexes();
+    const second = await db.collection("+leagues").indexes();
     assertEquals(
       second.map((i) => i.name).sort(),
       first.map((i) => i.name).sort(),
     );
 
-    await scopedMultiCollection(db, "+expositions", {
+    await scopedMultiCollection(db, "+leagues", {
       schemaManagement: "auto",
-      scope: refId("exposition"),
+      scope: refId("league"),
       types: { user_role: { userId: refId("user"), roleId: refId("role") } },
     });
-    const third = await db.collection("+expositions").indexes();
+    const third = await db.collection("+leagues").indexes();
     assert(!third.some((i) => i.name === name), "index survived the removal");
   });
 });
 
 test("live scoped: the rich shape behaves as declared", async () => {
   await withDatabase("dt-rich", async (db) => {
-    const expo = await scopedMultiCollection(db, "+expositions", {
+    const league = await scopedMultiCollection(db, "+leagues", {
       schemaManagement: "auto",
-      scope: refId("exposition"),
+      scope: refId("league"),
       types: { user_role: TeamRole },
     });
 
-    const a = expo.scope(EXPO_A);
-    const organizer = {
+    const a = league.scope(LEAGUE_A);
+    const captain = {
       userId: USER_A,
-      roleId: "role:ORGANIZER",
+      roleId: "role:CAPTAIN",
       status: "active" as const,
       addedAt: new Date("2026-09-01T10:00:00Z"),
       addedBy: { kind: "user" as const, userId: USER_B },
       context: {},
     };
 
-    await a.insertOne("user_role", organizer);
+    await a.insertOne("user_role", captain);
     await assertRejects(
-      () => a.insertOne("user_role", { ...organizer, addedAt: new Date() }),
+      () => a.insertOne("user_role", { ...captain, addedAt: new Date() }),
       undefined,
       undefined,
-      "a second active ORGANIZER row for the same user must collide",
+      "a second active CAPTAIN row for the same user must collide",
     );
-    await a.insertOne("user_role", { ...organizer, status: "revoked" });
-    await a.insertOne("user_role", { ...organizer, status: "revoked" });
+    await a.insertOne("user_role", { ...captain, status: "revoked" });
+    await a.insertOne("user_role", { ...captain, status: "revoked" });
     await a.insertOne("user_role", {
-      ...organizer,
+      ...captain,
       roleId: "role:SECURITY",
-      context: { organizationId: "expo_organization:orgaaaaaaa" },
+      context: { clubId: "club:orgaaaaaaa" },
     });
     assertEquals(await a.countDocuments("user_role"), 4);
 
-    const live = (await db.collection("+expositions").indexes())
+    const live = (await db.collection("+leagues").indexes())
       .map((i) => i.name)
       .filter((n) => n?.includes("__idx_"))
       .sort();
     assertEquals(live, [
       "_scope__type_user_role__idx_active_role",
       "_scope__type_user_role__idx_addedBy.userId_asc_addedAt_desc",
-      "_scope__type_user_role__idx_context.organizationId_asc_roleId_asc",
+      "_scope__type_user_role__idx_context.clubId_asc_roleId_asc",
       "_scope__type_user_role__idx_roster",
     ]);
 
-    const roster = (await db.collection("+expositions").indexes()).find(
+    const roster = (await db.collection("+leagues").indexes()).find(
       (i) => i.name === "_scope__type_user_role__idx_roster",
     );
     assertEquals(roster?.key, {
@@ -303,26 +303,26 @@ test("live scoped: the rich shape behaves as declared", async () => {
 
 test("live scoped: a dirty corpus makes the index application fail loudly", async () => {
   await withDatabase("dt-dirty", async (db) => {
-    const clean = await scopedMultiCollection(db, "+expositions", {
+    const clean = await scopedMultiCollection(db, "+leagues", {
       schemaManagement: "auto",
-      scope: refId("exposition"),
+      scope: refId("league"),
       types: { user_role: { userId: refId("user"), roleId: refId("role") } },
     });
-    const a = clean.scope(EXPO_A);
+    const a = clean.scope(LEAGUE_A);
     await a.insertOne("user_role", {
       userId: USER_A,
-      roleId: "role:ORGANIZER",
+      roleId: "role:CAPTAIN",
     });
     await a.insertOne("user_role", {
       userId: USER_A,
-      roleId: "role:ORGANIZER",
+      roleId: "role:CAPTAIN",
     });
 
     let thrown: unknown;
     try {
-      await scopedMultiCollection(db, "+expositions", {
+      await scopedMultiCollection(db, "+leagues", {
         schemaManagement: "auto",
-        scope: refId("exposition"),
+        scope: refId("league"),
         types: { user_role: UserRole },
       });
     } catch (error) {
@@ -340,43 +340,43 @@ test("live scoped: the definition survives a module-style aggregation chain", as
   await withDatabase("dt-aggregation", async (db) => {
     const coreSubCollectionSchemas = {
       user_role: UserRole,
-      information: { name: v.string() },
+      overview: { name: v.string() },
     };
     const badgesSubCollectionSchemas = { badge: { label: v.string() } };
 
-    const model = defineModel("exposition", {
+    const model = defineModel("league", {
       schema: { ...coreSubCollectionSchemas, ...badgesSubCollectionSchemas },
     });
     assertEquals(model.getSummary().fieldCount, 4);
 
-    const expo = await scopedMultiCollection(db, "+expositions", {
+    const league = await scopedMultiCollection(db, "+leagues", {
       schemaManagement: "auto",
-      scope: refId("exposition"),
+      scope: refId("league"),
       types: model.schema,
     });
 
-    const a = expo.scope(EXPO_A);
+    const a = league.scope(LEAGUE_A);
     await a.insertOne("user_role", {
       userId: USER_A,
-      roleId: "role:ORGANIZER",
+      roleId: "role:CAPTAIN",
     });
     await assertRejects(
       () =>
-        a.insertOne("user_role", { userId: USER_A, roleId: "role:ORGANIZER" }),
+        a.insertOne("user_role", { userId: USER_A, roleId: "role:CAPTAIN" }),
       undefined,
       undefined,
       "the constraint must survive the aggregation chain",
     );
-    await a.insertOne("information", { name: "Salon" });
+    await a.insertOne("overview", { name: "League" });
     await a.insertOne("badge", { label: "VIP" });
   });
 });
 
 test("live scoped: withIndex on a field and defineType indexes coexist", async () => {
   await withDatabase("dt-coexist", async (db) => {
-    await scopedMultiCollection(db, "+expositions", {
+    await scopedMultiCollection(db, "+leagues", {
       schemaManagement: "auto",
-      scope: refId("exposition"),
+      scope: refId("league"),
       types: {
         user_role: defineType({
           schema: v.object({
@@ -389,7 +389,7 @@ test("live scoped: withIndex on a field and defineType indexes coexist", async (
       },
     });
 
-    const names = (await db.collection("+expositions").indexes())
+    const names = (await db.collection("+leagues").indexes())
       .map((i) => i.name)
       .filter((n) => n?.startsWith("_scope__type_user_role"))
       .sort();
@@ -411,11 +411,11 @@ test("live multi: the same definition constrains a plain multi-collection", asyn
 
     await mc.insertOne("user_role", {
       userId: USER_A,
-      roleId: "role:ORGANIZER",
+      roleId: "role:CAPTAIN",
     });
     await assertRejects(
       () =>
-        mc.insertOne("user_role", { userId: USER_A, roleId: "role:ORGANIZER" }),
+        mc.insertOne("user_role", { userId: USER_A, roleId: "role:CAPTAIN" }),
       undefined,
       undefined,
       "a duplicate must be refused in a multi-collection too",
@@ -435,11 +435,11 @@ test("live multi: a model carrying definitions keeps its constraints", async () 
 
     await mc.insertOne("user_role", {
       userId: USER_A,
-      roleId: "role:ORGANIZER",
+      roleId: "role:CAPTAIN",
     });
     await assertRejects(
       () =>
-        mc.insertOne("user_role", { userId: USER_A, roleId: "role:ORGANIZER" }),
+        mc.insertOne("user_role", { userId: USER_A, roleId: "role:CAPTAIN" }),
       undefined,
       undefined,
       "a duplicate must be refused through a model too",
@@ -453,9 +453,9 @@ test("live plain: the same definition constrains a simple collection", async () 
       schemaManagement: "auto",
     });
 
-    await roles.insertOne({ userId: USER_A, roleId: "role:ORGANIZER" });
+    await roles.insertOne({ userId: USER_A, roleId: "role:CAPTAIN" });
     await assertRejects(
-      () => roles.insertOne({ userId: USER_A, roleId: "role:ORGANIZER" }),
+      () => roles.insertOne({ userId: USER_A, roleId: "role:CAPTAIN" }),
       undefined,
       undefined,
       "a duplicate must be refused in a plain collection too",
