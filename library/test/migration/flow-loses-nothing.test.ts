@@ -25,7 +25,6 @@ type Random = () => number;
 const TARGET = "archive";
 const SOURCES = ["box:a", "box:b"] as const;
 const RUNS_BEFORE_GIVING_UP = 12;
-const LOCKED_FOR_MS = 30;
 /** Writes of a document before each attempt at deleting it, for the run to end
  *  up locking it. */
 const ENOUGH_TO_BE_LOCKED = 30;
@@ -73,36 +72,44 @@ class Application {
   readonly #disowned = new Set<unknown>();
   readonly #padding: Doc;
   /** How long it waits for a document a transaction of the run holds. */
-  patience: number | undefined;
+  readonly #patience: number;
   /** It ends up quiet: a source written faster than it empties never does. */
   #actions = 300;
   #tokens = 0;
+  #last: Promise<unknown> = Promise.resolve();
 
   constructor(db: Db, random: Random, { editsCopies, heavy }: Variant) {
     this.#db = db;
     this.#random = random;
     this.#editsCopies = editsCopies !== false;
     this.#padding = heavy ? { pad: "x".repeat(8_500_000) } : {};
+    this.#patience = heavy ? 500 : 30;
+  }
+
+  /** One action at a time, though the run sends several commands at once: which
+   *  of two writes of a document came last must be known. */
+  #inTurn<T>(act: () => Promise<T>): Promise<T> {
+    const turn = this.#last.then(act);
+    this.#last = turn.catch(() => {});
+    return turn;
   }
 
   /** Whether `write` went through, and not a document that stayed locked. */
   async #inTime(write: (options: object) => Promise<unknown>) {
-    const { patience } = this;
     try {
-      await write({
-        writeConcern: { w: 1 },
-        ...(patience && { maxTimeMS: patience }),
-      });
+      await write({ writeConcern: { w: 1 }, maxTimeMS: this.#patience });
       return true;
     } catch (error) {
-      if (!patience || (error as { code?: number }).code !== 50) {
-        throw error;
-      }
+      if ((error as { code?: number }).code !== 50) throw error;
       return false;
     }
   }
 
-  async write(source: string, id: unknown): Promise<void> {
+  write(source: string, id: unknown): Promise<void> {
+    return this.#inTurn(() => this.#write(source, id));
+  }
+
+  async #write(source: string, id: unknown): Promise<void> {
     const key = `${source} ${m.BSON.EJSON.stringify({ id })}`;
     const past = this.#past.get(key) ?? [];
     const known = past.filter((doc) => !this.#disowned.has(doc[source]));
@@ -134,7 +141,7 @@ class Application {
     const id = pick(random, IDS) as never;
     const source = pick(random, SOURCES);
     const chance = random();
-    if (chance < 0.65) return await this.write(source, id);
+    if (chance < 0.65) return await this.#write(source, id);
     if (chance < 0.75) {
       await this.#inTime(async (options) => {
         const { deletedCount } = await this.#db
@@ -191,7 +198,9 @@ class Application {
   }
 
   async acts(): Promise<void> {
-    while (this.#random() < 0.35 && this.#actions-- > 0) await this.#act();
+    while (this.#random() < 0.35 && this.#actions-- > 0) {
+      await this.#inTurn(() => this.#act());
+    }
   }
 
   async lost(): Promise<string[]> {
@@ -276,7 +285,6 @@ function mortal(
     session?: m.ClientSession,
   ) => {
     if (dead) throw new Killed();
-    application.patience = session && LOCKED_FOR_MS;
     await application.acts();
     if (dead) throw new Killed();
     if (session && random() < 0.1) {
@@ -311,7 +319,6 @@ function mortal(
       throw new Killed();
     }
     const result = await send();
-    if (!session?.inTransaction()) application.patience = undefined;
     await application.acts();
     return result;
   };
