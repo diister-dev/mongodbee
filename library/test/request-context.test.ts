@@ -493,3 +493,70 @@ test("context variable: falls back to AsyncLocalStorage across awaits", async ()
   assertEquals(seen, "outer");
   assertEquals(variable.get(), undefined);
 });
+
+test("request context: a write in a nested request context reloads the outer request's reads", async () => {
+  await withCountedDatabase(async (db) => {
+    const expo = (await scopedPeople(db)).scope("expo:a");
+    const id = await expo.insertOne("person", { name: "Ada", tags: [] });
+    const { withSession } = getSessionContext(db.client as MongoClient);
+
+    await withRequestContext(
+      async () => {
+        await expo.getById("person", id);
+        await withRequestContext(() =>
+          expo.updateOne("person", id, { name: "Grace" }),
+        );
+        assertEquals((await expo.getById("person", id)).name, "Grace");
+        await withRequestContext(() =>
+          withSession(() => expo.updateOne("person", id, { name: "Edith" })),
+        );
+        assertEquals((await expo.getById("person", id)).name, "Edith");
+      },
+      { memoizeReads: true },
+    );
+  });
+});
+
+test("request context: a bulk builder and a drop make the next read reload", async () => {
+  await withCountedDatabase(async (db) => {
+    const people = await collection(db, "people", { name: v.string() });
+    const id = await people.insertOne({ name: "Ada" });
+
+    await withRequestContext(
+      async () => {
+        await people.getById(id);
+        const bulk = people.initializeOrderedBulkOp();
+        bulk.find({ _id: id }).updateOne({ $set: { name: "Grace" } });
+        await bulk.execute();
+        assertEquals((await people.getById(id)).name, "Grace");
+        await people.drop();
+        assertEquals(await people.findOne({ _id: id }), null);
+      },
+      { memoizeReads: true },
+    );
+  });
+});
+
+test("request context: two clients on databases of the same name never share their reads", async () => {
+  await withCountedDatabase(async (db) => {
+    const people = await collection(db, "people", { name: v.string() });
+    const id = await people.insertOne({ name: "Ada" });
+    const other = new MongoClient(TEST_URI);
+    try {
+      const elsewhere = await collection(other.db(db.databaseName), "people", {
+        name: v.string(),
+      });
+      await withRequestContext(
+        async () => {
+          await people.getById(id);
+          await elsewhere.getById(id);
+          assertEquals(requestReadStats()?.loaded, 2);
+          assertEquals(requestReadStats()?.reused, 0);
+        },
+        { memoizeReads: true },
+      );
+    } finally {
+      await other.close();
+    }
+  });
+});

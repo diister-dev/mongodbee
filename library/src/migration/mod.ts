@@ -105,6 +105,17 @@ export {
 } from "./definition.ts";
 export type { MigrationDefinitionOptions } from "./definition.ts";
 
+// The lease that keeps two runs from migrating one database at once
+export {
+  MIGRATION_LOCK_COLLECTION,
+  type MigrationLockHolder,
+  type MigrationLockOptions,
+  MigrationInterruptedError,
+  MigrationLockedError,
+  MigrationLockLostError,
+  withMigrationLock,
+} from "./migration-lock.ts";
+
 // Appliers
 export { createMongodbApplier } from "./appliers/mongodb.ts";
 export type {

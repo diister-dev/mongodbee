@@ -1,10 +1,15 @@
 import type * as v from "./schema.ts";
+import { splitsCharacters } from "./regex-units.ts";
 import { createLogger } from "./utils/logger.ts";
 
 const log = createLogger("validator");
 
 type UnknownSchema = v.BaseSchema<any, any, any>;
 type UnknownValidation = v.BaseValidation<any, any, any>;
+
+interface TranslationContext {
+  lazyStack: Set<v.LazySchema<any>>;
+}
 
 interface Bound {
   value: number;
@@ -95,17 +100,208 @@ const VALUE_PRESERVING_TRANSFORMATIONS = new Set([
   "readonly",
 ]);
 
+/** Whether `item` transforms its value in a way `harmless` does not list. */
+function transforms(item: any, harmless: ReadonlySet<string>): boolean {
+  if (item.kind == "transformation") return !harmless.has(item.type);
+  if (item.kind != "schema") return false;
+  if (item.type == "lazy") return true;
+  const nested = [
+    ...(item.pipe ?? []),
+    ...(item.wrapped ? [item.wrapped] : []),
+    ...(WITH_OPTION_SCHEMAS.has(item.type) ? item.options : []),
+  ];
+  return nested.some((inner) => transforms(inner, harmless));
+}
+
 function actionsCheckingStoredValue(pipe: any[]): any[] {
   const lastReshaping = pipe.findLastIndex(
-    (item) =>
-      item.kind == "transformation" &&
-      !VALUE_PRESERVING_TRANSFORMATIONS.has(item.type),
+    (item, index) =>
+      index > 0 && transforms(item, VALUE_PRESERVING_TRANSFORMATIONS),
   );
   return pipe.slice(lastReshaping + 1);
 }
 
+const WITH_OPTION_SCHEMAS = new Set(["union", "variant", "intersect"]);
+
+const TYPE_PRESERVING_TRANSFORMATIONS = new Set([
+  ...VALUE_PRESERVING_TRANSFORMATIONS,
+  "filter_items",
+  "guard",
+  "normalize",
+  "sort_items",
+  "to_camel_case",
+  "to_kebab_case",
+  "to_lower_case",
+  "to_max_value",
+  "to_min_value",
+  "to_pascal_case",
+  "to_snake_case",
+  "to_upper_case",
+  "trim",
+  "trim_end",
+  "trim_start",
+]);
+
+const TRANSFORMATION_OUTPUTS: Record<string, string> = {
+  parse_boolean: "bool",
+  stringify_json: "string",
+  to_boolean: "bool",
+  to_date: "date",
+  to_number: "number",
+  to_string: "string",
+};
+
+function withoutPipe(schema: any): UnknownSchema {
+  return { ...schema, pipe: undefined };
+}
+
+function flatPipe(pipe: any[]): any[] {
+  return pipe.flatMap((item) => (item.pipe ? flatPipe(item.pipe) : [item]));
+}
+
+/**
+ * The validator of what a pipe outputs, when its last change of type names the
+ * result: a schema after a `transform`, or a transformation such as `toDate`.
+ * A `transform` alone says nothing of its output, so it is left out.
+ */
+function retypedOutput(
+  pipe: any[],
+  ctx: TranslationContext,
+): Record<string, any> | undefined {
+  let retyped = false;
+  let output: Record<string, any> | undefined;
+  for (const item of flatPipe(pipe).slice(1)) {
+    if (item.kind == "transformation") {
+      if (TYPE_PRESERVING_TRANSFORMATIONS.has(item.type)) continue;
+      retyped = true;
+      const bsonType = TRANSFORMATION_OUTPUTS[item.type];
+      output = bsonType ? { bsonType } : undefined;
+    } else if (
+      item.kind == "schema" &&
+      (retyped || transforms(item, TYPE_PRESERVING_TRANSFORMATIONS))
+    ) {
+      retyped = true;
+      output = constructorToValidator(item, ctx);
+    }
+  }
+  return output;
+}
+
+function plainTypes(validator: Record<string, any>): string[] {
+  if (validator.anyOf) return validator.anyOf.flatMap(plainTypes);
+  const isPlain = Object.keys(validator).every(
+    (key) => key == "bsonType" || key == "description",
+  );
+  return isPlain ? [validator.bsonType].flat() : [];
+}
+
+function covers(
+  input: Record<string, any>,
+  output: Record<string, any>,
+): boolean {
+  return (
+    JSON.stringify(input) === JSON.stringify(output) ||
+    (output.bsonType !== undefined &&
+      [output.bsonType]
+        .flat()
+        .every((bsonType) => plainTypes(input).includes(bsonType)))
+  );
+}
+
+const REGEX_TOKEN =
+  /\\u\{([\da-fA-F]+)\}|\\u([dD][89abAB][\da-fA-F]{2})\\u([dD][c-fC-F][\da-fA-F]{2})|\\u([\da-fA-F]{4})|\\[pP]\{([^}]*)\}|\\[\s\S]|\[\^\]|\[\]|\[|\]/g;
+
+/** The properties every supported server knows: `L`, `Lu`, `Nd`… */
+const GENERAL_CATEGORY =
+  /^(?:C[cfnos]?|L[lmotu]?|M[cen]?|N[dlo]?|P[cdefios]?|S[ckmo]?|Z[lps]?)$/;
+
+/**
+ * The PCRE spelling of a JavaScript regex source, for the forms PCRE refuses or
+ * reads otherwise: `\u` escapes (Bun writes every non-ASCII character of a regex
+ * literal as one), `[^]` and `[]`. `undefined` when it holds half a surrogate
+ * pair, which no UTF-8 string can, or a property such as `\p{Emoji}`, which the
+ * PCRE of older servers does not know and refuses with the whole collection.
+ * A regex that counts UTF-16 units also lets any string with a character of two
+ * units through: valibot counts them.
+ */
+function pcreSource(regex: RegExp): string | undefined {
+  const { source, unicode } = regex;
+  let inClass = false;
+  let translatable = true;
+  const pcre = source.replace(
+    REGEX_TOKEN,
+    (token, codePoint, high, low, codeUnit, property) => {
+      if (codePoint) return unicode ? `\\x{${codePoint}}` : token;
+      if (high) {
+        if (inClass && !unicode) translatable = false;
+        const pair = String.fromCharCode(
+          Number.parseInt(high, 16),
+          Number.parseInt(low, 16),
+        );
+        return `\\x{${pair.codePointAt(0)?.toString(16)}}`;
+      }
+      if (codeUnit) {
+        if (/^d[89a-f]/i.test(codeUnit)) translatable = false;
+        return `\\x{${codeUnit}}`;
+      }
+      if (property !== undefined) {
+        if (!unicode || !GENERAL_CATEGORY.test(property)) translatable = false;
+        return token;
+      }
+      if (inClass) {
+        if (token.endsWith("]") && !token.startsWith("\\")) inClass = false;
+        return token;
+      }
+      if (token === "[^]") return "[\\s\\S]";
+      if (token === "[]") return "(?!)";
+      if (token === "[") inClass = true;
+      return token;
+    },
+  );
+  if (!translatable) return undefined;
+  return splitsCharacters(regex) ? `(?:${pcre})|${ASTRAL_CHARACTER}` : pcre;
+}
+
 function allPatterns(patterns: readonly string[]): string {
   return `^${patterns.map((pattern) => `(?=[\\s\\S]*?(?:${pattern}))`).join("")}`;
+}
+
+/**
+ * The alphabet and padding of `v.base64()`, without its group of four: PCRE
+ * gives up on a repeated group past about 16 000 characters, which MongoDB
+ * reports as a refused document. Valibot still checks the length.
+ */
+const BASE64_PATTERN = "^[\\dA-Za-z+/]*={0,2}$";
+
+const ESCAPED_PUNCTUATION = /\\\W/g;
+const READS_CHARACTERS = /[^\0-\x7f]|\\x\{|\\[pPWSD]|\.|\[\^/;
+
+/**
+ * MongoDB reads a `pattern` as UTF-8, but the keys of `patternProperties` as
+ * bytes: `é` counts for two characters and matches no class. `(*UTF)` asks PCRE
+ * for characters, where the pattern can tell the difference.
+ */
+function recordKeyPattern(pattern: string): string {
+  return READS_CHARACTERS.test(pattern.replace(ESCAPED_PUNCTUATION, ""))
+    ? `(*UTF)${pattern}`
+    : pattern;
+}
+
+/** `v.slug()` without its repeated group, for the same reason. */
+const SLUG_PATTERN = "^(?!.*[-_]{2})[\\da-z][\\da-z_-]*(?<![-_])$";
+
+const GROUP_REFERENCE = /\\[1-9]|\(\?<[^=!]/;
+
+function writePatterns(acc: Record<string, unknown>, patterns: string[]) {
+  delete acc.pattern;
+  delete acc.allOf;
+  if (patterns.length === 1) {
+    acc.pattern = patterns[0];
+  } else if (patterns.some((pattern) => GROUP_REFERENCE.test(pattern))) {
+    acc.allOf = patterns.map((pattern) => ({ pattern }));
+  } else {
+    acc.pattern = allPatterns(patterns);
+  }
 }
 
 function buildPipelineResult(pipe: any) {
@@ -130,11 +326,13 @@ function buildPipelineResult(pipe: any) {
           writeBound(acc, side, bound);
           continue;
         }
+        if (key == "pattern") {
+          patterns.push(val as string);
+          writePatterns(acc, patterns);
+          continue;
+        }
         if (key in acc) {
-          if (key == "pattern") {
-            patterns.push(val as string);
-            acc[key] = allPatterns(patterns);
-          } else if (key == "enum") {
+          if (key == "enum") {
             // For enum values, we keep them as they are
             acc[key] = val;
           } else if (key == "minLength" || key == "minItems") {
@@ -146,7 +344,6 @@ function buildPipelineResult(pipe: any) {
             acc[key] = val;
           }
         } else {
-          if (key == "pattern") patterns.push(val as string);
           acc[key] = val;
         }
       }
@@ -155,11 +352,30 @@ function buildPipelineResult(pipe: any) {
     }, {});
 }
 
+function bsonTypeOfOptions(options: readonly unknown[]): string | string[] {
+  const types = [
+    ...new Set(
+      options.map((option) =>
+        typeof option === "number" ? "number" : "string",
+      ),
+    ),
+  ];
+  return types.length === 1 ? types[0] : types;
+}
+
 function constructorToValidator(
   schema: UnknownSchema | UnknownValidation,
-  ctx: { lazyStack: Set<v.LazySchema<any>> } = { lazyStack: new Set() },
-) {
+  ctx: TranslationContext = { lazyStack: new Set() },
+): Record<string, any> | undefined {
   const { kind, type } = schema;
+
+  if (kind == "schema" && "pipe" in schema && schema.pipe) {
+    const input = constructorToValidator(withoutPipe(schema), ctx);
+    const output = retypedOutput(schema.pipe as any[], ctx);
+    if (input && output && !covers(input, output)) {
+      return { anyOf: [input, output] };
+    }
+  }
 
   if (kind == "schema") {
     switch (type) {
@@ -218,6 +434,9 @@ function constructorToValidator(
           const validator = constructorToValidator(value, ctx);
           if (validator) {
             properties[key] = validator;
+          } else if (schema.type === "strict_object") {
+            // additionalProperties: false refuses a field that is not listed.
+            properties[key] = {};
           }
         }
 
@@ -292,7 +511,7 @@ function constructorToValidator(
       }
       case "array": {
         const s = schema as v.ArraySchema<any, undefined>;
-        const items = constructorToValidator(s.item, ctx) as any;
+        const items = constructorToValidator(s.item, ctx);
         const pipes: Record<string, any> = buildPipelineResult(
           (s as any).pipe ?? [],
         );
@@ -311,7 +530,7 @@ function constructorToValidator(
         return {
           ...pipes,
           bsonType: "array",
-          items,
+          ...(items ? { items } : {}),
           description: s.message ?? `must be an array`,
         };
       }
@@ -321,13 +540,9 @@ function constructorToValidator(
       }
       case "nullable": {
         const s = schema as v.OptionalSchema<any, any>;
-        const wrappedValidator = constructorToValidator(s.wrapped, ctx) as any;
+        const wrappedValidator = constructorToValidator(s.wrapped, ctx);
 
-        if (!wrappedValidator) {
-          return {
-            anyOf: [{ bsonType: "null" }],
-          };
-        }
+        if (!wrappedValidator) return;
 
         return {
           anyOf: [wrappedValidator, { bsonType: "null" }],
@@ -335,62 +550,30 @@ function constructorToValidator(
       }
       case "nullish": {
         const s = schema as v.NullishSchema<any, any>;
-        const wrappedValidator = constructorToValidator(s.wrapped, ctx) as any;
+        const wrappedValidator = constructorToValidator(s.wrapped, ctx);
 
-        if (!wrappedValidator) {
-          return {
-            anyOf: [{ bsonType: "null" }],
-          };
-        }
+        if (!wrappedValidator) return;
 
         return {
           anyOf: [wrappedValidator, { bsonType: "null" }],
         };
       }
-      case "union": {
-        const s = schema as v.UnionSchema<any, any>;
-        const anyOf: any[] = [];
-
-        for (const value of s.options) {
-          const element = constructorToValidator(value, ctx);
-          if (element) {
-            anyOf.push(element);
-          }
-        }
-
-        return {
-          anyOf,
-        };
-      }
+      case "union":
       case "variant": {
-        const s = schema as v.VariantSchema<any, any, any>;
-        const anyOf: any[] = [];
-
-        for (const value of s.options) {
-          const element = constructorToValidator(value, ctx);
-          if (element) {
-            anyOf.push(element);
-          }
-        }
-
-        return {
-          anyOf,
-        };
+        const s = schema as v.UnionSchema<any, any>;
+        const anyOf = s.options.map((option: UnknownSchema) =>
+          constructorToValidator(option, ctx),
+        );
+        if (anyOf.includes(undefined)) return;
+        return { anyOf };
       }
       case "intersect": {
         const s = schema as v.IntersectSchema<any, any>;
-        const allOf: any[] = [];
-
-        for (const value of s.options) {
-          const element = constructorToValidator(value, ctx);
-          if (element) {
-            allOf.push(element);
-          }
-        }
-
-        return {
-          allOf,
-        };
+        const allOf = s.options
+          .map((option: UnknownSchema) => constructorToValidator(option, ctx))
+          .filter(Boolean);
+        if (allOf.length === 0) return;
+        return { allOf };
       }
       case "literal": {
         const s = schema as v.LiteralSchema<any, any>;
@@ -414,59 +597,13 @@ function constructorToValidator(
           description: s.message ?? `must be ${s.literal}`,
         };
       }
-      case "enum": {
-        const s = schema as v.EnumSchema<any, any>;
-
-        // Get all the enum values (filtering out the keys in numeric enums)
-        const enumValues = s.options.filter(
-          (value) => typeof value === "string" || typeof value === "number",
-        );
-
-        // Determine bsonType based on the actual values
-        const firstValue = enumValues[0];
-        let bsonType: string;
-
-        switch (typeof firstValue) {
-          case "string":
-            bsonType = "string";
-            break;
-          case "number":
-            bsonType = "number";
-            break;
-          default:
-            bsonType = "string";
-        }
-
-        return {
-          bsonType,
-          enum: enumValues,
-          description: s.message ?? `must be one of the allowed values`,
-        };
-      }
+      case "enum":
       case "picklist": {
         const s = schema as v.PicklistSchema<any, any>;
-
-        // Get all the picklist values
-        const picklistValues = s.options;
-
-        // Determine bsonType based on the actual values
-        const firstValue = picklistValues[0];
-        let bsonType: string;
-
-        switch (typeof firstValue) {
-          case "string":
-            bsonType = "string";
-            break;
-          case "number":
-            bsonType = "number";
-            break;
-          default:
-            bsonType = "string";
-        }
-
         return {
-          bsonType,
-          enum: picklistValues,
+          bsonType: bsonTypeOfOptions(s.options),
+          // $jsonSchema refuses an enum that lists a value twice.
+          enum: [...new Set(s.options)],
           description: s.message ?? `must be one of the allowed values`,
         };
       }
@@ -491,7 +628,7 @@ function constructorToValidator(
         if (keyValidator && keyValidator.pattern) {
           // Use patternProperties with the key pattern to validate both key pattern and value
           result.patternProperties = {
-            [keyValidator.pattern]: valueValidator || {},
+            [recordKeyPattern(keyValidator.pattern)]: valueValidator || {},
           };
           // Don't allow additional properties that don't match the pattern
           result.additionalProperties = false;
@@ -591,6 +728,12 @@ function constructorToValidator(
       case "integer": {
         return { multipleOf: 1 };
       }
+      case "base64": {
+        return { pattern: BASE64_PATTERN };
+      }
+      case "slug": {
+        return { pattern: SLUG_PATTERN };
+      }
       case "finite":
       case "check":
       case "url": {
@@ -600,8 +743,8 @@ function constructorToValidator(
       default: {
         // Check if requirement is a regex
         if ((schema as v.RegexAction<any, any>).requirement instanceof RegExp) {
-          const { source, flags } = (schema as v.RegexAction<any, any>)
-            .requirement;
+          const regex = (schema as v.RegexAction<any, any>).requirement;
+          const { flags } = regex;
           const untranslatable = flags.replace(/[dgimsu]/g, "");
           if (untranslatable.length > 0) {
             log.warn(
@@ -609,6 +752,8 @@ function constructorToValidator(
             );
             return;
           }
+          const source = pcreSource(regex);
+          if (source === undefined) return;
           const inlineFlags = flags.replace(/[dgu]/g, "");
           return {
             pattern:
@@ -678,6 +823,6 @@ export function toMongoValidator(
   schema: v.BaseSchema<unknown, unknown, v.BaseIssue<unknown>>,
 ) {
   return {
-    $jsonSchema: constructorToValidator(schema),
+    $jsonSchema: constructorToValidator(schema) ?? {},
   };
 }

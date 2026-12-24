@@ -11,9 +11,11 @@
 import * as m from "mongodb";
 import type * as v from "./schema.ts";
 import {
+  collationDifferences,
   type CompositeIndexDescriptor,
   deriveCompositeIndexName,
   extractIndexes,
+  fieldPaths,
   keyEqual,
   normalizeIndexOptions,
 } from "./indexes.ts";
@@ -64,6 +66,18 @@ function compositeOptions(
   return options;
 }
 
+/**
+ * The filter of a per-type index: uniqueness and expiry stay inside the type.
+ * The order is fixed, `normalizeIndexOptions` compares filters as text.
+ */
+function withTypeFilter(
+  declared: m.Document | undefined,
+  type: string | undefined,
+): m.Document {
+  const typeFilter = { _type: { $eq: type } };
+  return declared ? { $and: [declared, typeFilter] } : typeFilter;
+}
+
 export function projectComposites(
   descriptors: readonly CompositeIndexDescriptor[],
   family: "collection" | "multi" | "scoped",
@@ -82,10 +96,7 @@ export function projectComposites(
       key = { ...descriptor.key };
       partial = descriptor.partialFilterExpression;
     } else {
-      const typeFilter = { _type: { $eq: typeName } };
-      partial = descriptor.partialFilterExpression
-        ? { $and: [descriptor.partialFilterExpression, typeFilter] }
-        : typeFilter;
+      partial = withTypeFilter(descriptor.partialFilterExpression, typeName);
       if (family === "multi") {
         name = `${typeName}_${COMPOSITE_INDEX_MARKER}${suffix}`;
         key = { ...descriptor.key };
@@ -115,39 +126,310 @@ function indexKeyOf(index: ExistingIndex): Record<string, unknown> {
   return (key ?? {}) as Record<string, unknown>;
 }
 
-function reconcileIndex(
-  currentIndexes: ExistingIndex[],
-  expectedNames: Set<string>,
-  key: Record<string, number>,
-  options: m.CreateIndexesOptions,
-  toCreate: PlannedIndex[],
-  toDrop: string[],
-): void {
-  const existing =
-    currentIndexes.find((i) => i.name === options.name) ||
-    currentIndexes.find(
-      (i) => !expectedNames.has(i.name ?? "") && keyEqual(indexKeyOf(i), key),
-    );
+type IndexFamily = "collection" | "timeSeries" | "multi" | "scoped";
 
-  if (existing) {
-    const existingNorm = normalizeIndexOptions(existing);
-    const desiredNorm = normalizeIndexOptions(options);
-    if (
-      existingNorm.unique === desiredNorm.unique &&
-      existingNorm.collation === desiredNorm.collation &&
-      existingNorm.partialFilterExpression ===
-        desiredNorm.partialFilterExpression &&
-      existingNorm.expireAfterSeconds === desiredNorm.expireAfterSeconds &&
-      keyEqual(indexKeyOf(existing), key)
-    ) {
-      return;
+const TYPE_INDEX: PlannedIndex = {
+  key: { _type: 1 },
+  options: { name: "_type_1" },
+};
+
+const SCOPED_BASE_INDEX: PlannedIndex = {
+  key: { _scope: 1, _type: 1, _id: 1 },
+  options: { name: "_scope_1__type_1__id_1" },
+};
+
+/** The base index before it took a trailing `_id`; dropped where it is found. */
+const FORMER_SCOPED_BASE_NAME = "_scope_1__type_1";
+
+const SCOPED_SYSTEM_KEYS: Record<string, Record<string, number>> = {
+  _type_1: TYPE_INDEX.key,
+  _scope_1__type_1__id_1: SCOPED_BASE_INDEX.key,
+  [FORMER_SCOPED_BASE_NAME]: { _scope: 1, _type: 1 },
+};
+
+const LIBRARY_INDEX_OPTIONS = new Set([
+  "v",
+  "ns",
+  "key",
+  "name",
+  "background",
+  "unique",
+  "collation",
+  "partialFilterExpression",
+  "expireAfterSeconds",
+]);
+
+/**
+ * The type a per-type index is pinned to by the filter mongodbee writes:
+ * `{ _type: { $eq: t } }`, alone or after the declared filter in an `$and`.
+ */
+function pinnedTypeOf(filter: unknown): string | undefined {
+  if (!filter || typeof filter !== "object") return undefined;
+  const { _type: pin, $and: clauses, ...others } = filter as m.Document;
+  if (Object.keys(others).length > 0) return undefined;
+  if (Array.isArray(clauses)) {
+    return pin === undefined && clauses.length === 2
+      ? pinnedTypeOf(clauses[1])
+      : undefined;
+  }
+  const type = typeof pin === "object" ? pin?.$eq : pin;
+  return typeof type === "string" ? type : undefined;
+}
+
+/** What `withIndex()` and `index()` put before a field in a name and in a key. */
+function indexPrefixes(
+  index: ExistingIndex,
+  family: IndexFamily,
+): { name: string; composite: string; key: string[] }[] {
+  if (family === "collection" || family === "timeSeries") {
+    return [{ name: "", composite: "", key: [] }];
+  }
+  const type = pinnedTypeOf(index.partialFilterExpression);
+  if (type === undefined) return [];
+  if (family === "multi") {
+    const name = sanitizePathName(`${type}_`);
+    return [{ name, composite: `${type}_`, key: [] }];
+  }
+  const scoped = `_scope__type_${type}_`;
+  const global = `__type_${type}_`;
+  return [
+    { name: scoped, composite: scoped, key: ["_scope", "_type"] },
+    { name: global, composite: global, key: ["_type"] },
+  ];
+}
+
+/**
+ * Whether mongodbee can have created `index`: its name, its key and its type
+ * filter are the ones a declaration gives. Only such an index is ever dropped.
+ * An index named after a declared field may lack the `_id` suffix: earlier
+ * versions did not write it. An orphan without it is not told from a hand-made
+ * one, unless it is unique or expires, which never had the suffix.
+ */
+function isGenerated(
+  index: ExistingIndex,
+  family: IndexFamily,
+  { declared }: { declared: boolean },
+): boolean {
+  const { name = "" } = index;
+  const isForeign = Object.entries(index).some(
+    ([option, value]) =>
+      value !== false &&
+      value !== undefined &&
+      !LIBRARY_INDEX_OPTIONS.has(option),
+  );
+  const systemKey = family === "scoped" ? SCOPED_SYSTEM_KEYS[name] : undefined;
+  if (systemKey) {
+    const plain = { key: systemKey, options: {} };
+    return declared
+      ? keyEqual(indexKeyOf(index), systemKey)
+      : !isForeign && hasSameSpec(index, indexKeyOf(index), plain);
+  }
+  const key = Object.entries(indexKeyOf(index));
+  if (isForeign || key.some(([, order]) => order !== 1 && order !== -1)) {
+    return false;
+  }
+  return indexPrefixes(index, family).some((prefix) => {
+    const paths = key.map(([path]) => path);
+    const lead = paths.splice(0, prefix.key.length);
+    if (lead.join() !== prefix.key.join() || paths.length === 0) return false;
+    if (name.startsWith(`${prefix.composite}${COMPOSITE_INDEX_MARKER}`)) {
+      return true;
     }
-    if (existing.name && !toDrop.includes(existing.name)) {
-      toDrop.push(existing.name);
+    const [path, suffix, ...more] = paths;
+    if (more.length > 0 || (suffix !== undefined && suffix !== "_id")) {
+      return false;
+    }
+    const isBare =
+      index.unique === true ||
+      index.expireAfterSeconds !== undefined ||
+      family === "timeSeries";
+    return (
+      name === `${prefix.name}${sanitizePathName(path)}` &&
+      key.every(([, order]) => order === 1) &&
+      (declared || isBare === (suffix === undefined))
+    );
+  });
+}
+
+function hasSameSpec(
+  index: Pick<ExistingIndex, "name">,
+  key: Record<string, unknown>,
+  planned: PlannedIndex,
+): boolean {
+  const existing = normalizeIndexOptions(index);
+  const desired = normalizeIndexOptions(planned.options);
+  return (
+    existing.unique === desired.unique &&
+    existing.collation === desired.collation &&
+    existing.partialFilterExpression === desired.partialFilterExpression &&
+    existing.expireAfterSeconds === desired.expireAfterSeconds &&
+    keyEqual(key, planned.key)
+  );
+}
+
+/** A declared index the database does not hold as declared, and why it stays so. */
+interface HeldIndex {
+  planned: PlannedIndex;
+  existing: ExistingIndex;
+  message: string;
+  /** Whether documents a unique declaration forbids are accepted. */
+  isUnenforced: boolean;
+}
+
+export interface IndexPlan {
+  toCreate: PlannedIndex[];
+  toDrop: string[];
+  held: HeldIndex[];
+  /** Undeclared indexes under a name of ours that mongodbee did not create. */
+  foreign: string[];
+}
+
+/** A unique index is declared, and an index made by hand keeps it from existing. */
+export class UniqueIndexBlockedError extends Error {
+  override readonly name = "UniqueIndexBlockedError";
+  readonly collectionName: string;
+  readonly indexNames: readonly string[];
+
+  constructor(collectionName: string, held: readonly HeldIndex[]) {
+    super(
+      held
+        .map(({ planned, message }) => {
+          const { name } = planned.options;
+          return `collection "${collectionName}": unique index "${name}" on ${JSON.stringify(planned.key)} ${message}. Nothing enforces its uniqueness: drop or rename that index, then start again`;
+        })
+        .join("; "),
+    );
+    this.collectionName = collectionName;
+    this.indexNames = held.map(({ planned }) => `${planned.options.name}`);
+  }
+}
+
+/**
+ * Compares the indexes of a collection with the declared ones, without touching
+ * the database. A declaration is first matched by name; one with no index under
+ * its name is served by an identical index that stays, whatever its name, since
+ * MongoDB refuses to build the same index twice. Orphans are the undeclared
+ * indexes `isOrphan` recognises. An index mongodbee cannot have created is never
+ * planned to be dropped.
+ */
+function planIndexes(
+  family: IndexFamily,
+  currentIndexes: readonly ExistingIndex[],
+  planned: readonly PlannedIndex[],
+  isOrphan: (name: string, index: ExistingIndex) => boolean,
+): IndexPlan {
+  const toCreate: PlannedIndex[] = [];
+  const toDrop: string[] = [];
+  const held: HeldIndex[] = [];
+  const foreign: string[] = [];
+  const expectedNames = new Set(planned.map(({ options }) => options.name));
+
+  for (const index of currentIndexes) {
+    const { name } = index;
+    if (!name || name === "_id_" || expectedNames.has(name)) continue;
+    if (!isOrphan(name, index)) continue;
+    const isOurs = isGenerated(index, family, { declared: false });
+    (isOurs ? toDrop : foreign).push(name);
+  }
+
+  const missing: PlannedIndex[] = [];
+  for (const plan of planned) {
+    const { name } = plan.options;
+    const existing = currentIndexes.find((index) => index.name === name);
+    if (!existing) {
+      missing.push(plan);
+    } else if (hasSameSpec(existing, indexKeyOf(existing), plan)) {
+      const ignored = collationDifferences(
+        existing.collation,
+        plan.options.collation,
+      );
+      if (ignored.length > 0) {
+        held.push({
+          planned: plan,
+          existing,
+          message: `keeps the collation it was built with, its declaration changed ${ignored.join(", ")}: drop it to have it rebuilt`,
+          isUnenforced: false,
+        });
+      }
+    } else if (isGenerated(existing, family, { declared: true })) {
+      toDrop.push(name!);
+      missing.push(plan);
+    } else {
+      held.push({
+        planned: plan,
+        existing,
+        message: `is declared but not created: an index mongodbee did not create, on ${JSON.stringify(indexKeyOf(existing))}, holds its name`,
+        isUnenforced: plan.options.unique === true,
+      });
     }
   }
 
-  toCreate.push({ key, options });
+  for (const plan of missing) {
+    const kept = currentIndexes.filter(
+      (index) =>
+        !toDrop.includes(index.name ?? "") &&
+        collationDifferences(index.collation, plan.options.collation).length ===
+          0,
+    );
+    const isServed =
+      kept.some((index) => hasSameSpec(index, indexKeyOf(index), plan)) ||
+      toCreate.some(
+        ({ key, options }) =>
+          hasSameSpec(options, key, plan) &&
+          collationDifferences(options.collation, plan.options.collation)
+            .length === 0,
+      );
+    if (isServed) continue;
+    const { expireAfterSeconds: _ttl, ...withoutExpiry } = plan.options;
+    const blocking = kept.find(({ expireAfterSeconds: _expiry, ...index }) =>
+      hasSameSpec(index, indexKeyOf(index), {
+        key: plan.key,
+        options: withoutExpiry,
+      }),
+    );
+    if (blocking) {
+      held.push({
+        planned: plan,
+        existing: blocking,
+        message: `is declared but not created: "${blocking.name}" has the same key and another expiry`,
+        isUnenforced: false,
+      });
+    } else {
+      toCreate.push(plan);
+    }
+  }
+  return { toCreate, toDrop, held, foreign };
+}
+
+/**
+ * Logs what the plan leaves aside, and refuses it before anything is dropped or
+ * created when a unique declaration would be left unenforced.
+ */
+function assertPlan(
+  collectionName: string,
+  { held, foreign }: IndexPlan,
+): void {
+  const unenforced = held.filter(({ isUnenforced }) => isUnenforced);
+  if (unenforced.length > 0) {
+    throw new UniqueIndexBlockedError(collectionName, unenforced);
+  }
+  for (const { planned, message } of held) {
+    log.warn(`${collectionName}: index "${planned.options.name}" ${message}`);
+  }
+  for (const name of foreign) {
+    log.warn(
+      `${collectionName}: index "${name}" is not declared, kept: mongodbee did not create it`,
+    );
+  }
+}
+
+async function applyPlan(
+  collection: IndexTarget,
+  plan: IndexPlan,
+): Promise<void> {
+  assertPlan(collection.collectionName, plan);
+  await dropIndexes(collection, plan.toDrop);
+  await createIndexes(collection, plan.toCreate);
 }
 
 /**
@@ -195,6 +477,11 @@ export interface ApplyIndexesOptions {
 
 export interface ApplyCollectionIndexesOptions {
   composites?: readonly CompositeIndexDescriptor[];
+}
+
+/** The name `withIndex()` gives, or would give, to an index on each field. */
+function fieldIndexNamesOf(schema: v.ObjectSchema<any, any>): Set<string> {
+  return new Set(fieldPaths(schema).map(sanitizePathName));
 }
 
 /** `codeName` on current servers; bare code 27 on legacy ones. */
@@ -281,115 +568,36 @@ export async function applyCollectionIndexes(
   options: ApplyCollectionIndexesOptions = {},
 ): Promise<void> {
   const currentIndexes = await collection.indexes({ readPreference: PRIMARY });
-  const indexes = extractIndexes(schema);
+  await applyPlan(
+    collection,
+    planCollectionIndexes(currentIndexes, schema, options),
+  );
+}
 
-  // Collect all indexes that need to be created or recreated
-  const indexesToCreate: PlannedIndex[] = [];
-  const indexesToDrop: string[] = [];
-
-  // Collect all expected index names from the current schema
-  const expectedIndexNames = new Set<string>();
-  for (const index of indexes) {
-    const indexPath = sanitizePathName(index.path);
-    expectedIndexNames.add(indexPath);
-  }
-
-  const composites = projectComposites(options.composites ?? [], "collection");
-  for (const composite of composites) {
-    expectedIndexNames.add(composite.name);
-  }
-
-  // Get all possible field paths from the current schema to detect potential mongodbee indexes
-  const allSchemaPaths = new Set<string>();
-  function collectPaths(obj: Record<string, unknown>, prefix = "") {
-    for (const [key, value] of Object.entries(obj)) {
-      const fullPath = prefix ? `${prefix}.${key}` : key;
-      const sanitizedPath = sanitizePathName(fullPath);
-      allSchemaPaths.add(sanitizedPath);
-
-      if (value && typeof value === "object" && "entries" in value) {
-        collectPaths((value as any).entries, fullPath);
-      }
-    }
-  }
-  collectPaths((schema as any).entries);
-
-  // Find orphaned indexes that were created by mongodbee but are no longer in the schema
-  for (const existingIndex of currentIndexes) {
-    const indexName = existingIndex.name;
-    if (!indexName || indexName === "_id_") continue; // Skip default _id index
-
-    // Check if this index name matches any field in our schema
-    const isSchemaField = allSchemaPaths.has(indexName);
-    const isComposite = indexName.startsWith(COMPOSITE_INDEX_MARKER);
-
-    if ((isSchemaField || isComposite) && !expectedIndexNames.has(indexName)) {
-      // This is an orphaned mongodbee index that should be removed
-      indexesToDrop.push(indexName);
-    }
-  }
-
-  for (const index of indexes) {
-    const keySpec = { [index.path]: 1, ...paginationKeySuffix(index.metadata) };
-    const indexPath = sanitizePathName(index.path);
-
-    // Try to find an existing index: prefer exact name, fallback to key match
-    const existingIndex =
-      currentIndexes.find((i) => i.name === indexPath) ||
-      currentIndexes.find((i) => keyEqual(i.key || {}, keySpec));
-
-    const desiredOptions = {
-      ...stripIndexSentinels(index.metadata),
-      name: indexPath,
-    };
-
-    // Note: changes to expireAfterSeconds rebuild the index via drop+recreate.
-    // MongoDB's collMod could change just the TTL value online, but we keep
-    // drop+recreate for consistency with how unique/collation changes are handled.
-    let needsRecreate = true;
-    if (existingIndex) {
-      const existingNorm = normalizeIndexOptions(existingIndex);
-      const desiredNorm = normalizeIndexOptions(desiredOptions);
-      if (
-        existingNorm.unique === desiredNorm.unique &&
-        existingNorm.collation === desiredNorm.collation &&
-        existingNorm.partialFilterExpression ===
-          desiredNorm.partialFilterExpression &&
-        existingNorm.expireAfterSeconds === desiredNorm.expireAfterSeconds &&
-        // Key drift (e.g. the pagination `_id` suffix rollout) must rebuild:
-        // an index found by NAME with a stale key would otherwise be kept
-        // forever, and a same-name createIndex with a new key errors.
-        keyEqual(existingIndex.key || {}, keySpec)
-      ) {
-        needsRecreate = false;
-      }
-    }
-
-    if (!needsRecreate) continue;
-
-    if (existingIndex) {
-      indexesToDrop.push(existingIndex.name!);
-    }
-
-    indexesToCreate.push({
-      key: keySpec,
-      options: desiredOptions,
-    });
-  }
-
-  for (const composite of composites) {
-    reconcileIndex(
-      currentIndexes,
-      expectedIndexNames,
-      composite.key,
-      composite.options,
-      indexesToCreate,
-      indexesToDrop,
-    );
-  }
-
-  await dropIndexes(collection, indexesToDrop);
-  await createIndexes(collection, indexesToCreate);
+/** What {@link applyCollectionIndexes} would do, for a check that only reports. */
+export function planCollectionIndexes(
+  currentIndexes: readonly ExistingIndex[],
+  schema: v.ObjectSchema<any, any>,
+  options: ApplyCollectionIndexesOptions = {},
+): IndexPlan {
+  const planned: PlannedIndex[] = [
+    ...extractIndexes(schema).map(({ path, metadata }) => ({
+      key: { [path]: 1, ...paginationKeySuffix(metadata) },
+      options: {
+        ...stripIndexSentinels(metadata),
+        name: sanitizePathName(path),
+      },
+    })),
+    ...projectComposites(options.composites ?? [], "collection"),
+  ];
+  const fieldIndexNames = fieldIndexNamesOf(schema);
+  return planIndexes(
+    "collection",
+    currentIndexes,
+    planned,
+    (name) =>
+      fieldIndexNames.has(name) || name.startsWith(COMPOSITE_INDEX_MARKER),
+  );
 }
 
 /**
@@ -428,59 +636,6 @@ export async function applyCollectionIndexes(
  * await applyMultiCollectionIndexes(collection, schemas);
  * ```
  */
-/**
- * Detect whether a partialFilterExpression pins `_type` to `typeName`.
- *
- * mongodbee's multi-collection indexes always carry a `_type` scoping clause —
- * either directly (`{ _type: <t> }` / `{ _type: { $eq: <t> } }`) or AND-merged
- * with a user filter (`{ $and: [ userFilter, { _type: ... } ] }`). This
- * signature distinguishes a mongodbee-managed index from an unrelated
- * user-created custom index that merely shares a name prefix.
- */
-function partialFilterPinsType(pfe: unknown, typeName: string): boolean {
-  if (!pfe || typeof pfe !== "object") return false;
-  const obj = pfe as Record<string, unknown>;
-  if ("_type" in obj) {
-    const val = obj["_type"];
-    if (val === typeName) return true;
-    if (
-      val &&
-      typeof val === "object" &&
-      (val as Record<string, unknown>)["$eq"] === typeName
-    ) {
-      return true;
-    }
-  }
-  const and = obj["$and"];
-  if (Array.isArray(and)) {
-    return and.some((clause) => partialFilterPinsType(clause, typeName));
-  }
-  return false;
-}
-
-/**
- * The type a mongodbee per-type index is pinned to by its partial filter
- * (`{ _type: t }`, `{ _type: { $eq: t } }`, or either inside `$and`).
- */
-function pinnedTypeOf(pfe: unknown): string | undefined {
-  if (!pfe || typeof pfe !== "object") return undefined;
-  const obj = pfe as Record<string, unknown>;
-  const value = obj["_type"];
-  if (typeof value === "string") return value;
-  if (value && typeof value === "object") {
-    const eq = (value as Record<string, unknown>)["$eq"];
-    if (typeof eq === "string") return eq;
-  }
-  const and = obj["$and"];
-  if (Array.isArray(and)) {
-    for (const clause of and) {
-      const found = pinnedTypeOf(clause);
-      if (found !== undefined) return found;
-    }
-  }
-  return undefined;
-}
-
 /**
  * Apply indexes for a scoped multi-collection.
  *
@@ -527,231 +682,64 @@ export async function applyScopedMultiCollectionIndexes(
   );
   const currentIndexes = await collection.indexes({ readPreference: PRIMARY });
 
-  // Always-on base index : {_scope: 1, _type: 1, _id: 1}. The trailing `_id`
-  // makes the ScopedView's default paginate sort ({_id: 1} under {_scope,_type}
-  // equality) index-served.
-  const baseIndexName = "_scope_1__type_1__id_1";
-  const baseIndexKey: Record<string, number> = { _scope: 1, _type: 1, _id: 1 };
-  // Pre-N3 base index : {_scope: 1, _type: 1}. Dropped on migration once the
-  // new base index is in place — idempotently (the drop is a no-op on the next
-  // init because the old index is already gone, so repeated inits do not
-  // oscillate).
-  const oldBaseIndexName = "_scope_1__type_1";
-
-  // Always-on {_type: 1} index for the unscoped admin view. Named to match
-  // applyMultiCollectionIndexes ("_type_1") so a converted collection adopts
-  // its existing index rather than creating a duplicate.
-  const typeIndexName = "_type_1";
-  const typeIndexKey: Record<string, number> = { _type: 1 };
-
-  // System (mongodbee-owned, always-present) indexes. They flow through the
-  // SAME key+options comparison as per-field indexes below, so a pre-existing
-  // index that merely shares one of these names (e.g. a hand-created unique or
-  // collated variant) is reconciled — dropped and recreated to the correct
-  // spec — instead of being blindly accepted as "the" base index.
-  const systemIndexes: PlannedIndex[] = [
-    { key: baseIndexKey, options: { name: baseIndexName } },
-    { key: typeIndexKey, options: { name: typeIndexName } },
-  ];
-
-  // Extract index declarations per type (each type's schema has its fields
-  // including the augmented `_id`, `_type`, `_scope` — we only want fields
-  // from the original user shape, but extractIndexes walks the whole object
-  // and the augmented fields are not annotated with withIndex so they get
-  // skipped naturally).
-  const declaredPerType = Object.entries(schemasPerType).map(
-    ([typeName, schema]) => ({
-      typeName,
-      indexes: extractIndexes(schema),
-      composites: projectComposites(
+  // The system indexes go through the same comparison as the declared ones, so
+  // a unique or collated variant under one of their names is rebuilt.
+  const planned: PlannedIndex[] = [SCOPED_BASE_INDEX, TYPE_INDEX];
+  for (const [typeName, schema] of Object.entries(schemasPerType)) {
+    for (const { path, metadata } of extractIndexes(schema)) {
+      const isGlobal = metadata.global === true;
+      const prefix = isGlobal
+        ? `__type_${typeName}`
+        : `_scope__type_${typeName}`;
+      planned.push({
+        key: {
+          ...(isGlobal ? {} : { _scope: 1 }),
+          _type: 1,
+          [path]: 1,
+          ...paginationKeySuffix(metadata),
+        },
+        options: {
+          ...stripIndexSentinels(metadata),
+          partialFilterExpression: withTypeFilter(
+            metadata.partialFilterExpression,
+            typeName,
+          ),
+          name: `${prefix}_${sanitizePathName(path)}`,
+        },
+      });
+    }
+    planned.push(
+      ...projectComposites(
         options.composites?.[typeName] ?? [],
         "scoped",
         typeName,
       ),
-    }),
+    );
+  }
+
+  // Indexes left by applyMultiCollectionIndexes, for a collection reopened as a
+  // scoped one: a unique `{<field>: 1}` pinned to a declared type keeps
+  // enforcing uniqueness across scopes, which scoped semantics must relax, and
+  // breaks flow_to_scope consolidation. `_type_1` stays, for the unscoped view.
+  const legacy = currentIndexes.flatMap((index) => {
+    const type = pinnedTypeOf(index.partialFilterExpression);
+    return type !== undefined &&
+      Object.hasOwn(schemasPerType, type) &&
+      isGenerated(index, "multi", { declared: false })
+      ? [index.name!]
+      : [];
+  });
+  const plan = planIndexes(
+    "scoped",
+    currentIndexes.filter(({ name }) => !legacy.includes(name!)),
+    planned,
+    (name) =>
+      name === FORMER_SCOPED_BASE_NAME ||
+      name.startsWith("_scope__type_") ||
+      name.startsWith("__type_"),
   );
 
-  // Build expected name set so we can drop orphans.
-  const expectedNames = new Set<string>();
-  expectedNames.add(baseIndexName);
-  expectedNames.add(typeIndexName);
-  for (const { typeName, indexes, composites } of declaredPerType) {
-    for (const idx of indexes) {
-      const isGlobal = idx.metadata.global === true;
-      const prefix = isGlobal
-        ? `__type_${typeName}`
-        : `_scope__type_${typeName}`;
-      expectedNames.add(`${prefix}_${sanitizePathName(idx.path)}`);
-    }
-    for (const composite of composites) {
-      expectedNames.add(composite.name);
-    }
-  }
-
-  const indexesToCreate: PlannedIndex[] = [];
-  const indexesToDrop: string[] = [];
-
-  // Drop orphans: any index whose name starts with our prefixes but is no
-  // longer expected.
-  for (const existing of currentIndexes) {
-    const name = existing.name;
-    if (!name || name === "_id_" || name === baseIndexName) continue;
-    const looksOwned =
-      name.startsWith("_scope__type_") || name.startsWith("__type_");
-    if (looksOwned && !expectedNames.has(name)) {
-      indexesToDrop.push(name);
-    }
-  }
-
-  // Clean up *legacy* `multiCollection`-format per-field indexes for the
-  // declared types. When a collection previously managed by
-  // applyMultiCollectionIndexes is re-opened as a scoped multi-collection, its
-  // per-field indexes survive under the old naming scheme (`<type>_<field>`,
-  // key `{<field>:1}`, partialFilterExpression pinning `_type`, possibly
-  // unique). A stale unique `{<field>:1}` + `{_type: <t>}` keeps enforcing
-  // CROSS-scope uniqueness — precisely what scoped semantics must relax — and
-  // breaks flow_to_scope consolidation, so we treat them as owned-and-stale
-  // and drop them. The bare `_type_1` index is intentionally preserved (it is
-  // harmless and later adopted for the unscoped view). User-created custom
-  // indexes are spared: a legacy index must both carry a declared-type name
-  // prefix *and* the mongodbee `_type` partial-filter signature.
-  const declaredTypeNames = Object.keys(schemasPerType);
-  for (const existing of currentIndexes) {
-    const name = existing.name;
-    if (!name || name === "_id_" || name === baseIndexName) continue;
-    if (name === "_type_1") continue; // keep the bare { _type: 1 } index
-    // Scoped-scheme names are already handled by the orphan loop above.
-    if (name.startsWith("_scope__type_") || name.startsWith("__type_")) {
-      continue;
-    }
-    const pfe = (existing as Record<string, unknown>).partialFilterExpression;
-    const isLegacy = declaredTypeNames.some(
-      (t) => name.startsWith(`${t}_`) && partialFilterPinsType(pfe, t),
-    );
-    if (isLegacy && !indexesToDrop.includes(name)) {
-      indexesToDrop.push(name);
-    }
-  }
-
-  // N3 migration : drop the pre-N3 base index ({_scope: 1, _type: 1}). Its name
-  // does not match any owned prefix so the orphan loop leaves it alone — remove
-  // it explicitly once the new base index exists. Guarded on presence, so the
-  // drop is a no-op on every subsequent init (no oscillation).
-  if (
-    currentIndexes.some((i) => i.name === oldBaseIndexName) &&
-    !indexesToDrop.includes(oldBaseIndexName)
-  ) {
-    indexesToDrop.push(oldBaseIndexName);
-  }
-
-  // Reconcile the always-present system indexes (base + {_type: 1}) with the
-  // same spec-check the per-field indexes use : matched by their fixed name,
-  // compared on key + options, and dropped/recreated only when they differ.
-  for (const sys of systemIndexes) {
-    const existing = currentIndexes.find((i) => i.name === sys.options.name);
-    let needsRecreate = true;
-    if (existing) {
-      const existingNorm = normalizeIndexOptions(existing);
-      const desiredNorm = normalizeIndexOptions(sys.options);
-      if (
-        existingNorm.unique === desiredNorm.unique &&
-        existingNorm.collation === desiredNorm.collation &&
-        existingNorm.partialFilterExpression ===
-          desiredNorm.partialFilterExpression &&
-        existingNorm.expireAfterSeconds === desiredNorm.expireAfterSeconds &&
-        keyEqual(existing.key || {}, sys.key)
-      ) {
-        needsRecreate = false;
-      }
-    }
-    if (!needsRecreate) continue;
-    if (existing && !indexesToDrop.includes(existing.name!)) {
-      indexesToDrop.push(existing.name!);
-    }
-    indexesToCreate.push({ key: sys.key, options: sys.options });
-  }
-
-  for (const { typeName, indexes } of declaredPerType) {
-    for (const idx of indexes) {
-      const isGlobal = idx.metadata.global === true;
-      const indexName = isGlobal
-        ? `__type_${typeName}_${sanitizePathName(idx.path)}`
-        : `_scope__type_${typeName}_${sanitizePathName(idx.path)}`;
-
-      // Key shape : { _scope:1, _type:1, <field>:1[, _id:1] } (scoped)
-      // or       { _type:1, <field>:1[, _id:1] } (global) — the trailing
-      // `_id` (plain indexes only, see paginationKeySuffix) is what lets
-      // paginate's (field, _id) sort and cursor ride the index.
-      const suffix = paginationKeySuffix(idx.metadata);
-      const key: Record<string, number> = isGlobal
-        ? { _type: 1, [idx.path]: 1, ...suffix }
-        : { _scope: 1, _type: 1, [idx.path]: 1, ...suffix };
-
-      // Partial filter : _type pinned to typeName ; AND-merge user filter.
-      const typeFilter = { _type: { $eq: typeName } };
-      const userFilter = idx.metadata.partialFilterExpression;
-      const partialFilterExpression = userFilter
-        ? { $and: [userFilter, typeFilter] }
-        : typeFilter;
-
-      // Build the createIndex options, stripping our "global" sentinel that
-      // would otherwise leak into MongoDB.
-      const desiredOptions: m.CreateIndexesOptions = {
-        ...stripIndexSentinels(idx.metadata),
-        partialFilterExpression,
-        name: indexName,
-      };
-
-      // Fallback by key must only adopt indexes that are NOT one of our own
-      // expected names. Without this guard, two sibling types declaring the
-      // same field (e.g. user.email + admin.email) produce identical key
-      // patterns { _scope:1, _type:1, <field>:1 } and the fallback would match
-      // the *other* type's live index — dropping it and oscillating on every
-      // init (see applyScopedMultiCollectionIndexes tests).
-      const existing =
-        currentIndexes.find((i) => i.name === indexName) ||
-        currentIndexes.find(
-          (i) => !expectedNames.has(i.name ?? "") && keyEqual(i.key || {}, key),
-        );
-
-      let needsRecreate = true;
-      if (existing) {
-        const existingNorm = normalizeIndexOptions(existing);
-        const desiredNorm = normalizeIndexOptions(desiredOptions);
-        if (
-          existingNorm.unique === desiredNorm.unique &&
-          existingNorm.collation === desiredNorm.collation &&
-          existingNorm.partialFilterExpression ===
-            desiredNorm.partialFilterExpression &&
-          existingNorm.expireAfterSeconds === desiredNorm.expireAfterSeconds &&
-          keyEqual(existing.key || {}, key)
-        ) {
-          needsRecreate = false;
-        }
-      }
-
-      if (!needsRecreate) continue;
-
-      if (existing) indexesToDrop.push(existing.name!);
-      indexesToCreate.push({ key, options: desiredOptions });
-    }
-  }
-
-  for (const { composites } of declaredPerType) {
-    for (const composite of composites) {
-      reconcileIndex(
-        currentIndexes,
-        expectedNames,
-        composite.key,
-        composite.options,
-        indexesToCreate,
-        indexesToDrop,
-      );
-    }
-  }
-
-  await dropIndexes(collection, indexesToDrop);
-  await createIndexes(collection, indexesToCreate);
+  await applyPlan(collection, { ...plan, toDrop: [...legacy, ...plan.toDrop] });
 }
 
 export async function applyMultiCollectionIndexes(
@@ -766,199 +754,49 @@ export async function applyMultiCollectionIndexes(
     `applyMultiCollectionIndexes(${collName}): found ${currentIndexes.length} existing indexes`,
   );
 
-  const typeIndexName = "_type_1";
-  const hasTypeIndex = currentIndexes.some((i) => i.name === typeIndexName);
-
-  // Extract indexes for all types
-  const allIndexes = Object.entries(schemasPerType).map(
-    ([type, typeSchema]) => {
-      // Wrap the type schema to include _type field
-      const schemaWithType = {
-        _type: { type: "literal" } as any, // Simplified for extraction
-        ...(typeSchema as any).entries,
-      };
-      const wrappedSchema = {
-        ...typeSchema,
-        entries: schemaWithType,
-      } as v.ObjectSchema<any, any>;
-
-      const indexes = extractIndexes(wrappedSchema);
-      return {
-        type,
-        indexes,
-        composites: projectComposites(
-          options.composites?.[type] ?? [],
-          "multi",
-          type,
-        ),
-      };
-    },
-  );
-
-  // Collect all indexes that need to be created or recreated
-  const indexesToCreate: PlannedIndex[] = [];
-  const indexesToDrop: string[] = [];
-
-  // The `_type` index every multi-collection query filters on. It used to be
-  // its own awaited `createIndex` ahead of the plan; it now rides the same
-  // single `createIndexes` command as the per-type indexes.
-  if (!hasTypeIndex) {
-    indexesToCreate.push({
-      key: { _type: 1 },
-      options: { name: typeIndexName },
-    });
-  }
-
-  // Collect all expected index names from the current schema
-  const expectedIndexNames = new Set<string>();
-  for (const { type, indexes, composites } of allIndexes) {
-    for (const index of indexes) {
-      const indexName = sanitizePathName(`${type}_${index.path}`);
-      expectedIndexNames.add(indexName);
-    }
-    for (const composite of composites) {
-      expectedIndexNames.add(composite.name);
-    }
-  }
-
-  // Find orphaned indexes that were created by mongodbee but are no longer in the schema
-  for (const existingIndex of currentIndexes) {
-    const indexName = existingIndex.name;
-    if (!indexName || indexName === "_id_") continue; // Skip default _id index
-
-    // Check if this looks like a mongodbee-created index (has type prefix)
-    const hasTypePrefix = Object.keys(schemasPerType).some((type) =>
-      indexName.startsWith(`${type}_`),
-    );
-
-    // An index of a type the schema no longer declares (a rollback removing
-    // the type, a type dropped by a migration): no declared prefix matches
-    // it, so it used to survive forever. It is recognised by mongodbee's own
-    // signature instead: its name starts with the type it is pinned to by
-    // its `_type` partial filter. A user index without that filter is spared.
-    const pinned = pinnedTypeOf(
-      (existingIndex as Record<string, unknown>).partialFilterExpression,
-    );
-    const ofRemovedType =
-      pinned !== undefined &&
-      !(pinned in schemasPerType) &&
-      indexName.startsWith(`${pinned}_`);
-
-    if (
-      (hasTypePrefix || ofRemovedType) &&
-      !expectedIndexNames.has(indexName)
-    ) {
-      // This is an orphaned mongodbee index that should be removed
-      indexesToDrop.push(indexName);
-    }
-  }
-
-  // Process indexes for each type
-  for (const { type, indexes } of allIndexes) {
-    for (const index of indexes) {
-      const keySpec = {
-        [index.path]: 1,
-        ...paginationKeySuffix(index.metadata),
-      };
-      const indexName = sanitizePathName(`${type}_${index.path}`);
-
-      // Fallback by key must only adopt indexes that are NOT one of our own
-      // expected names. Two types sharing a field name produce identical key
-      // patterns (e.g. `{email:1}`); without this guard the fallback would
-      // match a sibling type's index and drop/recreate it on every init.
-      const existingIndex =
-        currentIndexes.find((i) => i.name === indexName) ||
-        currentIndexes.find(
-          (i) =>
-            !expectedIndexNames.has(i.name ?? "") &&
-            keyEqual(i.key || {}, keySpec),
-        );
-
-      // partialFilterExpression is needed to scope unique constraints by type
-      // e.g., two different types can have the same value on a unique field.
-      // If the user provided their own partialFilterExpression on the index,
-      // AND-merge it with the type filter so both conditions are enforced.
-      // Order is fixed [userFilter, typeFilter] so JSON.stringify in
-      // normalizeIndexOptions produces a stable diff key across reapplies.
-      const userFilter = index.metadata.partialFilterExpression;
-      const typeFilter = { _type: { $eq: type } };
-      const partialFilterExpression = userFilter
-        ? { $and: [userFilter, typeFilter] }
-        : typeFilter;
-
-      const desiredOptions = {
-        ...stripIndexSentinels(index.metadata),
-        partialFilterExpression,
-        name: indexName,
-      };
-
-      let needsRecreate = true;
-      if (existingIndex) {
-        const existingNorm = normalizeIndexOptions(existingIndex);
-        const desiredNorm = normalizeIndexOptions(desiredOptions);
-        if (
-          existingNorm.unique === desiredNorm.unique &&
-          existingNorm.collation === desiredNorm.collation &&
-          existingNorm.partialFilterExpression ===
-            desiredNorm.partialFilterExpression &&
-          existingNorm.expireAfterSeconds === desiredNorm.expireAfterSeconds &&
-          // Key drift (e.g. the pagination `_id` suffix rollout) must
-          // rebuild: an index found by NAME with a stale key would otherwise
-          // be kept forever, and a same-name createIndex with a new key
-          // errors.
-          keyEqual(existingIndex.key || {}, keySpec)
-        ) {
-          needsRecreate = false;
-        }
-      }
-
-      if (!needsRecreate) {
-        continue;
-      }
-
-      if (existingIndex) {
-        indexesToDrop.push(existingIndex.name!);
-      }
-
-      indexesToCreate.push({
-        key: keySpec,
-        options: desiredOptions,
+  const planned: PlannedIndex[] = [];
+  for (const [type, schema] of Object.entries(schemasPerType)) {
+    for (const { path, metadata } of extractIndexes(schema)) {
+      planned.push({
+        key: { [path]: 1, ...paginationKeySuffix(metadata) },
+        options: {
+          ...stripIndexSentinels(metadata),
+          partialFilterExpression: withTypeFilter(
+            metadata.partialFilterExpression,
+            type,
+          ),
+          name: sanitizePathName(`${type}_${path}`),
+        },
       });
     }
-  }
-
-  for (const { composites } of allIndexes) {
-    for (const composite of composites) {
-      reconcileIndex(
-        currentIndexes,
-        expectedIndexNames,
-        composite.key,
-        composite.options,
-        indexesToCreate,
-        indexesToDrop,
-      );
-    }
-  }
-
-  // Drop indexes
-  if (indexesToDrop.length > 0) {
-    log.debug(
-      `applyMultiCollectionIndexes(${collName}): dropping ${indexesToDrop.length} indexes: ${indexesToDrop.join(
-        ", ",
-      )}`,
+    planned.push(
+      ...projectComposites(options.composites?.[type] ?? [], "multi", type),
     );
-    await dropIndexes(collection, indexesToDrop);
-    log.debug(`applyMultiCollectionIndexes(${collName}): drops done`);
   }
 
-  if (indexesToCreate.length > 0) {
-    log.debug(
-      `applyMultiCollectionIndexes(${collName}): creating ${indexesToCreate.length} indexes:`,
-      indexesToCreate.map((i) => i.options.name).join(", "),
-    );
-    await createIndexes(collection, indexesToCreate);
-    log.debug(`applyMultiCollectionIndexes(${collName}): creates done`);
+  const typePrefixes = Object.keys(schemasPerType).flatMap((type) => [
+    `${type}_`,
+    sanitizePathName(`${type}_`),
+  ]);
+  const plan = planIndexes(
+    "multi",
+    currentIndexes,
+    planned,
+    (name, index) =>
+      name !== TYPE_INDEX.options.name &&
+      (typePrefixes.some((prefix) => name.startsWith(prefix)) ||
+        isGenerated(index, "multi", { declared: false })),
+  );
+  if (!currentIndexes.some(({ name }) => name === TYPE_INDEX.options.name)) {
+    plan.toCreate.unshift(TYPE_INDEX);
   }
+
+  const created = plan.toCreate.map(({ options }) => options.name);
+  log.debug(
+    `applyMultiCollectionIndexes(${collName}): dropping [${plan.toDrop.join(", ")}], creating [${created.join(", ")}]`,
+  );
+  await applyPlan(collection, plan);
+  log.debug(`applyMultiCollectionIndexes(${collName}): done`);
 }
 
 /**
@@ -1006,49 +844,14 @@ export async function applyTimeSeriesIndexes(
       options: compositeOptions,
     })),
   ];
-  const expectedNames = new Set(planned.map(({ options }) => options.name!));
+  const fieldIndexNames = fieldIndexNamesOf(schema);
 
-  const ownedFieldNames = new Set<string>();
-  const collectPaths = (entries: Record<string, unknown>, prefix = "") => {
-    for (const [key, value] of Object.entries(entries)) {
-      const path = prefix ? `${prefix}.${key}` : key;
-      ownedFieldNames.add(sanitizePathName(path));
-      if (value && typeof value === "object" && "entries" in value) {
-        collectPaths(
-          (value as { entries: Record<string, unknown> }).entries,
-          path,
-        );
-      }
-    }
-  };
-  collectPaths((schema as { entries: Record<string, unknown> }).entries);
-
-  const indexesToCreate: PlannedIndex[] = [];
-  const indexesToDrop: string[] = [];
-  for (const existing of currentIndexes) {
-    const name = existing.name;
-    if (!name || expectedNames.has(name)) continue;
-    if (name.startsWith(COMPOSITE_INDEX_MARKER) || ownedFieldNames.has(name)) {
-      indexesToDrop.push(name);
-    }
-  }
-  // An index about to be dropped as an orphan is not adopted by key: a
-  // declaration moved from index(f.x) to withIndex() changes its name, and
-  // adopting the old one would keep nothing once the drop runs.
-  const kept = currentIndexes.filter(
-    (existing) => !indexesToDrop.includes(existing.name ?? ""),
+  const plan = planIndexes(
+    "timeSeries",
+    currentIndexes,
+    planned,
+    (name) =>
+      fieldIndexNames.has(name) || name.startsWith(COMPOSITE_INDEX_MARKER),
   );
-  for (const { key, options: indexOptions } of planned) {
-    reconcileIndex(
-      kept,
-      expectedNames,
-      key,
-      indexOptions,
-      indexesToCreate,
-      indexesToDrop,
-    );
-  }
-
-  await dropIndexes(collection, indexesToDrop);
-  await createIndexes(collection, indexesToCreate);
+  await applyPlan(collection, plan);
 }

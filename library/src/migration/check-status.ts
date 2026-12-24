@@ -59,17 +59,17 @@ import {
 import { getAppliedMigrationIds, getLastAppliedMigration } from "./state.ts";
 import { loadConfig } from "./config/loader.ts";
 import * as path from "node:path";
-import { extractIndexes, keyEqual, normalizeIndexOptions } from "../indexes.ts";
+import { extractIndexes } from "../indexes.ts";
 import {
   COMPOSITE_INDEX_MARKER,
-  projectComposites,
+  type IndexPlan,
+  planCollectionIndexes,
 } from "../indexes-applier.ts";
 import {
   indexesOf,
   isTypeDefinition,
   type TypeInput,
 } from "../type-definition.ts";
-import { sanitizePathName } from "../schema-navigator.ts";
 import * as v from "../schema.ts";
 import { primaryCollection } from "../read-preference.ts";
 import {
@@ -326,8 +326,27 @@ export interface MigrationStatusResult {
   migrations?: MigrationInfo[];
 }
 
+function objectSchemaOf(
+  schema: v.ObjectSchema<any, any> | Record<string, any>,
+): v.ObjectSchema<any, any> {
+  if (isTypeDefinition(schema)) {
+    return schema.schema as v.ObjectSchema<any, any>;
+  }
+  return (schema as any).type === "object"
+    ? (schema as v.ObjectSchema<any, any>)
+    : v.object(schema as any);
+}
+
+function configurationOf(
+  index: NonNullable<IndexIssue["current"]>,
+): NonNullable<IndexIssue["current"]> {
+  const { unique, collation, partialFilterExpression } = index;
+  return { unique, collation, partialFilterExpression };
+}
+
 /**
- * Validates indexes for a collection against its schema definition
+ * Compares the indexes of a collection with its schema, through the plan the
+ * boot and the migrations apply, so the report and the database cannot disagree.
  * @internal
  */
 async function validateCollectionIndexes(
@@ -340,179 +359,55 @@ async function validateCollectionIndexes(
   try {
     const collection = primaryCollection(db, collectionName);
     const currentIndexes = await collection.indexes();
+    const plan = planCollectionIndexes(currentIndexes, objectSchemaOf(schema), {
+      composites: indexesOf(schema as TypeInput),
+    });
+    const recreated = new Set<string>();
 
-    // If schema is not an ObjectSchema, wrap it
-    const objectSchema = isTypeDefinition(schema)
-      ? (schema.schema as v.ObjectSchema<any, any>)
-      : (schema as any).type === "object"
-        ? (schema as v.ObjectSchema<any, any>)
-        : v.object(schema as any);
+    const issueOf = (
+      { key, options }: IndexPlan["toCreate"][number],
+      existing: (typeof currentIndexes)[number] | undefined,
+      description: string,
+    ): IndexIssue => ({
+      collection: collectionName,
+      path: options.name?.startsWith(COMPOSITE_INDEX_MARKER)
+        ? options.name.slice(COMPOSITE_INDEX_MARKER.length)
+        : Object.keys(key)[0],
+      type: existing ? "outdated" : "missing",
+      expected: configurationOf(options),
+      ...(existing ? { current: configurationOf(existing) } : {}),
+      description: `Index "${options.name}" ${description}`,
+    });
 
-    const expectedIndexes = extractIndexes(objectSchema);
-    const expectedComposites = projectComposites(
-      indexesOf(schema as TypeInput),
-      "collection",
-    );
-
-    // Build a set of expected index names
-    const expectedIndexNames = new Set<string>();
-    for (const index of expectedIndexes) {
-      expectedIndexNames.add(sanitizePathName(index.path));
-    }
-    for (const composite of expectedComposites) {
-      expectedIndexNames.add(composite.name);
-    }
-
-    // Get all possible field paths from schema to detect mongodbee indexes
-    const allSchemaPaths = new Set<string>();
-    const collectPaths = (
-      obj: Record<string, unknown> | undefined | null,
-      prefix = "",
-    ): void => {
-      if (!obj || typeof obj !== "object") return;
-
-      for (const [key, value] of Object.entries(obj)) {
-        const fullPath = prefix ? `${prefix}.${key}` : key;
-        const sanitizedPath = sanitizePathName(fullPath);
-        allSchemaPaths.add(sanitizedPath);
-
-        if (value && typeof value === "object" && "entries" in value) {
-          collectPaths(
-            (value as Record<string, unknown>).entries as Record<
-              string,
-              unknown
-            >,
-            fullPath,
-          );
-        }
-      }
-    };
-    const schemaEntries = (schema as any)?.entries;
-    if (schemaEntries) {
-      collectPaths(schemaEntries);
-    }
-
-    // Check for orphaned indexes
-    for (const existingIndex of currentIndexes) {
-      const indexName = existingIndex.name;
-      if (!indexName || indexName === "_id_") continue;
-
-      const isSchemaField = allSchemaPaths.has(indexName);
-      const isComposite = indexName.startsWith(COMPOSITE_INDEX_MARKER);
-
-      if (
-        (isSchemaField || isComposite) &&
-        !expectedIndexNames.has(indexName)
-      ) {
-        issues.push({
-          collection: collectionName,
-          path: indexName,
-          type: "orphaned",
-          current: {
-            unique: existingIndex.unique,
-            collation: existingIndex.collation,
-            partialFilterExpression: existingIndex.partialFilterExpression,
-          },
-          description: `Index "${indexName}" exists in database but is not defined in current schema`,
-        });
-      }
-    }
-
-    // Check each expected index
-    for (const expectedIndex of expectedIndexes) {
-      const keySpec = { [expectedIndex.path]: 1 };
-      const indexPath = sanitizePathName(expectedIndex.path);
-
-      // Find existing index by name or key
-      const existingIndex =
-        currentIndexes.find((i) => i.name === indexPath) ||
-        currentIndexes.find((i) => keyEqual(i.key || {}, keySpec));
-
-      const desiredOptions = {
-        unique: expectedIndex.metadata.unique,
-        collation: expectedIndex.metadata.collation,
-      };
-
-      if (!existingIndex) {
-        // Missing index
-        issues.push({
-          collection: collectionName,
-          path: expectedIndex.path,
-          type: "missing",
-          expected: desiredOptions,
-          description: `Index "${expectedIndex.path}" is defined in schema but missing in database`,
-        });
-      } else {
-        // Check if index configuration matches
-        const existingNorm = normalizeIndexOptions(existingIndex);
-        const desiredNorm = normalizeIndexOptions(desiredOptions);
-
-        if (
-          existingNorm.unique !== desiredNorm.unique ||
-          existingNorm.collation !== desiredNorm.collation ||
-          existingNorm.partialFilterExpression !==
-            desiredNorm.partialFilterExpression
-        ) {
-          issues.push({
-            collection: collectionName,
-            path: expectedIndex.path,
-            type: "outdated",
-            expected: desiredOptions,
-            current: {
-              unique: existingIndex.unique,
-              collation: existingIndex.collation,
-              partialFilterExpression: existingIndex.partialFilterExpression,
-            },
-            description: `Index "${expectedIndex.path}" exists but has different configuration than schema`,
-          });
-        }
-      }
-    }
-
-    for (const composite of expectedComposites) {
-      const existingIndex = currentIndexes.find(
-        (i) => i.name === composite.name,
+    for (const planned of plan.toCreate) {
+      const { name } = planned.options;
+      const existing = plan.toDrop.includes(name ?? "")
+        ? currentIndexes.find((index) => index.name === name)
+        : undefined;
+      if (existing) recreated.add(`${name}`);
+      issues.push(
+        issueOf(
+          planned,
+          existing,
+          existing
+            ? "exists but has different configuration than schema"
+            : "is defined in schema but missing in database",
+        ),
       );
-      const label = composite.name.slice(COMPOSITE_INDEX_MARKER.length);
-      const desiredOptions = {
-        unique: composite.options.unique,
-        collation: composite.options.collation,
-        partialFilterExpression: composite.options.partialFilterExpression,
-      };
-
-      if (!existingIndex) {
-        issues.push({
-          collection: collectionName,
-          path: label,
-          type: "missing",
-          expected: desiredOptions,
-          description: `Index "${label}" is declared on the type but missing in database`,
-        });
-        continue;
-      }
-
-      const existingNorm = normalizeIndexOptions(existingIndex);
-      const desiredNorm = normalizeIndexOptions(desiredOptions);
-      if (
-        existingNorm.unique !== desiredNorm.unique ||
-        existingNorm.collation !== desiredNorm.collation ||
-        existingNorm.partialFilterExpression !==
-          desiredNorm.partialFilterExpression ||
-        !keyEqual(existingIndex.key || {}, composite.key)
-      ) {
-        issues.push({
-          collection: collectionName,
-          path: label,
-          type: "outdated",
-          expected: desiredOptions,
-          current: {
-            unique: existingIndex.unique,
-            collation: existingIndex.collation,
-            partialFilterExpression: existingIndex.partialFilterExpression,
-          },
-          description: `Index "${label}" exists but has different configuration than the type declares`,
-        });
-      }
+    }
+    for (const { planned, existing, message } of plan.held) {
+      issues.push(issueOf(planned, existing, message));
+    }
+    for (const name of plan.toDrop) {
+      const existing = currentIndexes.find((index) => index.name === name);
+      if (recreated.has(name) || !existing) continue;
+      issues.push({
+        collection: collectionName,
+        path: name,
+        type: "orphaned",
+        current: configurationOf(existing),
+        description: `Index "${name}" exists in database but is not defined in current schema`,
+      });
     }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
@@ -546,13 +441,8 @@ async function validateAllIndexes(
     allIssues.push(...issues);
 
     // Count valid indexes (expected indexes minus issues for this collection)
-    const objectSchema = isTypeDefinition(schema)
-      ? (schema.schema as v.ObjectSchema<any, any>)
-      : (schema as any).type === "object"
-        ? (schema as v.ObjectSchema<any, any>)
-        : v.object(schema as any);
     const expectedIndexes = [
-      ...extractIndexes(objectSchema),
+      ...extractIndexes(objectSchemaOf(schema)),
       ...indexesOf(schema as TypeInput),
     ];
     const collectionIssues = issues.filter(

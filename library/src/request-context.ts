@@ -25,13 +25,26 @@ export interface RequestReadStats {
 const MEMOIZED_ROWS_LIMIT = 100;
 
 interface RequestState extends RequestScope {
+  readonly parent: RequestState | undefined;
   reads: Map<string, Promise<RawRead | undefined>> | undefined;
   stats: RequestReadStats;
 }
 
 interface ReadTarget {
+  readonly db: { readonly client: object };
   readonly dbName: string;
   readonly collectionName: string;
+}
+
+const clientNumbers = new WeakMap<object, number>();
+let clientsSeen = 0;
+
+function clientNumber(client: object): number {
+  const known = clientNumbers.get(client);
+  if (known !== undefined) return known;
+  clientsSeen++;
+  clientNumbers.set(client, clientsSeen);
+  return clientsSeen;
 }
 
 const READ_OPERATIONS: ReadonlySet<string> = new Set([
@@ -122,10 +135,11 @@ export function requestReadStats(): RequestReadStats | undefined {
 }
 
 export function invalidateReads(): void {
-  const state = requestState.get();
-  if (!state?.reads || state.reads.size === 0) return;
-  state.reads.clear();
-  state.stats.invalidations++;
+  for (let state = requestState.get(); state; state = state.parent) {
+    if (!state.reads || state.reads.size === 0) continue;
+    state.reads.clear();
+    state.stats.invalidations++;
+  }
 }
 
 export function isReadOperation(operationName: string): boolean {
@@ -187,7 +201,7 @@ function readKey(
   args: readonly unknown[],
 ): string | undefined {
   try {
-    return `${target.dbName}.${target.collectionName}\u0000${operation}\u0000${keyPart(
+    return `${clientNumber(target.db.client)}.${target.dbName}.${target.collectionName}\u0000${operation}\u0000${keyPart(
       [currentReadPreference()?.toJSON() ?? null, ...args],
     )}`;
   } catch {
@@ -247,7 +261,7 @@ async function readThrough<T>(
   return value;
 }
 
-function decodeOptions(
+export function decodeOptions(
   collection: BsonSource,
   options: m.BSONSerializeOptions,
 ): BSON.DeserializeOptions {

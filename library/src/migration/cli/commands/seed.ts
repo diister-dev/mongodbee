@@ -7,6 +7,7 @@ import { loadConfig } from "../../config/loader.ts";
 import { buildMigrationChain, loadAllMigrations } from "../../discovery.ts";
 import { markMigrationAsAdopted } from "../../state.ts";
 import { MIGRATION_OPERATIONS_COLLECTION } from "../../history.ts";
+import { MIGRATION_LOCK_COLLECTION } from "../../migration-lock.ts";
 import { VALIDATOR_GUARD_COLLECTION } from "../../validator-guard.ts";
 import type { DatabaseState, MigrationDefinition } from "../../types.ts";
 import { migrateCommand } from "./migrate.ts";
@@ -127,10 +128,13 @@ async function assertSeedable(
   state: DatabaseState,
   allowNonEmpty: boolean,
 ): Promise<void> {
-  if (existing.size === 0) return;
+  const held = [...existing].filter(
+    (name) => name !== MIGRATION_LOCK_COLLECTION,
+  );
+  if (held.length === 0) return;
   if (!allowNonEmpty) {
     throw new Error(
-      `Database "${dbName}" already holds ${existing.size} collection(s); seed writes into an empty database, or next to unrelated collections with --allow-non-empty`,
+      `Database "${dbName}" already holds ${held.length} collection(s); seed writes into an empty database, or next to unrelated collections with --allow-non-empty`,
     );
   }
   const ledger = LEDGER_COLLECTIONS.filter((name) => existing.has(name));

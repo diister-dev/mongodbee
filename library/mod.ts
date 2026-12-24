@@ -59,6 +59,7 @@ export {
   type UpdateOperatorName,
 } from "./src/update-operators.ts";
 export { DocumentValidationError } from "./src/validation-error.ts";
+export { UniqueIndexBlockedError } from "./src/indexes-applier.ts";
 export {
   ServerJavaScriptError,
   type ServerJavaScriptOperator,

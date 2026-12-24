@@ -108,7 +108,11 @@ type LiteralMessage = v.ErrorMessage<v.LiteralIssue> | undefined;
 type ObjectMessage = v.ErrorMessage<v.ObjectIssue> | undefined;
 type AnySchema = v.BaseSchema<unknown, unknown, v.BaseIssue<unknown>>;
 type StoredSchema = v.ObjectSchema<v.ObjectEntries, undefined>;
-type StoredOutput = v.InferOutput<StoredSchema>;
+/** A type's stored schema, looked up by a name known only at runtime: its
+ *  output is the caller's `OutputDoc`, which the lookup cannot express. */
+type StoredRowSchema = StoredSchema &
+  v.BaseSchema<unknown, any, v.BaseIssue<unknown>>;
+type StoredOutput = v.InferOutput<StoredRowSchema>;
 
 /**
  * Map of document-type names to their field schemas. Each type's fields are
@@ -829,7 +833,7 @@ export async function scopedMultiCollection<S extends AnySchema>(
       });
       return acc;
     },
-    {} as Record<string, StoredSchema>,
+    {} as Record<string, StoredRowSchema>,
   );
 
   const storageUnion = v.union(Object.values(storageSchemas));

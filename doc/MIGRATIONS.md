@@ -461,6 +461,72 @@ the first one. The schema consistency of the chain's last migration against
 never shrink it below the pending ones. `--docs` and `--retention` tune the
 simulation exactly as they do for `check`.
 
+### One run at a time
+
+`migrate`, `rollback`, `sync` and `baseline` take a lock on the database before
+they read its history, and hold it until they end. A second run waits, then
+reads the history the first one left: started together, several replicas or
+Kubernetes jobs end with one applying the migrations and the others finding
+nothing to do.
+
+- **Waiting**: 5 minutes by default, `--lock-timeout <seconds>` to change it
+  (`0` fails at once; `lock: { waitMs }` for programmatic callers). A run that
+  gives up applies nothing and names who holds the lock: command, host, pid,
+  since when. A migration longer than the wait fails the others: give them a
+  longer timeout, or let the orchestrator restart them.
+- **The simulation runs before the lock is taken**: it can last minutes. If the
+  history read under the lock has a migration the simulation did not cover, the
+  lock is given back and that one is simulated first.
+- **A run that dies** frees the database by itself, 40 seconds after it was last
+  heard of. There is nothing to delete.
+- **A run that stops in the middle of a migration**, dead, frozen or failed:
+  those waiting for it refuse to go on and say which migration was interrupted
+  (`MigrationInterruptedError`), because it would start again from its first
+  operation, and transform a second time what was already transformed. First
+  make sure the old process is really gone: one that is only frozen can wake up
+  and transform the same documents as the new run. Check the documents the
+  migration writes, then run the command again: a run started afterwards prints
+  the same warning and applies it. An orchestrator that restarts a failed job
+  starts such a run by itself: where a transform is not safe to run twice, do
+  not let it restart.
+- **An interruption is forgotten** once its migration is applied, or once a
+  `migrate` finds it withdrawn from the chain. That of a rollback is forgotten
+  once it succeeds, or by the next `migrate` with nothing pending, which prints
+  it a last time.
+- **A run that loses time** (a suspended machine, a transform that holds the
+  process) and that nobody replaced takes its lease back and goes on. If another
+  run took over, it stops before its next write (`MigrationLockLostError`).
+  Updates and deletes also carry the expiry they were sent under: the server
+  refuses to start one after it, and it is sent again under a new one. Three
+  things remain: a command the server had already started, if it lasts more than
+  10 seconds past the expiry; an insert, an upsert or a schema command (index,
+  validator, rename, drop) sent in the instant between the check and a freeze;
+  and a primary elected with a clock more than 10 seconds ahead.
+- **Where**: one document in `__dbee_migration_lock__`, whose dates are all the
+  server's. No schema has to declare it, and it stays, empty of any holder,
+  between runs. The account needs nothing more than for the history.
+- **Commands that only read** (`status`, `check`, `history`, `migrate
+  --dry-run`) never take it. `seed` and `extract` do not either: they only write
+  into a database that holds no migration history.
+- **An older MongoDBee ignores the lock**: until every place that runs
+  `migrate` has this version, keep running one at a time.
+
+A program that drives `createMongodbApplier` itself wraps, in one
+`withMigrationLock`, the reading of what is applied and the applying, and works
+on the `Db` it is given:
+
+```typescript
+import { createMongodbApplier, withMigrationLock } from "@diister/mongodbee/migration";
+
+await withMigrationLock(db, "deploy", async (locked) => {
+  if (await alreadyApplied(locked, migration.id)) return;
+  await createMongodbApplier(locked, migration).applyMigration(operations, "up");
+});
+```
+
+`applyMigration` alone takes no lock: its caller decided what to apply before
+calling it, so two of them would only apply it twice in turn.
+
 ### A migration extended after it was applied
 
 The history records the operations each migration ran, in order, with its
@@ -474,8 +540,8 @@ files that received one more, is compared with that record:
   it: roll back down to it first. Each record only lands if the list still
   holds what the run read, so a second `migrate` recording the same
   migration at the same time stops with an error instead of recording twice.
-  Two concurrent `migrate` runs are still not prevented from running the
-  same operations: run one at a time.
+  Two runs at once never get there: see
+  [One run at a time](#one-run-at-a-time).
 - **An operation left in flight**: before each added operation runs, its
   record notes it in flight (`inFlight`: position, signature, label); the
   note is replaced by the recorded step once it has run. A run that stops in

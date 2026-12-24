@@ -185,6 +185,11 @@ ${yellow("MIGRATE OPTIONS:")}
                     (by default the run is refused when the account lacks an
                     action migrations need, e.g. collMod from dbAdmin)
 
+${yellow("LOCK (migrate, rollback, sync, baseline):")}
+  --lock-timeout <seconds>
+                    How long to wait when another run is migrating the database
+                    (default: 300; 0 to fail at once)
+
 ${yellow("BASELINE OPTIONS:")}
   --target          Migration the database is already at, inclusive
                     (default: the last one in the chain)
@@ -333,6 +338,7 @@ async function main(): Promise<void> {
       "accept-drift",
       "record-in-flight",
       "rerun-in-flight",
+      "lock-timeout",
     ],
     collect: ["accept-drift", "record-in-flight", "rerun-in-flight"],
     alias: {

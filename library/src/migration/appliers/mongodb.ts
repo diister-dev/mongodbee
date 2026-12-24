@@ -8,6 +8,8 @@
  * @module
  */
 
+import { setImmediate } from "node:timers/promises";
+import type { Collection, Document } from "mongodb";
 import type { Db } from "../../mongodb.ts";
 import type {
   MigrationDefinition,
@@ -21,6 +23,7 @@ import { resolveLookups } from "../utils/transform-lookups.ts";
 import * as v from "valibot";
 import { toMongoValidator } from "../../validator.ts";
 import { dirtyEquivalent } from "../../utils/object.ts";
+import { idAfter } from "../../utils/id-cursor.ts";
 import {
   applyCollectionIndexes,
   applyTimeSeriesIndexes,
@@ -69,8 +72,15 @@ import {
   ensureTimeSeries,
   inspectTimeSeries,
 } from "../../utils/ensure-time-series.ts";
-import { moveDocumentsOfType } from "./move-type.ts";
+import { MOVE_MAX_PASSES, moveDocumentsOfType } from "./move-type.ts";
+import {
+  createUnchangedWrites,
+  digestOf,
+  type Replacement,
+  type Snapshot,
+} from "./unchanged-writes.ts";
 import { createLogger } from "../../utils/logger.ts";
+import { keepMigrationLock, recordApplying } from "../migration-lock.ts";
 import { applyComputed } from "../../computed-apply.ts";
 import {
   clearValidatorSuspension,
@@ -83,6 +93,11 @@ import {
 } from "../computed-operation.ts";
 
 const log = createLogger("migration-applier");
+
+/** The longest the transforms of a page hold the event loop. */
+const YIELD_AFTER_MS = 50;
+
+const NOTHING_REFUSED: ReadonlySet<string> = new Set();
 
 /**
  * Resolve the `_id` of a seed document: honour an explicit `_id`, else
@@ -113,6 +128,9 @@ export type SiblingsByScope = ReadonlyMap<
   string,
   Readonly<Record<string, readonly Record<string, unknown>[]>>
 >;
+
+/** A level at which a collection refuses invalid documents. */
+type ValidationLevel = "strict" | "moderate";
 
 /** A batch transformer: the document, plus what its lookups matched. */
 type DocumentTransformer = (
@@ -154,12 +172,15 @@ export function withScope(
 function repinScopedDiscriminators(
   transform: DocumentTransformer,
 ): DocumentTransformer {
-  return (doc, found) => ({
-    ...transform(doc, found),
-    _type: doc._type,
-    _scope: doc._scope,
-    _id: doc._id,
-  });
+  return (doc, found) => {
+    const { _id } = doc;
+    return {
+      ...transform(doc, found),
+      _type: doc._type,
+      _scope: doc._scope,
+      _id,
+    };
+  };
 }
 
 /**
@@ -202,9 +223,15 @@ export interface MongodbApplierOptions {
    * Defaults to a no-op, so it costs nothing when unused.
    */
   onProgress?: (event: MigrationProgressEvent) => void;
+  /**
+   * Limits the operations on "every instance of a model" to this one. A
+   * catch-up replays a migration for the instance that missed it, and the
+   * others already have it.
+   */
+  onlyInstance?: string;
 }
 
-const DEFAULT_OPTIONS: Required<MongodbApplierOptions> = {
+const DEFAULT_OPTIONS: Required<Omit<MongodbApplierOptions, "onlyInstance">> = {
   strictValidation: true,
   batchSize: 1000,
   currentMigrationId: "unknown",
@@ -228,10 +255,16 @@ export function createMongodbApplier(
     direction: "up" | "down",
     hooks?: ApplyMigrationHooks,
   ) => Promise<void>;
+  catchUp: (
+    instance: string,
+    operations: readonly MigrationRule[],
+  ) => Promise<void>;
+  synchronizeModel: (modelType: string) => Promise<void>;
   setCurrentMigrationId: (migrationId: string) => void;
 } {
   const opts = { ...DEFAULT_OPTIONS, ...options };
   const context = createLiveTransformContext(migration.id);
+  const writes = createUnchangedWrites(db);
 
   // Track which multi-model instances have been recorded for this migration
   // to avoid duplicate recordings when multiple operations target the same instance
@@ -320,6 +353,19 @@ export function createMongodbApplier(
     reporter.done();
   }
 
+  let adopting: ReadonlySet<string> = new Set();
+
+  function instancesOfModel(modelType: string): Promise<string[]> {
+    return discoverMultiCollectionInstances(db, modelType, { adopting });
+  }
+
+  async function instancesToMigrate(modelType: string): Promise<string[]> {
+    const instances = await instancesOfModel(modelType);
+    return options.onlyInstance === undefined
+      ? instances
+      : instances.filter((name) => name === options.onlyInstance);
+  }
+
   /**
    * Run `fn` over every instance with bounded concurrency. Falls back to fully
    * sequential when a MongoDB session is active — sessions are NOT
@@ -328,9 +374,9 @@ export function createMongodbApplier(
    * per-instance validator/index/record loops, which dominate the cost of a
    * migration spanning many multi-model instances.
    */
-  async function forEachInstance(
-    instances: string[],
-    fn: (instanceName: string) => Promise<void>,
+  async function forEachBounded<T>(
+    instances: readonly T[],
+    fn: (instance: T) => Promise<void>,
   ): Promise<void> {
     const session = getSessionContext(db.client).getSession();
     const concurrency = session ? 1 : Math.min(16, instances.length || 1);
@@ -651,7 +697,7 @@ export function createMongodbApplier(
       for (const [modelType, multiSchema] of Object.entries(
         schemas.multiModels,
       )) {
-        const instances = await discoverMultiCollectionInstances(db, modelType);
+        const instances = await instancesOfModel(modelType);
         if (instances.length === 0) continue;
 
         // Build union validator with metadata schemas (once per model type).
@@ -695,7 +741,7 @@ export function createMongodbApplier(
           modelType,
           instances.length,
         );
-        await forEachInstance(instances, (instanceName) =>
+        await forEachBounded(instances, (instanceName) =>
           attempt(instanceName, async () => {
             await setValidator(instanceName, validator);
             await applyMultiCollectionIndexes(
@@ -794,6 +840,11 @@ export function createMongodbApplier(
   /** Every collection the target schemas declare, instances included. */
   let declared: string[] = [];
 
+  /** Collections the operations write into and the target schemas no longer
+   *  (or do not yet) declare: a rename's source, a rolled back creation. */
+  let recorded: string[] = [];
+  let undeclared = new Map<string, ValidationLevel>();
+
   /**
    * Physical collections `operations` write documents into, or `undefined`
    * when one of them is not known here — every declared collection is then
@@ -805,10 +856,7 @@ export function createMongodbApplier(
   ): Promise<Set<string> | undefined> {
     const written = new Set<string>();
     const instancesOf = async (modelType: string) => {
-      for (const name of await discoverMultiCollectionInstances(
-        db,
-        modelType,
-      )) {
+      for (const name of await instancesOfModel(modelType)) {
         written.add(name);
       }
     };
@@ -895,7 +943,7 @@ export function createMongodbApplier(
       ...Object.keys(schemas.scopedMultiCollections ?? {}),
     ];
     for (const modelType of Object.keys(schemas.multiModels ?? {})) {
-      declared.push(...(await discoverMultiCollectionInstances(db, modelType)));
+      declared.push(...(await instancesOfModel(modelType)));
     }
     // Switching off and back on a collection nothing writes into was most of
     // a migration's apply time: two collMods per collection per migration.
@@ -903,19 +951,131 @@ export function createMongodbApplier(
     const names = written
       ? declared.filter((name) => written.has(name))
       : declared;
+    const known = new Set(declared);
+    undeclared = await enforcedAmong(
+      [...(written ?? [])].filter((name) => !known.has(name)),
+    );
 
-    if (names.length === 0) return;
+    if (names.length === 0 && undeclared.size === 0) return;
 
     // Recorded BEFORE anything is switched off: if the process dies between
     // here and the restore, the next command finds the record and repairs
-    // (see validator-guard.ts). Only a full restore clears it.
+    // (see validator-guard.ts). Only a full restore clears it. A rename takes
+    // the level along, so the name it gives is recorded too.
+    recorded = [
+      ...names,
+      ...undeclared.keys(),
+      ...operations.flatMap((operation) =>
+        undeclared.size > 0 && operation.type === "rename_collection"
+          ? [operation.from, operation.to]
+          : [],
+      ),
+    ];
     await recordValidatorSuspension(db, {
       migrationId: migration.id,
       direction,
-      collections: names,
+      collections: [...new Set(recorded)],
     });
 
-    await forEachInstance(names, (name) => disableValidator(name));
+    await forEachBounded(names, (name) => disableValidator(name));
+    await suspendLevels(undeclared);
+  }
+
+  async function suspendLevels(
+    levels: ReadonlyMap<string, ValidationLevel>,
+  ): Promise<void> {
+    await forEachBounded([...levels.keys()], (name) =>
+      setValidationLevel(name, "off"),
+    );
+  }
+
+  async function restoreLevels(
+    levels: ReadonlyMap<string, ValidationLevel>,
+  ): Promise<void> {
+    for (const [name, level] of levels) {
+      if (await collectionExists(name)) await setValidationLevel(name, level);
+    }
+  }
+
+  async function setValidationLevel(
+    collectionName: string,
+    validationLevel: ValidationLevel | "off",
+  ): Promise<void> {
+    await db.command({ collMod: collectionName, validationLevel });
+  }
+
+  /** Those of `names` that exist and refuse invalid documents today, with the
+   *  level they do it at. */
+  async function enforcedAmong(
+    names: readonly string[],
+  ): Promise<Map<string, ValidationLevel>> {
+    if (names.length === 0) return new Map();
+    const infos = await db
+      .listCollections(
+        { name: { $in: [...names] }, type: "collection" },
+        { readPreference: PRIMARY },
+      )
+      .toArray();
+    return new Map(
+      infos.flatMap((info): [string, ValidationLevel][] => {
+        const stored = (info as { options?: Record<string, unknown> }).options;
+        const level = stored?.validationLevel;
+        if (stored?.validator === undefined || level === "off") return [];
+        return [[info.name, level === "moderate" ? "moderate" : "strict"]];
+      }),
+    );
+  }
+
+  function followRename(from: string, to: string): void {
+    const level = undeclared.get(from);
+    undeclared.delete(from);
+    undeclared.delete(to);
+    if (level !== undefined) undeclared.set(to, level);
+  }
+
+  /**
+   * Creating a collection, or marking it as an instance, sets its final
+   * validator. When a later operation of the same migration transforms it, the
+   * documents written until then have the shape before that transform, which
+   * the validator would refuse: it goes off until the end of the migration.
+   */
+  async function suspendIfTransformedLater(
+    done: MigrationRule,
+    remaining: readonly MigrationRule[],
+    direction: "up" | "down",
+  ): Promise<void> {
+    if (
+      done.type !== "create_collection" &&
+      done.type !== "create_multicollection" &&
+      done.type !== "create_scoped_multicollection" &&
+      done.type !== "create_multimodel_instance" &&
+      done.type !== "mark_as_multimodel"
+    ) {
+      return;
+    }
+    const { collectionName } = done;
+    const modelType = "modelType" in done ? done.modelType : undefined;
+    const transformed = remaining.some((operation) => {
+      switch (operation.type) {
+        case "transform_collection":
+        case "transform_multicollection_type":
+        case "transform_scoped_multicollection_type":
+        case "transform_multimodel_instance_type":
+          return operation.collectionName === collectionName;
+        case "transform_multimodel_instances_type":
+          return operation.modelType === modelType;
+        default:
+          return false;
+      }
+    });
+    if (!transformed) return;
+    await recordValidatorSuspension(db, {
+      migrationId: migration.id,
+      direction,
+      collections: [collectionName],
+    });
+    declared.push(collectionName);
+    await disableValidator(collectionName);
   }
 
   /**
@@ -1032,6 +1192,57 @@ export function createMongodbApplier(
     return out;
   }
 
+  /**
+   * Empties `source` of what `filter` matches, each document only while it
+   * still holds what was copied from it. A document changed or written since
+   * the copy goes through `copy` again first; one that stopped matching stays.
+   * `copy` returns the keys of the documents it did not take: they stay too.
+   * Resolves to whether nothing was left.
+   */
+  async function drainSource(
+    source: Collection<Document>,
+    filter: Record<string, unknown>,
+    copied: ReadonlyMap<string, string>,
+    copy: (snapshots: readonly Snapshot[]) => Promise<ReadonlySet<string>>,
+    refused: ReadonlySet<string>,
+  ): Promise<boolean> {
+    const kept = new Set(refused);
+    const take = async (snapshots: readonly Snapshot[]) => {
+      const news = snapshots.filter(
+        (snapshot) => copied.get(snapshot.key) !== digestOf(snapshot),
+      );
+      if (news.length > 0) {
+        for (const key of await copy(news)) kept.add(key);
+      }
+      return await writes.remove(
+        source,
+        snapshots.filter(({ key }) => !kept.has(key)),
+      );
+    };
+    for (let pass = 1; pass <= MOVE_MAX_PASSES; pass++) {
+      let taken = 0;
+      let lastId: unknown;
+      while (true) {
+        const page = await writes.read(
+          source,
+          lastId === undefined ? filter : { $and: [filter, idAfter(lastId)] },
+          opts.batchSize,
+        );
+        if (page.length === 0) break;
+        lastId = page[page.length - 1].id;
+        const candidates = page.filter(({ key }) => !kept.has(key));
+        taken += candidates.length;
+        const changed = await take(candidates);
+        await writes.settle(source, filter, changed, (fresh) => take([fresh]));
+      }
+      if (taken === 0) return kept.size === 0;
+    }
+    log.warn(
+      `${source.collectionName} kept receiving documents while it was being consumed: the last ones stay there.`,
+    );
+    return false;
+  }
+
   async function transformDocuments(
     collectionName: string,
     filter: Record<string, unknown>,
@@ -1056,62 +1267,60 @@ export function createMongodbApplier(
           await countForProgress(collectionName, filter),
         )
       : undefined;
-    let lastId: unknown = undefined;
-
-    while (true) {
-      const pageFilter =
-        lastId === undefined
-          ? filter
-          : { $and: [filter, { _id: { $gt: lastId } }] };
-
-      const documents = await collection
-        .find(pageFilter as Record<string, unknown>)
-        .sort({ _id: 1 })
-        .limit(opts.batchSize)
-        .toArray();
-
-      if (documents.length === 0) break;
-
+    const transformAll = async (
+      snapshots: readonly Snapshot[],
+    ): Promise<Replacement[]> => {
       const looked = await resolveLookups(
-        documents as Record<string, unknown>[],
+        snapshots.map(({ document }) => document),
         lookups,
         fetchLookup,
       );
-      const bulkOps = documents
-        .map((doc, i) => {
-          try {
-            const { found, error } = looked[i];
-            if (error) throw error;
-            const transformed = transformer(doc, found);
-            return {
-              replaceOne: {
-                filter: { _id: doc._id },
-                replacement: transformed,
-              },
-            };
-          } catch (error) {
-            if (opts.strictValidation) {
-              throw new Error(
-                `Transform failed for document ${doc._id}: ${
-                  error instanceof Error ? error.message : String(error)
-                }`,
-              );
-            }
-            log.warn(
-              `Skipping document ${doc._id} due to transform error:`,
-              error,
+      const replacements: Replacement[] = [];
+      let since = performance.now();
+      for (const [i, snapshot] of snapshots.entries()) {
+        if (performance.now() - since > YIELD_AFTER_MS) {
+          await setImmediate();
+          await keepMigrationLock(db);
+          since = performance.now();
+        }
+        // Read before `up` or `down` runs: a transform may edit the document
+        // it is given, its `_id` included.
+        const id = String(snapshot.document._id);
+        try {
+          const { found, error } = looked[i];
+          if (error) throw error;
+          const document = transformer(snapshot.document, found);
+          replacements.push({ snapshot, document });
+        } catch (error) {
+          if (opts.strictValidation) {
+            throw new Error(
+              `Transform failed for document ${id}: ${
+                error instanceof Error ? error.message : String(error)
+              }`,
             );
-            return null;
           }
-        })
-        .filter((op) => op !== null);
-
-      if (bulkOps.length > 0) {
-        await collection.bulkWrite(bulkOps);
+          log.warn(`Skipping document ${id} due to transform error:`, error);
+        }
       }
-
-      reporter?.add(documents.length);
-      lastId = documents[documents.length - 1]._id;
+      return replacements;
+    };
+    let lastId: unknown;
+    while (true) {
+      const page = await writes.read(
+        collection,
+        lastId === undefined ? filter : { $and: [filter, idAfter(lastId)] },
+        opts.batchSize,
+      );
+      if (page.length === 0) break;
+      const changed = await writes.replace(
+        collection,
+        await transformAll(page),
+      );
+      await writes.settle(collection, filter, changed, async (fresh) =>
+        writes.replace(collection, await transformAll([fresh])),
+      );
+      reporter?.add(page.length);
+      lastId = page[page.length - 1].id;
     }
     reporter?.done();
   }
@@ -1752,10 +1961,7 @@ export function createMongodbApplier(
 
     seed_multimodel_instances_type: {
       apply: async (operation) => {
-        const instances = await discoverMultiCollectionInstances(
-          db,
-          operation.modelType,
-        );
+        const instances = await instancesToMigrate(operation.modelType);
 
         if (instances.length === 0) {
           log.warn(`No instances found for model type ${operation.modelType}`);
@@ -1819,10 +2025,7 @@ export function createMongodbApplier(
         }
       },
       reverse: async (operation) => {
-        const instances = await discoverMultiCollectionInstances(
-          db,
-          operation.modelType,
-        );
+        const instances = await instancesToMigrate(operation.modelType);
 
         const sig = `${operation.modelType}:${operation.documentType}`;
         for (const collectionName of instances) {
@@ -1974,10 +2177,7 @@ export function createMongodbApplier(
 
     transform_multimodel_instances_type: {
       apply: async (operation) => {
-        const instances = await discoverMultiCollectionInstances(
-          db,
-          operation.modelType,
-        );
+        const instances = await instancesToMigrate(operation.modelType);
 
         if (instances.length === 0) {
           log.warn(`No instances found for model type ${operation.modelType}`);
@@ -2027,10 +2227,7 @@ export function createMongodbApplier(
           throw new Error(`Operation is irreversible`);
         }
 
-        const instances = await discoverMultiCollectionInstances(
-          db,
-          operation.modelType,
-        );
+        const instances = await instancesToMigrate(operation.modelType);
 
         for (const collectionName of instances) {
           await transformDocuments(
@@ -2065,6 +2262,7 @@ export function createMongodbApplier(
           string,
           unknown
         >;
+        const consumes = operation.sourceDisposition === "consume";
         const reporter = makeReporter(
           operation.type,
           operation.into.collection,
@@ -2072,21 +2270,8 @@ export function createMongodbApplier(
         );
         await ensureCollection(operation.into.collection);
 
-        // Batch by _id cursor (stable on a mutating set; see transformDocuments).
-        let lastId: unknown = undefined;
-        while (true) {
-          const pageFilter =
-            lastId === undefined
-              ? baseFilter
-              : { $and: [baseFilter, { _id: { $gt: lastId } }] };
-          const docs = await source
-            .find(pageFilter as Record<string, unknown>)
-            .sort({ _id: 1 })
-            .limit(opts.batchSize)
-            .toArray();
-          if (docs.length === 0) break;
-
-          const mapped = docs.map((doc) => {
+        const copy = async (snapshots: readonly Snapshot[]) => {
+          const mapped = snapshots.map(({ document: doc }) => {
             const out = operation.map({ ...doc }) as Record<string, unknown>;
             out._id = flowTargetId(
               flowDocumentPrefix(operation.targetIsTyped, prefix, out),
@@ -2099,23 +2284,41 @@ export function createMongodbApplier(
           // Idempotent copy: the target `_id` is DETERMINISTIC (flowTargetId),
           // so upsert-by-`_id` re-runs cleanly. A plain insertMany would throw
           // E11000 on a retry after a crash left some pages already written.
-          const bulkOps = mapped.map((doc) => ({
-            replaceOne: {
-              filter: { _id: doc._id } as Record<string, unknown>,
-              replacement: doc,
-              upsert: true,
-            },
-          }));
-          if (bulkOps.length > 0) {
-            await target.bulkWrite(bulkOps as any);
+          await target.bulkWrite(
+            mapped.map((doc) => ({
+              replaceOne: {
+                filter: { _id: doc._id } as Record<string, unknown>,
+                replacement: doc,
+                upsert: true,
+              },
+            })),
+          );
+          return NOTHING_REFUSED;
+        };
+
+        // Batch by _id cursor (stable on a mutating set; see transformDocuments).
+        const copied = new Map<string, string>();
+        let lastId: unknown;
+        while (true) {
+          const page = await writes.read(
+            source,
+            lastId === undefined
+              ? baseFilter
+              : { $and: [baseFilter, idAfter(lastId)] },
+            opts.batchSize,
+          );
+          if (page.length === 0) break;
+          await copy(page);
+          reporter.add(page.length);
+          if (consumes) {
+            for (const read of page) copied.set(read.key, digestOf(read));
           }
-          reporter.add(docs.length);
-          lastId = docs[docs.length - 1]._id;
+          lastId = page[page.length - 1].id;
         }
         reporter.done();
 
-        if (operation.sourceDisposition === "consume") {
-          await source.deleteMany(baseFilter as Record<string, unknown>);
+        if (consumes) {
+          await drainSource(source, baseFilter, copied, copy, NOTHING_REFUSED);
         }
       },
       reverse: async (operation) => {
@@ -2139,7 +2342,7 @@ export function createMongodbApplier(
           const pageFilter =
             lastId === undefined
               ? baseFilter
-              : { $and: [baseFilter, { _id: { $gt: lastId } }] };
+              : { $and: [baseFilter, idAfter(lastId)] };
           const docs = await source
             .find(pageFilter as Record<string, unknown>)
             .sort({ _id: 1 })
@@ -2209,10 +2412,7 @@ export function createMongodbApplier(
             where: from.where,
           });
         } else if (from.kind === "multiModelInstances") {
-          const instances = await discoverMultiCollectionInstances(
-            db,
-            from.model,
-          );
+          const instances = await instancesToMigrate(from.model);
           for (const inst of instances) {
             sources.push({
               coll: inst,
@@ -2245,6 +2445,7 @@ export function createMongodbApplier(
           undefined,
         );
         const onConflict = operation.onConflict ?? "error";
+        const consumes = operation.sourceDisposition === "consume";
         await ensureCollection(operation.into.collection);
 
         for (const src of sources) {
@@ -2255,34 +2456,13 @@ export function createMongodbApplier(
           const sourceColl = primaryCollection(db, src.coll);
           const baseWhere = (src.where ?? {}) as Record<string, unknown>;
 
-          // Source `_id`s whose target doc actually LANDED (inserted/merged).
-          // Only tracked for `onConflict: "skip"` — the only mode that can
-          // leave a source doc behind — so error/merge keep the whole-source
-          // fast path with no bookkeeping cost.
-          const landedSourceIds: unknown[] = [];
-          let anySkipped = false;
+          // The target `_id` each source document landed on, for a `consume`.
+          const landed = new Map<string, string>();
 
-          // Batch by `_id` cursor. The source is consumed only AFTER the whole
-          // loop, never mutated mid-iteration, so the cursor is stable. Each
-          // page does ONE bulk existence read + ONE bulkWrite — replacing the
-          // findOne+write-per-document N+1 of the previous implementation.
-          let lastId: unknown = undefined;
-          while (true) {
-            const pageFilter =
-              lastId === undefined
-                ? baseWhere
-                : { $and: [baseWhere, { _id: { $gt: lastId } }] };
-            const page = await sourceColl
-              .find(pageFilter as Record<string, unknown>)
-              .sort({ _id: 1 })
-              .limit(opts.batchSize)
-              .toArray();
-            if (page.length === 0) break;
-            lastId = page[page.length - 1]._id;
-
+          // One bulk existence read + one bulkWrite per page.
+          const copy = async (snapshots: readonly Snapshot[]) => {
             // Compute the target shape for every source doc up front.
-            const computed = page.map((raw) => {
-              const doc = raw as Record<string, unknown>;
+            const computed = snapshots.map(({ key, document: doc }) => {
               const scope = operation.scope(doc, src.ctx);
               const mapped = operation.map
                 ? operation.map({ ...doc }, src.ctx)
@@ -2310,7 +2490,7 @@ export function createMongodbApplier(
               };
               return {
                 id: id as string,
-                sourceId: doc._id,
+                key,
                 scope,
                 toType,
                 outDoc,
@@ -2339,8 +2519,22 @@ export function createMongodbApplier(
             // source docs land so a `consume` deletes ONLY those (skipped docs
             // must survive in the source).
             const planned = new Map<string, Record<string, unknown>>();
+            const superseded: string[] = [];
+            const refused = new Set<string>();
             for (const c of computed) {
-              const base = planned.get(c.id) ?? existingMap.get(c.id);
+              const earlier = landed.get(c.key);
+              if (
+                earlier !== undefined &&
+                earlier !== String(c.id) &&
+                onConflict !== "merge"
+              ) {
+                superseded.push(earlier);
+              }
+              // Its own earlier copy is not a conflict: it is written again.
+              const base =
+                earlier === String(c.id) && onConflict !== "merge"
+                  ? undefined
+                  : (planned.get(c.id) ?? existingMap.get(c.id));
               if (base) {
                 if (onConflict === "error") {
                   throw new Error(
@@ -2349,7 +2543,7 @@ export function createMongodbApplier(
                 }
                 if (onConflict === "skip") {
                   // Incoming doc dropped — it never lands, so its source stays.
-                  anySkipped = true;
+                  refused.add(c.key);
                   continue;
                 }
                 const merged = operation.merge
@@ -2364,7 +2558,7 @@ export function createMongodbApplier(
               } else {
                 planned.set(c.id, c.outDoc);
               }
-              if (onConflict === "skip") landedSourceIds.push(c.sourceId);
+              if (consumes) landed.set(c.key, String(c.id));
             }
 
             // Every write is an idempotent upsert keyed on `_id` — a crashed
@@ -2380,34 +2574,51 @@ export function createMongodbApplier(
             if (bulkOps.length > 0) {
               await target.bulkWrite(bulkOps as any);
             }
+            // A document changed while it was consumed may now have another
+            // target `_id`: its earlier copy must not stay beside the new one.
+            if (superseded.length > 0) {
+              await target.deleteMany({
+                _id: { $in: superseded },
+              } as Record<string, unknown>);
+            }
+            return refused;
+          };
+
+          // Batch by `_id` cursor. The source is consumed only AFTER the whole
+          // loop, never mutated mid-iteration, so the cursor is stable.
+          const copied = new Map<string, string>();
+          const skipped = new Set<string>();
+          let lastId: unknown;
+          while (true) {
+            const page = await writes.read(
+              sourceColl,
+              lastId === undefined
+                ? baseWhere
+                : { $and: [baseWhere, idAfter(lastId)] },
+              opts.batchSize,
+            );
+            if (page.length === 0) break;
+            lastId = page[page.length - 1].id;
+            for (const key of await copy(page)) skipped.add(key);
+            if (consumes) {
+              for (const read of page) copied.set(read.key, digestOf(read));
+            }
             reporter.add(page.length);
           }
 
-          if (operation.sourceDisposition === "consume") {
-            if (onConflict === "skip" && anySkipped) {
-              // Some docs were skipped and never landed — a full drop /
-              // deleteMany(where) would destroy them. Delete ONLY the source
-              // docs that actually landed, leaving skipped docs in the source.
-              for (let i = 0; i < landedSourceIds.length; i += opts.batchSize) {
-                const chunk = landedSourceIds.slice(i, i + opts.batchSize);
-                if (chunk.length > 0) {
-                  await sourceColl.deleteMany({ _id: { $in: chunk } } as Record<
-                    string,
-                    unknown
-                  >);
-                }
-              }
-            } else if (src.ctx.instanceName) {
-              // A whole multi-model instance is consolidated away — drop it
-              // entirely, including the `_information`/`_migrations` bookkeeping
-              // (the read `where` only excludes those from the flow, not the drop).
-              await dropToleratingMissing(src.coll);
-            } else if (src.where) {
-              await sourceColl.deleteMany(src.where as Record<string, unknown>);
-            } else {
-              await dropToleratingMissing(src.coll);
-            }
-          }
+          if (!consumes) continue;
+          // Delete ONLY what landed: a skipped document exists nowhere else. A
+          // source consumed whole goes entirely, a multi-model instance with
+          // its bookkeeping documents.
+          const drained = await drainSource(
+            sourceColl,
+            baseWhere,
+            copied,
+            copy,
+            skipped,
+          );
+          const whole = src.where === undefined || src.ctx.instanceName;
+          if (whole && drained) await dropToleratingMissing(src.coll);
         }
         reporter.done();
       },
@@ -2533,10 +2744,7 @@ export function createMongodbApplier(
 
     delete_multimodel_instances_documents: {
       apply: async (operation) => {
-        const instances = await discoverMultiCollectionInstances(
-          db,
-          operation.modelType,
-        );
+        const instances = await instancesToMigrate(operation.modelType);
         if (instances.length === 0) {
           log.warn(`No instances found for model type ${operation.modelType}`);
           return;
@@ -2670,10 +2878,7 @@ export function createMongodbApplier(
 
     delete_multimodel_instances_type: {
       apply: async (operation) => {
-        const instances = await discoverMultiCollectionInstances(
-          db,
-          operation.modelType,
-        );
+        const instances = await instancesToMigrate(operation.modelType);
 
         if (instances.length === 0) {
           log.warn(`No instances found for model type ${operation.modelType}`);
@@ -2966,10 +3171,7 @@ export function createMongodbApplier(
 
     rename_multimodel_instances_type: {
       apply: async (operation) => {
-        const instances = await discoverMultiCollectionInstances(
-          db,
-          operation.modelType,
-        );
+        const instances = await instancesToMigrate(operation.modelType);
 
         if (instances.length === 0) {
           log.warn(`No instances found for model type ${operation.modelType}`);
@@ -2990,10 +3192,7 @@ export function createMongodbApplier(
         }
       },
       reverse: async (operation) => {
-        const instances = await discoverMultiCollectionInstances(
-          db,
-          operation.modelType,
-        );
+        const instances = await instancesToMigrate(operation.modelType);
 
         for (const collectionName of instances) {
           const collection = primaryCollection(db, collectionName);
@@ -3023,41 +3222,39 @@ export function createMongodbApplier(
    * matching set shrinks as we rename).
    */
   async function renameTypeInPlace(
-    collection: ReturnType<Db["collection"]> | any,
+    collection: Collection<Document>,
     fromType: string,
     toType: string,
     fromPrefix: string,
     toPrefix: string,
   ): Promise<void> {
+    const filter = { _type: fromType };
     while (true) {
-      const documents = await collection
-        .find({ _type: fromType } as Record<string, unknown>)
-        .limit(opts.batchSize)
-        .toArray();
-
-      if (documents.length === 0) break;
-
-      for (const doc of documents) {
-        const currentId = doc._id;
-        let nextId = currentId;
-        if (typeof currentId === "string" && currentId.startsWith(fromPrefix)) {
-          nextId = toPrefix + currentId.slice(fromPrefix.length);
-        }
-
-        if (nextId !== currentId) {
-          // _id is immutable in MongoDB → delete + re-insert with new id.
-          await collection.deleteOne({ _id: currentId } as Record<
-            string,
-            unknown
-          >);
-          await collection.insertOne({ ...doc, _id: nextId, _type: toType });
+      const page = await writes.read(collection, filter, opts.batchSize);
+      if (page.length === 0) break;
+      const moving: { snapshot: Snapshot; _id: string }[] = [];
+      const staying: unknown[] = [];
+      for (const snapshot of page) {
+        const { id } = snapshot;
+        if (typeof id === "string" && id.startsWith(fromPrefix)) {
+          moving.push({
+            snapshot,
+            _id: toPrefix + id.slice(fromPrefix.length),
+          });
         } else {
-          await collection.updateOne(
-            { _id: currentId } as Record<string, unknown>,
-            { $set: { _type: toType } } as Record<string, unknown>,
-          );
+          staying.push(id);
         }
       }
+      if (staying.length > 0) {
+        await collection.updateMany(
+          { $and: [filter, { _id: { $in: staying } }] } as Document,
+          { $set: { _type: toType } },
+        );
+      }
+      // _id is immutable in MongoDB → delete + re-insert with new id.
+      await forEachBounded(moving, ({ snapshot, _id }) =>
+        writes.reidentify(collection, snapshot, filter, { _id, _type: toType }),
+      );
     }
   }
 
@@ -3068,6 +3265,49 @@ export function createMongodbApplier(
     }
     // Type assertion is safe here because we're dispatching to the correct handler
     return await handler(operation as any);
+  }
+
+  /**
+   * Runs, on one instance that missed them, operations the others already
+   * went through. Its validator may be the one of any later migration, which
+   * the documents on their way would not satisfy: it is off meanwhile.
+   */
+  async function catchUp(
+    instance: string,
+    operations: readonly MigrationRule[],
+  ): Promise<void> {
+    await recordApplying(db, {
+      migration: migration.id,
+      direction: "up",
+      instance,
+    });
+    const levels = await enforcedAmong([instance]);
+    if (levels.size > 0) {
+      await recordValidatorSuspension(db, {
+        migrationId: migration.id,
+        direction: "up",
+        collections: [instance],
+      });
+      await suspendLevels(levels);
+    }
+    try {
+      for (const operation of operations) await applyOperation(operation);
+    } finally {
+      await restoreLevels(levels);
+      if (levels.size > 0) await clearValidatorSuspension(db, [instance]);
+    }
+  }
+
+  /** Gives every instance of a model the validator and indexes it has in this
+   *  migration's schemas. */
+  async function synchronizeModel(modelType: string): Promise<void> {
+    const model = migration.schemas.multiModels?.[modelType];
+    if (model) {
+      await synchronizeValidatorsAndIndexes({
+        collections: {},
+        multiModels: { [modelType]: model },
+      });
+    }
   }
 
   async function reverseOperation(operation: MigrationRule): Promise<void> {
@@ -3116,11 +3356,23 @@ export function createMongodbApplier(
       }
     }
 
+    if (operations.length > 0) {
+      await recordApplying(db, { migration: migration.id, direction });
+    }
+
     // Determine target schemas based on direction
     const targetSchemas =
       direction === "up"
         ? migration.schemas
         : migration.parent?.schemas || migration.schemas;
+
+    adopting = new Set(
+      operations.flatMap((operation) =>
+        operation.type === "mark_as_multimodel"
+          ? [operation.collectionName]
+          : [],
+      ),
+    );
 
     // STEP 1: Disable ALL validators (prevents validation errors during transforms)
     // This is critical for both up and down migrations because:
@@ -3141,13 +3393,23 @@ export function createMongodbApplier(
       direction === "down" ? [...operations].reverse() : operations;
     let applyError: unknown;
     try {
-      for (const operation of ordered) {
+      for (const [index, operation] of ordered.entries()) {
         await hooks.beforeOperation?.(operation);
         if (direction === "up") {
           await applyOperation(operation);
         } else {
           await reverseOperation(operation);
         }
+        if (operation.type === "rename_collection") {
+          const { from, to } = operation;
+          if (direction === "up") followRename(from, to);
+          else followRename(to, from);
+        }
+        await suspendIfTransformedLater(
+          operation,
+          ordered.slice(index + 1),
+          direction,
+        );
         await hooks.afterOperation?.(operation);
       }
     } catch (err) {
@@ -3157,12 +3419,14 @@ export function createMongodbApplier(
       // on failure. If re-sync itself fails, surface it loudly but don't
       // mask the original error.
       try {
+        // Before the pass below, which may rewrite what a rename left there.
+        await restoreLevels(undeclared);
         await synchronizeValidatorsAndIndexes(targetSchemas);
         // Every validator is back: the run can no longer leave one off. The
         // whole declared set is cleared, not only what this run switched
         // off: the pass above restored every declared collection, so an
         // earlier interrupted run's record of them is settled too.
-        await clearValidatorSuspension(db, declared);
+        await clearValidatorSuspension(db, [...declared, ...recorded]);
       } catch (syncErr) {
         log.error(
           "CRITICAL: failed to re-enable validators after migration. " +
@@ -3209,9 +3473,9 @@ export function createMongodbApplier(
     }
 
     for (const modelType of modelTypes) {
-      const instances = await discoverMultiCollectionInstances(db, modelType);
+      const instances = await instancesOfModel(modelType);
 
-      await forEachInstance(instances, async (collectionName) => {
+      await forEachBounded(instances, async (collectionName) => {
         const instanceKey = `${collectionName}:${opts.currentMigrationId}:${operation}`;
 
         // Skip if already recorded by operation handlers
@@ -3235,6 +3499,8 @@ export function createMongodbApplier(
     applyOperation,
     reverseOperation,
     applyMigration,
+    catchUp,
+    synchronizeModel,
     setCurrentMigrationId: (migrationId: string) => {
       opts.currentMigrationId = migrationId;
     },

@@ -1,6 +1,7 @@
 import {
   computePath,
   createSimpleVisitor,
+  type NavigationNode,
   SchemaNavigator,
 } from "./schema-navigator.ts";
 import * as v from "./schema.ts";
@@ -178,6 +179,34 @@ export function withIndex<
   );
 }
 
+function fieldPathOf(node: NavigationNode): string {
+  return computePath(
+    node.context,
+    (element) => !element.toString().startsWith("$"),
+  ).join(".");
+}
+
+/**
+ * Every field path an index could name, through optional and nullable parents,
+ * arrays and union branches. The values of a record are left out: their path
+ * goes through a key only the data knows.
+ * @internal
+ */
+export function fieldPaths(schema: v.ObjectSchema<any, any>): string[] {
+  const paths = new Set<string>();
+  new SchemaNavigator().navigate(
+    schema,
+    createSimpleVisitor({
+      onNode: (node) => {
+        if (node.key === "$key" || node.key === "$value") return false;
+        paths.add(fieldPathOf(node));
+      },
+    }),
+  );
+  paths.delete("");
+  return [...paths];
+}
+
 /**
  * Extracts all unique index field paths from an object schema
  * @param schema - Object schema to analyze
@@ -197,10 +226,7 @@ export function extractIndexes(
         return false;
       }
 
-      const fullPath = computePath(node.context, (element) => {
-        if (element.toString().startsWith("$")) return false;
-        return true;
-      }).join(".");
+      const fullPath = fieldPathOf(node);
 
       // Check for index metadata on the schema itself
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -222,7 +248,13 @@ export function extractIndexes(
         }
       }
 
-      if (indexMetadata) {
+      // Union branches may declare the same index: MongoDB refuses to build one twice.
+      const isRepeated = uniqueIndexes.some(
+        ({ path, metadata }) =>
+          path === fullPath &&
+          JSON.stringify(metadata) === JSON.stringify(indexMetadata),
+      );
+      if (indexMetadata && !isRepeated) {
         uniqueIndexes.push({
           path: fullPath,
           metadata: indexMetadata,
@@ -255,6 +287,9 @@ export function keyEqual(
   }
 }
 
+/** What MongoDB fills in, for every locale, when an index leaves it out. */
+const DEFAULT_COLLATION_STRENGTH = 3;
+
 /**
  * Normalize collation options for comparison by extracting only significant fields.
  * MongoDB adds many default fields (version, caseLevel, etc.) that we should ignore.
@@ -265,14 +300,41 @@ function normalizeCollation(
   if (!collation || typeof collation !== "object") return undefined;
 
   const obj = collation as Record<string, unknown>;
-  const normalized: Record<string, unknown> = {};
+  // An index built with the simple collation is listed without one.
+  if (obj.locale === undefined || obj.locale === "simple") return undefined;
 
   // Only include significant fields that affect index behavior
   // Ignore MongoDB defaults like version, caseLevel, caseFirst, numericOrdering, etc.
-  if (obj.locale !== undefined) normalized.locale = obj.locale;
-  if (obj.strength !== undefined) normalized.strength = obj.strength;
+  return {
+    locale: obj.locale,
+    strength: obj.strength ?? DEFAULT_COLLATION_STRENGTH,
+  };
+}
 
-  return Object.keys(normalized).length > 0 ? normalized : undefined;
+/** The collation fields MongoDB fills in alike for every locale. */
+const COLLATION_DEFAULTS: Record<string, unknown> = {
+  strength: DEFAULT_COLLATION_STRENGTH,
+  caseLevel: false,
+  numericOrdering: false,
+  maxVariable: "punct",
+};
+
+/**
+ * The fields on which the collation of a built index differs from a declared
+ * one, those {@link normalizeIndexOptions} ignores included.
+ * @internal
+ */
+export function collationDifferences(
+  built: m.CollationOptions | undefined,
+  declared: m.CollationOptions | undefined,
+): string[] {
+  const existing: Record<string, unknown> = { locale: "simple", ...built };
+  const desired: Record<string, unknown> = { locale: "simple", ...declared };
+  if (existing.locale === "simple" && desired.locale === "simple") return [];
+  const wanted = { ...COLLATION_DEFAULTS, ...desired };
+  return Object.keys(wanted).filter(
+    (field) => (existing[field] ?? COLLATION_DEFAULTS[field]) !== wanted[field],
+  );
 }
 
 /**

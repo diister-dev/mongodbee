@@ -40,6 +40,11 @@ import {
   operationLabel,
   replaceRecordedSteps,
 } from "../../steps.ts";
+import {
+  type MigrationLockOptions,
+  migrationLockOptions,
+  withMigrationLock,
+} from "../../migration-lock.ts";
 import type { Db } from "../../../mongodb.ts";
 import type { MigrationDefinition, MigrationRule } from "../../types.ts";
 
@@ -114,6 +119,8 @@ export interface RollbackCommandOptions {
    */
   skipPrivilegeCheck?: boolean;
   acceptDrift?: readonly string[];
+  /** How long to wait for another run, and how long this one may go silent. */
+  lock?: MigrationLockOptions;
 }
 
 /**
@@ -164,135 +171,12 @@ export async function rollbackCommand(
     const migrationsWithFiles = await loadAllMigrations(migrationsDir);
     const allMigrations = buildMigrationChain(migrationsWithFiles);
 
-    // Validators an interrupted run left off are restored first, loudly.
-    await repairSuspendedValidators(db, allMigrations);
-
-    // Get last applied migration
-    const lastApplied = await getLastAppliedMigration(db);
-
-    if (!lastApplied) {
-      console.log(yellow("No migrations to rollback."));
-      return;
-    }
-
-    const migrationToRollback = allMigrations.find(
-      (m) => m.id === lastApplied.id,
-    );
-
-    if (!migrationToRollback) {
-      throw new Error(
-        `Migration ${lastApplied.id} is marked as applied but not found in filesystem`,
-      );
-    }
-
-    console.log(
-      bold(`Last applied migration: ${blue(migrationToRollback.name)}`),
-    );
-    console.log(dim(`  ID: ${migrationToRollback.id}`));
-    console.log(dim(`  Applied at: ${lastApplied.appliedAt?.toISOString()}`));
-    console.log();
-
-    // Check if migration is reversible
-    const builder = migrationBuilder({ schemas: migrationToRollback.schemas });
-    const state = migrationToRollback.migrate(builder);
-    const operations = await operationsToUndo(
+    await withMigrationLock(
       db,
-      migrationToRollback,
-      state.operations,
-      acceptDriftIds(
-        options.acceptDrift ??
-          (options as Record<string, unknown>)["accept-drift"],
-      ),
+      "rollback",
+      (locked) => rollbackLastApplied(locked, allMigrations, options),
+      migrationLockOptions(options),
     );
-
-    // Irreversible operations cannot be rolled back at all — refuse up-front
-    // (the applier would throw anyway, before mutating anything). `force`
-    // does not override this: there is no valid down() to run.
-    const irreversibleOps = getIrreversibleOperations(operations);
-    if (irreversibleOps.length > 0) {
-      console.log(
-        red("✗  This migration is IRREVERSIBLE and cannot be rolled back."),
-      );
-      console.log(red("   Irreversible operation(s):"));
-      for (const op of irreversibleOps) {
-        console.log(red(`   - ${operationLabel(op)}`));
-      }
-      console.log();
-      console.log(
-        dim(
-          "To move forward instead, write a new migration that performs the " +
-            "inverse change explicitly.",
-        ),
-      );
-      return;
-    }
-
-    // Lossy transforms CAN be rolled back, but won't restore the exact
-    // original data — confirm before proceeding.
-    const lossyOps = getLossyOperations(operations);
-    if (lossyOps.length > 0) {
-      console.log(yellow("⚠  This migration contains LOSSY transformations:"));
-      for (const op of lossyOps) {
-        console.log(yellow(`   - ${operationLabel(op)}`));
-      }
-      console.log(yellow("   Rolling back will result in DATA LOSS."));
-      console.log();
-
-      if (!options.force) {
-        const confirmed = await confirm(
-          "Are you sure you want to rollback this migration?",
-        );
-
-        if (!confirmed) {
-          console.log(yellow("Rollback cancelled."));
-          return;
-        }
-      }
-    }
-
-    // Apply reverse operations
-    console.log(bold("Rolling back operations..."));
-
-    try {
-      // Create applier with migration context
-      // A rollback rewrites a real database and can run for minutes on a
-      // large collection; the applier emits the events, they just need a sink.
-      const progress = createProgressReporter({
-        enabled: options.progress ?? process.stdout.isTTY,
-      });
-
-      const applier = createMongodbApplier(db, migrationToRollback, {
-        currentMigrationId: migrationToRollback.id,
-        onProgress: progress.onProgress,
-      });
-
-      // Reverse operations and synchronize with parent schemas.
-      // applyMigration('down') undoes operations in LIFO order internally,
-      // so we pass them in natural (forward) order. This handles:
-      // - Collections
-      // - Multi-collections
-      // - Multi-model instances (with automatic history recording)
-      // `finally` closes the progress line so the next log starts on a clean row.
-      try {
-        await applier.applyMigration(operations, "down");
-      } finally {
-        progress.finish();
-      }
-
-      // Mark as reverted in global history
-      await markMigrationAsReverted(db, migrationToRollback.id);
-
-      console.log();
-      console.log(green(bold("✓ Migration rolled back successfully!")));
-      console.log();
-      console.log(
-        dim("  Note: The migration file still exists in the filesystem."),
-      );
-      console.log(dim("  To re-apply it, run `mongodbee migrate`."));
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      throw new Error(`Failed to rollback migration: ${message}`);
-    }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     console.error(red(bold("Error:")), message);
@@ -301,5 +185,141 @@ export async function rollbackCommand(
     if (client) {
       await client.close(true);
     }
+  }
+}
+
+async function rollbackLastApplied(
+  db: Db,
+  allMigrations: MigrationDefinition[],
+  options: RollbackCommandOptions,
+): Promise<void> {
+  // Validators an interrupted run left off are restored first, loudly.
+  await repairSuspendedValidators(db, allMigrations);
+
+  // Get last applied migration
+  const lastApplied = await getLastAppliedMigration(db);
+
+  if (!lastApplied) {
+    console.log(yellow("No migrations to rollback."));
+    return;
+  }
+
+  const migrationToRollback = allMigrations.find(
+    (m) => m.id === lastApplied.id,
+  );
+
+  if (!migrationToRollback) {
+    throw new Error(
+      `Migration ${lastApplied.id} is marked as applied but not found in filesystem`,
+    );
+  }
+
+  console.log(
+    bold(`Last applied migration: ${blue(migrationToRollback.name)}`),
+  );
+  console.log(dim(`  ID: ${migrationToRollback.id}`));
+  console.log(dim(`  Applied at: ${lastApplied.appliedAt?.toISOString()}`));
+  console.log();
+
+  // Check if migration is reversible
+  const builder = migrationBuilder({ schemas: migrationToRollback.schemas });
+  const state = migrationToRollback.migrate(builder);
+  const operations = await operationsToUndo(
+    db,
+    migrationToRollback,
+    state.operations,
+    acceptDriftIds(
+      options.acceptDrift ??
+        (options as Record<string, unknown>)["accept-drift"],
+    ),
+  );
+
+  // Irreversible operations cannot be rolled back at all — refuse up-front
+  // (the applier would throw anyway, before mutating anything). `force`
+  // does not override this: there is no valid down() to run.
+  const irreversibleOps = getIrreversibleOperations(operations);
+  if (irreversibleOps.length > 0) {
+    console.log(
+      red("✗  This migration is IRREVERSIBLE and cannot be rolled back."),
+    );
+    console.log(red("   Irreversible operation(s):"));
+    for (const op of irreversibleOps) {
+      console.log(red(`   - ${operationLabel(op)}`));
+    }
+    console.log();
+    console.log(
+      dim(
+        "To move forward instead, write a new migration that performs the " +
+          "inverse change explicitly.",
+      ),
+    );
+    return;
+  }
+
+  // Lossy transforms CAN be rolled back, but won't restore the exact
+  // original data — confirm before proceeding.
+  const lossyOps = getLossyOperations(operations);
+  if (lossyOps.length > 0) {
+    console.log(yellow("⚠  This migration contains LOSSY transformations:"));
+    for (const op of lossyOps) {
+      console.log(yellow(`   - ${operationLabel(op)}`));
+    }
+    console.log(yellow("   Rolling back will result in DATA LOSS."));
+    console.log();
+
+    if (!options.force) {
+      const confirmed = await confirm(
+        "Are you sure you want to rollback this migration?",
+      );
+
+      if (!confirmed) {
+        console.log(yellow("Rollback cancelled."));
+        return;
+      }
+    }
+  }
+
+  // Apply reverse operations
+  console.log(bold("Rolling back operations..."));
+
+  try {
+    // Create applier with migration context
+    // A rollback rewrites a real database and can run for minutes on a
+    // large collection; the applier emits the events, they just need a sink.
+    const progress = createProgressReporter({
+      enabled: options.progress ?? process.stdout.isTTY,
+    });
+
+    const applier = createMongodbApplier(db, migrationToRollback, {
+      currentMigrationId: migrationToRollback.id,
+      onProgress: progress.onProgress,
+    });
+
+    // Reverse operations and synchronize with parent schemas.
+    // applyMigration('down') undoes operations in LIFO order internally,
+    // so we pass them in natural (forward) order. This handles:
+    // - Collections
+    // - Multi-collections
+    // - Multi-model instances (with automatic history recording)
+    // `finally` closes the progress line so the next log starts on a clean row.
+    try {
+      await applier.applyMigration(operations, "down");
+    } finally {
+      progress.finish();
+    }
+
+    // Mark as reverted in global history
+    await markMigrationAsReverted(db, migrationToRollback.id);
+
+    console.log();
+    console.log(green(bold("✓ Migration rolled back successfully!")));
+    console.log();
+    console.log(
+      dim("  Note: The migration file still exists in the filesystem."),
+    );
+    console.log(dim("  To re-apply it, run `mongodbee migrate`."));
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    throw new Error(`Failed to rollback migration: ${message}`);
   }
 }

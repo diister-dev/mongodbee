@@ -250,6 +250,13 @@ export interface DiscoverInstancesOptions {
    * `_information` marker but does contain data. Defaults to `"throw"`.
    */
   onUnverifiedPrefixMatch?: UnverifiedPrefixMatchMode;
+
+  /**
+   * Collections the running migration marks as instances itself. They carry no
+   * marker before `markMultiModelType` ran, nor after its rollback: such a
+   * collection is left out instead of being reported.
+   */
+  adopting?: ReadonlySet<string>;
 }
 
 /**
@@ -368,7 +375,7 @@ export async function discoverMultiCollectionInstances(
       // Can't prove it empty → treat as data-bearing (suspicious).
       hasData = true;
     }
-    if (!hasData) continue;
+    if (!hasData || options.adopting?.has(collName)) continue;
 
     if (onUnverified === "include") {
       instances.add(collName);
