@@ -7,7 +7,7 @@
     },
     "library": {
       "name": "@diister/mongodbee",
-      "version": "0.23.0-beta.50",
+      "version": "0.23.0-beta.51",
       "bin": {
         "mongodbee": "dist/src/migration/cli/bin.js",
       },
@@ -26,7 +26,7 @@
         "valibot": "1.6.0",
       },
       "peerDependencies": {
-        "@diister/mongodbee-studio": "0.23.0-beta.50",
+        "@diister/mongodbee-studio": "0.23.0-beta.51",
         "mongodb": "^7.10.1",
         "valibot": "^1.6.0",
       },
@@ -36,9 +36,9 @@
     },
     "studio": {
       "name": "@diister/mongodbee-studio",
-      "version": "0.23.0-beta.50",
+      "version": "0.23.0-beta.51",
       "dependencies": {
-        "@diister/mongodbee": "0.23.0-beta.50",
+        "@diister/mongodbee": "0.23.0-beta.51",
       },
       "devDependencies": {
         "@biomejs/biome": "2.5.14",
